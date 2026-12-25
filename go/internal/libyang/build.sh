@@ -44,10 +44,16 @@ LIBYANG_INSTALL="$BUILD/libyang-install"
 
 mkdir -p "$BUILD"
 
-if [ -f "$LIBYANG_INSTALL/lib/libyang.a" ] && [ -f "$PCRE2_INSTALL/lib/libpcre2-8.a" ]; then
+# CMake can update its cache before the new archive or binary is installed.
+# Only a completed install with the current recipe can be reused.
+STAMP="$LIBYANG_INSTALL/.cambium-recipe"
+RECIPE="$(cat "${BASH_SOURCE[0]}" "$HERE/inline-xxhash.cmake" | cksum)"
+if [ -f "$LIBYANG_INSTALL/lib/libyang.a" ] && [ -f "$PCRE2_INSTALL/lib/libpcre2-8.a" ] &&
+   [ -f "$STAMP" ] && [ "$(<"$STAMP")" = "$RECIPE" ]; then
   echo "already built: $LIBYANG_INSTALL/lib/libyang.a"
   exit 0
 fi
+rm -f "$STAMP"
 
 echo "=== Stage 1: PCRE2 (static, -fPIC) ==="
 cmake -S "$PCRE2_SRC" -B "$BUILD/pcre2-build" \
@@ -68,6 +74,7 @@ echo "=== Stage 2: libyang (static) against staged PCRE2 ==="
 cmake -S "$LIBYANG_SRC" -B "$BUILD/libyang-build" \
   -DBUILD_SHARED_LIBS=OFF \
   -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+  -DCMAKE_PROJECT_libyang_INCLUDE="$HERE/inline-xxhash.cmake" \
   -DENABLE_LYD_PRIV=OFF \
   -DENABLE_TESTS=OFF \
   -DCMAKE_INSTALL_LIBDIR=lib \
@@ -78,6 +85,7 @@ cmake -S "$LIBYANG_SRC" -B "$BUILD/libyang-build" \
   -DCMAKE_INSTALL_PREFIX="$LIBYANG_INSTALL" \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build "$BUILD/libyang-build" --target install -j "$JOBS"
+printf '%s\n' "$RECIPE" > "$STAMP"
 
 echo "=== Done ==="
 ls -la "$LIBYANG_INSTALL/lib/libyang.a" "$PCRE2_INSTALL/lib/libpcre2-8.a"
