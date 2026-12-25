@@ -161,10 +161,11 @@ unsupported expressions and paths. For example, a leafref with a predicate
 such as `/m:user[m:name=current()/../m:sel]/m:name` can pass even when its
 target is missing. Callers cannot distinguish that skip from a successful
 lookup through the return value. In vendor-compatible mode, also check
-`ResolvedString.Unenforced` for patterns omitted at schema load time.
-For admission decisions that require full
-validation, use the [libyang backend](data-tree-libyang.md) with the relevant
-surrounding data.
+`cambium.ResolvedString.Unenforced` for patterns omitted at schema load time.
+For admission decisions that require full validation, load the schema in
+the [libyang backend](data-tree-libyang.md) and supply the surrounding data.
+A device-specific pattern may prevent schema loading or behave differently
+on the device. Verify those patterns separately.
 
 - `(*Tree).Validate() error` checks value types, mandatory leaves and choices,
   cardinality (`min`/`max-elements`), choice/case exclusivity, leaf-list value

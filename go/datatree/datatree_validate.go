@@ -42,8 +42,9 @@ func (e *ValidationError) Error() string {
 // instance-identifier check it does not support. Examples include explicit
 // axes, unknown functions and leafref paths with predicates. A missing
 // target can therefore produce a nil result. Patterns recorded in
-// ResolvedString.Unenforced at schema load time are also left unchecked.
-// For full validation, use the cgo libyangbackend with the surrounding data.
+// cambium.ResolvedString.Unenforced at schema load time are also left
+// unchecked. Use libyangbackend with the surrounding data for full validation
+// of supported schemas. Verify device-specific patterns separately.
 func (t *Tree) Validate() error {
 	var violations []string
 	root := t.xroot()
