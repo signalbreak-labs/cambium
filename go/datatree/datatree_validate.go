@@ -27,9 +27,9 @@ func (e *ValidationError) Error() string {
 // (configuration data only), list keys present in every entry, list key and
 // unique-statement uniqueness, per-leaf value types, leafref instance
 // existence, and must/when XPath constraints. It returns a *ValidationError
-// listing every ordinary violation, or nil if the tree is valid. A matcher
-// operational failure returns immediately with its typed cause preserved; any
-// prior ordinary violations are joined to that error.
+// listing ordinary violations found, or nil if the checks it performed
+// passed. A matcher operational failure returns immediately with its typed
+// cause preserved. Any prior ordinary violations are joined to that error.
 //
 // Constraints follow the data tree RFC 7950 describes: only the case of a
 // choice whose data exists is validated, and a non-presence container exists
@@ -38,11 +38,13 @@ func (e *ValidationError) Error() string {
 // level of every module the tree is bound to is checked, with or without data
 // in the document (see ParseModules).
 //
-// must/when expressions and leafref paths that use constructs outside the
-// supported XPath subset (unimplemented functions, explicit axes, unresolved
-// prefixes) are SKIPPED rather than mis-evaluated — the engine never produces a
-// wrong verdict, it under-claims coverage. instance-identifier resolution uses
-// the same skip-on-unsupported rule.
+// Validate silently skips any must/when expression, leafref path or
+// instance-identifier check it does not support. Examples include explicit
+// axes, unknown functions and leafref paths with predicates. A missing
+// target can therefore produce a nil result. Patterns recorded in
+// cambium.ResolvedString.Unenforced at schema load time are also left
+// unchecked. Use libyangbackend with the surrounding data for full validation
+// of supported schemas. Verify device-specific patterns separately.
 func (t *Tree) Validate() error {
 	var violations []string
 	root := t.xroot()

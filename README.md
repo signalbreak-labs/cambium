@@ -29,7 +29,7 @@ engine requires cgo.
 | Tier | Packages | cgo? | What you get |
 |---|---|---|---|
 | **Schema + codegen** (default) | `cambium`, `codegen`, `compat`, `cmd/cambium-ir` | no | parse YANG → ordered schema IR; introspect it; generate typed Go structs that serialize/parse/validate themselves in declaration order; export the IR as versioned JSON (`cambium.schema-ir.v1`) |
-| **Pure-Go data tree** (experimental) | `datatree` | no | generic data tree: parse/serialize/validate JSON_IETF + XML, leafrefs, `must`/`when`, defaults — without libyang. **API not yet stable** ([scope](docs/guides/data-tree-pure-go.md)) |
+| **Pure-Go data tree** (experimental) | `datatree` | no | generic JSON_IETF and XML trees, defaults and partial validation including leafrefs and `must`/`when`. **Unstable API.** Validation silently skips unsupported checks, including leafrefs with predicates. [Validation scope](docs/guides/data-tree-pure-go.md#validation-and-defaults) |
 | **libyang data backend** (optional) | `libyangbackend`, `gnmi` | yes | full RFC-7950 data engine: parse/validate/serialize/diff/merge/LYB over a vendored, statically linked libyang; gNMI-style atomic JSON_IETF payload values (invariant I6) |
 
 The first two tiers are in the cgo-free default import closure, verified
