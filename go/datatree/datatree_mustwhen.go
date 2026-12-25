@@ -13,10 +13,8 @@ import (
 
 // must/when validation (O8 slice 4b). Builds an XML-data-model view of the tree,
 // then evaluates each present node's when and must constraints with the XPath
-// evaluator. A constraint whose expression cannot be parsed or evaluated (an
-// unsupported construct or function) is SKIPPED — never reported — so the engine
-// never produces a wrong verdict. Supported matcher operational failures are
-// returned rather than classified as unsupported.
+// evaluator. An unsupported construct or function leaves that constraint
+// unchecked. Supported matcher operational failures are returned.
 func (t *Tree) checkMustWhen(out *[]string) error {
 	root := &xnode{}
 	root.kids = buildXNodes(flattenTopLevel(t.modules...), t.roots, root)
