@@ -9,6 +9,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `libyangbackend.Context.ParseWithValidation` accepts an explicit validation
   mode and returns structured diagnostics in a single parse call (#70).
+- The experimental pure-Go data tree can check leafref list-key predicates
+  with `ValidateWithOptions` and `ValidationOptions.LeafRefPredicates` (#83).
+  `Validate()` keeps its existing behavior. Apply defaults first if the lookup
+  needs them. `ResolvedLeafRef.ResolvePathPrefix` resolves explicit prefixes in
+  the declaring module or submodule.
 
 ### Fixed
 
