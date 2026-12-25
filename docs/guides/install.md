@@ -48,7 +48,11 @@ dependency on a system libyang — so it requires a one-time native build.
 Use a release that includes `internal/libyang/_deps`. The published v0.8.1
 module archive lacks the C sources. For that version, use a Git checkout at
 `go/v0.8.1`, build it as below, and point the application's `replace` at the
-checkout's `go/` directory.
+checkout's `go/` directory. On hosts where CMake detects XXHash, v0.8.1
+can still fail to link. On those hosts use a revision containing the
+[static linking fix in 4e14637](https://github.com/signalbreak-labs/cambium/pull/77).
+A different hash can make existing LYB data unreadable. [Test a stored
+blob](data-tree-libyang.md#serializing) before switching builds.
 
 For a release with bundled sources, first select the desired Cambium version
 with `go get` in your application. Build a writable copy outside the shared

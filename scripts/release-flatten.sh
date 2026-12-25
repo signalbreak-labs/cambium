@@ -38,6 +38,17 @@ cp -R "$THIRD_PARTY/pcre2" "$GO_DEPS/pcre2"
 
 rm -rf "$GO_DEPS/libyang/tests"
 rm -rf "$GO_DEPS/pcre2/tests"
+# These upstream files are ignored in Cambium and were never part of its
+# CMake snapshot. Omit them explicitly so a fresh flatten matches the
+# committed tree. Keep the archive check strict for new ignored files.
+(
+  cd "$GO_DEPS/pcre2"
+  rm -f Makefile.in aclocal.m4 ar-lib compile config.guess config.sub configure \
+    depcomp install-sh ltmain.sh missing test-driver \
+    m4/{libtool,ltoptions,ltsugar,ltversion,lt~obsolete}.m4 \
+    maint/manifest-libpcre2-{8,16,32,posix}.so testdata/testbtables \
+    deps/sljit/docs/website/src/pages/{index.js,index.module.css}
+)
 # Submodule checkout pointers must never travel with a source snapshot.
 find "$GO_DEPS/libyang" "$GO_DEPS/pcre2" -name .git -prune -exec rm -rf {} +
 

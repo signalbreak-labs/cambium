@@ -53,8 +53,10 @@ a local `replace`. Run it again on a clean release checkout before tagging.
 ## What stays, what is stripped
 
 - Kept: source, headers, CMake files, LICENSE/NOTICE/AUTHORS.
-- Stripped: `libyang/tests/`, `pcre2/tests/` (build-only; not needed at publish
-time).
+- The flatten script strips `libyang/tests/`, `pcre2/tests/` and `.git` entries.
+  It explicitly omits ignored PCRE2 Autotools files, symbol manifests, a
+  test fixture and two SLJIT website files outside the CMake build. The
+  archive check still rejects unexpected files, including ignored ones.
 
 ## Publishing workflow
 
@@ -80,12 +82,17 @@ time).
    tag name and tag the Go module.
 
    ```bash
-   bash scripts/release-flatten.sh
-   git diff --exit-code -- go/internal/libyang/_deps
-   bash scripts/check-flattened-build.sh
-   scripts/check-release-tags.sh go/vX.Y.Z   # must pass before you tag
-   git tag -s go/vX.Y.Z -m "Cambium Go vX.Y.Z"   # annotated + signed, like go/v0.4.0
-   git push origin go/vX.Y.Z
+   bash scripts/release-flatten.sh &&
+     git diff --exit-code HEAD -- go/internal/libyang/_deps &&
+     bash scripts/check-flattened-build.sh &&
+     scripts/check-release-tags.sh go/vX.Y.Z
+   ```
+
+   Only after all checks pass, create and push the signed tag.
+
+   ```bash
+   git tag -s go/vX.Y.Z -m "Cambium Go vX.Y.Z" &&
+     git push origin go/vX.Y.Z
    ```
 
 9. Publish a GitHub release for the tag. That runs
