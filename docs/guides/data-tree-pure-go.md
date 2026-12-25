@@ -156,6 +156,17 @@ printed as the string it was written as.
 
 ## Validation and defaults
 
+**A nil result covers only the checks that ran.** `Validate` silently skips
+unsupported expressions and paths. For example, a leafref with a predicate
+such as `/m:user[m:name=current()/../m:sel]/m:name` can pass even when its
+target is missing. Callers cannot distinguish that skip from a successful
+lookup through the return value. In vendor-compatible mode, also check
+`cambium.ResolvedString.Unenforced` for patterns omitted at schema load time.
+For admission decisions that require full validation, load the schema in
+the [libyang backend](data-tree-libyang.md) and supply the surrounding data.
+A device-specific pattern may prevent schema loading or behave differently
+on the device. Verify those patterns separately.
+
 - `(*Tree).Validate() error` checks value types, mandatory leaves and choices,
   cardinality (`min`/`max-elements`), choice/case exclusivity, leaf-list value
   uniqueness, list-key and `unique`-statement uniqueness, leafref instance
@@ -184,8 +195,7 @@ large and leading-zero counts. A resource or configuration failure preserves its
 become an inverted success, or silently omit a default. The same error propagation
 applies to parsing, canonical sorting, and XML serialization.
 
-Validation follows the data model RFC 7950 describes, with the verdicts libyang
-gives:
+Within the supported subset, validation applies the following RFC 7950 rules.
 
 - **choice / case** (§7.9) — at most one case of a choice may have data, a
   mandatory choice needs one, and only the case whose data exists is validated:

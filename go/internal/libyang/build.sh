@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Two-stage static build of the vendored PCRE2 + libyang for the Go cgo layer.
 # The engine-affecting CMake flags must match the cmake_flags pinned in /VERSIONS
-# (asserted by scripts/diff-engine-config.sh), so every language binding links a
-# byte-identical engine (see spec/ordering-invariants.md §4).
+# (asserted by scripts/diff-engine-config.sh) for consistent backend output
+# across language bindings (see spec/ordering-invariants.md §4).
 #
 # Output: go/internal/libyang/.build/{pcre2-install,libyang-install} (gitignored).
 # cgo references these via ${SRCDIR}/.build/... in build.go.
@@ -10,7 +10,10 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
-BUILD="${CAMBIUM_BUILD_DIR:-$HERE/.build}"
+BUILD_ROOT="${CAMBIUM_BUILD_DIR:-$HERE/.build}"
+# Old CMake caches record absolute vendor/ paths. Use fresh configure
+# directories for the new layout without deleting a caller's build tree.
+BUILD="$BUILD_ROOT/_deps"
 JOBS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
 
 # Optional cross-compiler override (e.g. CAMBIUM_CC="zig cc -target x86_64-linux-musl").
@@ -18,8 +21,8 @@ JOBS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
 # single compiler executable and does not inject host-specific flags.
 if [ -n "${CAMBIUM_CC:-}" ]; then
   if [[ "$CAMBIUM_CC" == *" "* ]]; then
-    CC_WRAPPER="$BUILD/cambium-cc"
-    mkdir -p "$BUILD"
+    CC_WRAPPER="$BUILD_ROOT/cambium-cc"
+    mkdir -p "$BUILD_ROOT"
     printf '#!/bin/sh\nexec %s "$@"\n' "$CAMBIUM_CC" > "$CC_WRAPPER"
     chmod +x "$CC_WRAPPER"
     export CC="$CC_WRAPPER"
@@ -28,26 +31,32 @@ if [ -n "${CAMBIUM_CC:-}" ]; then
   fi
 fi
 
-# Release-flatten layout: vendor/ takes precedence over workspace third_party.
-if [ -d "$HERE/vendor/libyang" ] && [ -d "$HERE/vendor/pcre2" ]; then
-  PCRE2_SRC="$HERE/vendor/pcre2"
-  LIBYANG_SRC="$HERE/vendor/libyang"
+# Release-flatten layout: _deps/ takes precedence over workspace third_party.
+if [ -d "$HERE/_deps/libyang" ] && [ -d "$HERE/_deps/pcre2" ]; then
+  PCRE2_SRC="$HERE/_deps/pcre2"
+  LIBYANG_SRC="$HERE/_deps/libyang"
 elif [ -d "$ROOT/third_party/pcre2" ] && [ -d "$ROOT/third_party/libyang" ]; then
   PCRE2_SRC="$ROOT/third_party/pcre2"
   LIBYANG_SRC="$ROOT/third_party/libyang"
 else
-  echo "error: no vendored libyang/pcre2 source found (looked in vendor/ and $ROOT/third_party/)" >&2
+  echo "error: no vendored libyang/pcre2 source found (looked in _deps/ and $ROOT/third_party/)" >&2
   exit 1
 fi
-PCRE2_INSTALL="$BUILD/pcre2-install"
-LIBYANG_INSTALL="$BUILD/libyang-install"
+PCRE2_INSTALL="$BUILD_ROOT/pcre2-install"
+LIBYANG_INSTALL="$BUILD_ROOT/libyang-install"
 
 mkdir -p "$BUILD"
 
-if [ -f "$LIBYANG_INSTALL/lib/libyang.a" ] && [ -f "$PCRE2_INSTALL/lib/libpcre2-8.a" ]; then
+# CMake can update its cache before the new archive or binary is installed.
+# Only a completed install with the current recipe can be reused.
+STAMP="$LIBYANG_INSTALL/.cambium-recipe"
+RECIPE="$(cat "${BASH_SOURCE[0]}" "$HERE/inline-xxhash.cmake" | cksum)"
+if [ -f "$LIBYANG_INSTALL/lib/libyang.a" ] && [ -f "$PCRE2_INSTALL/lib/libpcre2-8.a" ] &&
+   [ -f "$STAMP" ] && [ "$(<"$STAMP")" = "$RECIPE" ]; then
   echo "already built: $LIBYANG_INSTALL/lib/libyang.a"
   exit 0
 fi
+rm -f "$STAMP"
 
 echo "=== Stage 1: PCRE2 (static, -fPIC) ==="
 cmake -S "$PCRE2_SRC" -B "$BUILD/pcre2-build" \
@@ -68,6 +77,7 @@ echo "=== Stage 2: libyang (static) against staged PCRE2 ==="
 cmake -S "$LIBYANG_SRC" -B "$BUILD/libyang-build" \
   -DBUILD_SHARED_LIBS=OFF \
   -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+  -DCMAKE_PROJECT_libyang_INCLUDE="$HERE/inline-xxhash.cmake" \
   -DENABLE_LYD_PRIV=OFF \
   -DENABLE_TESTS=OFF \
   -DCMAKE_INSTALL_LIBDIR=lib \
@@ -78,6 +88,7 @@ cmake -S "$LIBYANG_SRC" -B "$BUILD/libyang-build" \
   -DCMAKE_INSTALL_PREFIX="$LIBYANG_INSTALL" \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build "$BUILD/libyang-build" --target install -j "$JOBS"
+printf '%s\n' "$RECIPE" > "$STAMP"
 
 echo "=== Done ==="
 ls -la "$LIBYANG_INSTALL/lib/libyang.a" "$PCRE2_INSTALL/lib/libpcre2-8.a"

@@ -1,7 +1,7 @@
 # Building the Go cgo engine (libyang + PCRE2)
 
-The Go layer links the **same vendored libyang + PCRE2** as the Rust layer
-(`/third_party`), built statically so `go build` needs no system libyang.
+The Go layer links vendored libyang and PCRE2 statically, so `go build`
+needs no system libyang.
 
 ## Recipe
 
@@ -9,20 +9,29 @@ The Go layer links the **same vendored libyang + PCRE2** as the Rust layer
 bash go/internal/libyang/build.sh
 ```
 
-This runs the two-stage CMake build pinned by /VERSIONS (same flags → byte-identical engine, per spec/ordering-invariants.md §4):
+This runs the two-stage CMake build pinned by /VERSIONS.
 
 1. **PCRE2** → static, `-fPIC`, `PCRE2_BUILD_PCRE2_8=ON`, into
    `.build/pcre2-install`.
 2. **libyang** → static, `-fPIC`, `ENABLE_LYD_PRIV=OFF`, linked against the
    staged PCRE2, into `.build/libyang-install`.
 
+The upstream build probes for XXHash. If found, the static engine uses
+the implementation in `xxhash.h` for the selected algorithm so the Go
+link does not need `-lxxhash`. The independent yanglint build retains
+upstream linking. Hosts without XXHash use libyang's built-in hash as
+before. Keep these inputs consistent when sharing stored LYB data.
+
 `cgo` then references these via `${SRCDIR}/.build/...` in `libyang.go`
 (`CFLAGS` for the headers, `LDFLAGS` linking `libyang.a` then `libpcre2-8.a`
 then `-lm -lpthread`, plus `-ldl` on Linux). Static archives are passed by
 path, so there is no dynamic `-lyang`/`-lpcre2` dependency.
 
-`.build/` is git-ignored; rerun `build.sh` after a clean checkout or a
-`/third_party` bump. The script is idempotent (skips if the archives exist).
+`.build/` is git-ignored. The script reuses completed installs with the
+same build recipe. Start with a clean `.build/` when changing source
+paths, C sources, host dependencies or toolchains. Force a Go rebuild
+with `go build -a` after replacing native archives in place. The Go
+build cache does not track external C libraries.
 
 ## Platform status (v0.1)
 
@@ -37,9 +46,9 @@ path, so there is no dynamic `-lyang`/`-lpcre2` dependency.
 
 `go get` does not clone git submodules, so the vendored C must be copied into
 the module before publish. Run `bash scripts/release-flatten.sh` from the repo
-root; this creates `go/internal/libyang/vendor/{libyang,pcre2}`. Verify with
-`bash scripts/check-flattened-build.sh`, which builds the Go module in
-isolation using only the flattened C. See `PUBLISHING.md`.
+root. This creates `go/internal/libyang/_deps/{libyang,pcre2}`. Stage the
+sources and run `bash scripts/check-flattened-build.sh` to test the module
+archive from an isolated consumer. See `PUBLISHING.md`.
 
 ## Known follow-ups
 
