@@ -26,7 +26,11 @@ This API contract is tiered:
 - **Pure-Go data tier (experimental, `CGO_ENABLED=0`):** package `datatree`. A cgo-free generic data
   tree (parse/serialize JSON_IETF + XML, validation over a partial RFC-7950 scope, defaults). Its API
   and value representation are **unstable**, and it does not yet provide the complete data-tier
-  guarantees below.
+  guarantees below. Default validation skips predicated leafref paths. The opt-in
+  `ValidateWithOptions(ValidationOptions{LeafRefPredicates: true})` checks required
+  leafref leaves and leaf-lists with list-key predicates against the selected rows.
+  Unsupported predicated paths return an evaluation error. Apply defaults first
+  when the lookup depends on them. Union members are outside this option's scope.
 - **Backend/data tier (optional, cgo):** package `libyangbackend`. Guarantees data parsing, full
   RFC-7950 validation, serialization, diff/merge, and byte-level conformance fixtures.
 
@@ -755,6 +759,9 @@ Backend/data-tier fixtures where both sides have a comparable backend.
     identityref value to be strictly derived from every required base identity.
   - `ResolvedLeafRef.Path()` returns the raw leafref path string, for example
     `/module-name/container/leaf`.
+  - `ResolvedLeafRef.ResolvePathPrefix(prefix)` resolves an explicit prefix in the
+    module or submodule where the path was written. It returns a module handle
+    and a success flag. Unprefixed names use the referring node's effective module.
   - `ResolvedLeafRef.Target()` returns the resolved target schema node, if the
     selected resolver can resolve the leafref path. Pure schema resolvers should
     handle absolute paths, relative parent segments, schema predicates including
