@@ -46,9 +46,9 @@ build cache does not track external C libraries.
 
 `go get` does not clone git submodules, so the vendored C must be copied into
 the module before publish. Run `bash scripts/release-flatten.sh` from the repo
-root; this creates `go/internal/libyang/vendor/{libyang,pcre2}`. Verify with
-`bash scripts/check-flattened-build.sh`, which builds the Go module in
-isolation using only the flattened C. See `PUBLISHING.md`.
+root. This creates `go/internal/libyang/_deps/{libyang,pcre2}`. Stage the
+sources and run `bash scripts/check-flattened-build.sh` to test the module
+archive from an isolated consumer. See `PUBLISHING.md`.
 
 ## Known follow-ups
 

@@ -43,7 +43,55 @@ dependency on a system libyang — so it requires a one-time native build.
 
 **Prerequisites:** a C toolchain (a C compiler and `make`) and CMake.
 
-**Build the engine once:**
+### From an application module
+
+Use a release that includes `internal/libyang/_deps`. The published v0.8.1
+module archive lacks the C sources. For that version, use a Git checkout at
+`go/v0.8.1`, build it as below, and point the application's `replace` at the
+checkout's `go/` directory. On hosts where CMake detects XXHash, v0.8.1
+can still fail to link. On those hosts use a revision containing the
+[static linking fix in 4e14637](https://github.com/signalbreak-labs/cambium/pull/77).
+A different hash can make existing LYB data unreadable. [Test a stored
+blob](data-tree-libyang.md#serializing) before switching builds.
+
+For a release with bundled sources, first select the desired Cambium version
+with `go get` in your application. Build a writable copy outside the shared
+module cache. Run these commands from your application's module root with
+workspace mode off, no existing Cambium replacement and module mode enabled.
+An existing `vendor/` directory can select vendor mode automatically.
+Use a clean application checkout without that directory for this procedure.
+
+```bash
+(
+  set -eu
+  export GOWORK=off
+  mod=github.com/signalbreak-labs/cambium/go
+  go mod download "$mod"
+  src=$(go list -m -f '{{.Dir}}' "$mod")
+  test -f "$src/internal/libyang/_deps/libyang/CMakeLists.txt"
+  dest=$(mktemp -d "$PWD/.cambium-go.XXXXXXXX")
+  cp -R "$src/." "$dest"
+  chmod -R u+w "$dest"
+  (cd "$dest" && bash internal/libyang/build.sh)
+  go mod edit -replace "$mod=$dest"
+  CGO_ENABLED=1 go build ./...
+)
+```
+
+Keep this copy for the life of the replacement. Leave both the
+`.cambium-go.*` directory and the machine-specific replacement out of version
+control. Repeat the build for each version or target. Before changing versions or targets,
+run `go mod edit -dropreplace github.com/signalbreak-labs/cambium/go`. This workflow
+requires a main module. A `go mod vendor` copy omits required native inputs,
+including headers. A standalone `go install pkg@version` cannot use this
+local replacement. Pure-Go users can skip the native build entirely.
+
+### From a Cambium checkout
+
+Build once from the repository root. The new source layout uses separate
+CMake build directories so old `vendor/` cache paths do not interfere.
+Start with a clean `go/internal/libyang/.build/` when changing toolchains,
+C sources or host libraries.
 
 ```bash
 bash go/internal/libyang/build.sh

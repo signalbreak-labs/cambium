@@ -52,8 +52,10 @@ run, [quickstart](./quickstart.md).
 ## Build the engine first
 
 `libyangbackend` links a vendored libyang + PCRE2 statically; there is no
-dependency on a system libyang. Build the engine once before compiling or
-testing against this package:
+dependency on a system libyang. Applications using a downloaded Go module
+should follow the [consumer build instructions](install.md#from-an-application-module).
+From a Cambium checkout, build the engine once before compiling or testing
+against this package.
 
 ```bash
 bash go/internal/libyang/build.sh
