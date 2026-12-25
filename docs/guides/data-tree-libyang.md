@@ -235,7 +235,19 @@ out, err := tree.Serialize(cambium.FormatXML, flags)
 ```
 
 `FormatLYB` serializes to libyang's compact binary format, which round-trips
-losslessly back through `Parse(cambium.FormatLYB, ...)`.
+through `Parse(cambium.FormatLYB, ...)` with a compatible build.
+
+**Persisted LYB data depends on the build.** As in v0.8.1, libyang selects
+its hash based on the available XXHash library and features. The static Go
+engine now inlines the selected XXHash implementation. Hosts without
+XXHash still use the built-in algorithm. These formats are incompatible.
+Before changing build environments, check a representative blob with the
+target reader and verify the decoded data. Keep the original reader and
+blobs for rollback. For a migration between incompatible builds, pause
+writes, export with the original reader to XML or JSON_IETF and validate
+against the same schemas before re-encoding. Compare explicit values,
+defaults, metadata and order. If writes resumed, include the latest changes
+when converting back for rollback.
 
 ## Reading and mutating by path
 
