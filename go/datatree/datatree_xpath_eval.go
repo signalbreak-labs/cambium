@@ -4,6 +4,7 @@
 package datatree
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
@@ -22,6 +23,7 @@ import (
 // xnode is an XML-data-model view of a data node, with parent links for the
 // parent/ancestor axes.
 type xnode struct {
+	raw       json.RawMessage // canonical token of this leaf or leaf-list instance
 	name      string
 	ns        string // namespace URI
 	value     string // leaf lexical value; "" for non-leaf
@@ -47,10 +49,10 @@ func buildXNodes(schema []cambium.SchemaNodeRef, data []*node, parent *xnode) []
 		}
 		switch {
 		case sn.IsLeaf():
-			out = append(out, &xnode{name: sn.Name(), ns: sn.Namespace(), value: xmlTextFromToken(dn.value), leaf: true, schema: sn, hasSchema: true, parent: parent})
+			out = append(out, &xnode{name: sn.Name(), ns: sn.Namespace(), value: xmlTextFromToken(dn.value), raw: dn.value, leaf: true, schema: sn, hasSchema: true, parent: parent})
 		case sn.IsLeafList():
 			for _, v := range dn.values {
-				out = append(out, &xnode{name: sn.Name(), ns: sn.Namespace(), value: xmlTextFromToken(v), leaf: true, schema: sn, hasSchema: true, parent: parent})
+				out = append(out, &xnode{name: sn.Name(), ns: sn.Namespace(), value: xmlTextFromToken(v), raw: v, leaf: true, schema: sn, hasSchema: true, parent: parent})
 			}
 		case sn.IsContainer():
 			xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent}
@@ -172,6 +174,7 @@ func parseXPathNumber(s string) float64 {
 // --- evaluator ---------------------------------------------------------------
 
 type evaluator struct {
+	leafRefKeys  bool // compare list-key predicates with canonical identityref names
 	root         *xnode
 	module       cambium.Module
 	unprefixedNS string
@@ -292,6 +295,10 @@ func (ev *evaluator) evalBinary(x *xBinary, c ectx) (xval, error) {
 		r, err := ev.eval(x.rhs, c)
 		if err != nil {
 			return xval{}, err
+		}
+		if ev.leafRefKeys && x.op == "=" && l.kind == kNodeset && r.kind == kNodeset {
+			equal, err := leafRefKeysEqual(l.ns, r.ns)
+			return boolVal(equal), err
 		}
 		return boolVal(compareValues(x.op, l, r)), nil
 	default: // + - mul div mod

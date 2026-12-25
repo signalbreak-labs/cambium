@@ -575,6 +575,18 @@ func (r ResolvedLeafRef) SourceModule() Module {
 	}
 	return Module{mod: r.sourceModule}
 }
+
+// ResolvePathPrefix resolves an explicit YANG prefix where the path statement
+// was written, including the imports and belongs-to prefix of its submodule.
+// Unprefixed node names use the referring node's effective module.
+func (r ResolvedLeafRef) ResolvePathPrefix(prefix string) (Module, bool) {
+	if r.sourceModule == nil || !validYangIdentifier(prefix, true) {
+		return Module{}, false
+	}
+	m := r.sourceModule.resolveSourceQNameModuleFrom(prefix+":_", r.sourceStmt)
+	return Module{mod: m}, m != nil
+}
+
 func (ResolvedLeafRef) resolvedType() {}
 
 // ResolvedUnion is a union type; Members lists its member type infos in order.

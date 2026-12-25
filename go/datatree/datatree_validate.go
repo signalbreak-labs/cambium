@@ -4,6 +4,7 @@
 package datatree
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -20,6 +21,16 @@ type ValidationError struct {
 func (e *ValidationError) Error() string {
 	return fmt.Sprintf("datatree: %d validation violation(s): %s",
 		len(e.Violations), strings.Join(e.Violations, "; "))
+}
+
+// ValidationOptions controls additional data-tree validation. Its zero value
+// performs the same checks as Validate.
+type ValidationOptions struct {
+	// LeafRefPredicates checks required leafref paths with YANG list-key
+	// predicates on leaves and leaf-lists, including typedefs. Leafref members
+	// of unions are outside its scope. ApplyDefaults first to include default
+	// selector or target values in the lookup.
+	LeafRefPredicates bool
 }
 
 // Validate checks: mandatory leaves and choices present, list / leaf-list
@@ -46,9 +57,16 @@ func (e *ValidationError) Error() string {
 // unchecked. Use libyangbackend with the surrounding data for full validation
 // of supported schemas. Verify device-specific patterns separately.
 func (t *Tree) Validate() error {
+	return t.ValidateWithOptions(ValidationOptions{})
+}
+
+// ValidateWithOptions runs Validate's checks and any enabled optional checks.
+// A leafref path evaluation error stops validation before the must/when pass.
+// Earlier ordinary violations are joined to the evaluation error.
+func (t *Tree) ValidateWithOptions(opts ValidationOptions) error {
 	var violations []string
 	root := t.xroot()
-	v := validator{root: root, out: &violations}
+	v := validator{root: root, out: &violations, opts: opts}
 	err := v.level(root, topLevelSchema(t.modules...), [][]*node{t.roots}, "")
 	if err == nil {
 		err = t.checkMustWhen(&violations)
@@ -67,8 +85,10 @@ func (t *Tree) Validate() error {
 // data. Driving from the schema (not the data) is what surfaces
 // absent-but-required nodes.
 type validator struct {
-	root *xnode
-	out  *[]string
+	leafRefPaths map[cambium.SchemaNodeRef]*predicatedLeafRefPath
+	opts         ValidationOptions
+	root         *xnode
+	out          *[]string
 }
 
 func (v *validator) report(format string, args ...any) {
@@ -122,30 +142,58 @@ func (v *validator) nodes(parent *xnode, schema []cambium.SchemaNodeRef, present
 				// RFC 7950 §7.7.1: state leaf-lists may repeat a value.
 				checkLeafListUnique(dn, childPath, v.out)
 			}
-			if ti, ok := sn.LeafType(); ok {
-				for i, value := range dn.values {
-					valuePath := fmt.Sprintf("%s[%d]", childPath, i)
-					if err := validateLeafValue(ti, value, valuePath, sn.Module().Name(), v.out); err != nil {
-						return err
-					}
-					if err := checkLeafRefInstance(sn, value, ancestors, valuePath, v.out); err != nil {
-						return err
-					}
-				}
+			fallthrough
+		case sn.IsLeaf():
+			if err := v.leafValues(parent, sn, dn, ancestors, childPath); err != nil {
+				return err
 			}
 		case sn.IsContainer():
 			if err := v.level(firstMatchingChildXNode(parent, sn), levelSchema(sn), appendFrame(ancestors, dn.children), childPath); err != nil {
 				return err
 			}
-		case sn.IsLeaf():
-			if ti, ok := sn.LeafType(); ok {
-				if err := validateLeafValue(ti, dn.value, childPath, sn.Module().Name(), v.out); err != nil {
-					return err
-				}
-			}
-			if err := checkLeafRefInstance(sn, dn.value, ancestors, childPath, v.out); err != nil {
-				return err
-			}
+		}
+	}
+	return nil
+}
+
+// leafValues validates each scalar at its instance path, including each
+// referring leaf-list element in the XPath view of its enclosing list entry.
+func (v *validator) leafValues(parent *xnode, sn cambium.SchemaNodeRef, dn *node, ancestors [][]*node, path string) error {
+	ti, ok := sn.LeafType()
+	if !ok {
+		return nil
+	}
+	lr, _ := ti.Resolved().(cambium.ResolvedLeafRef)
+	expr, _ := lr.Path()
+	var referring []*xnode
+	predicated := v.opts.LeafRefPredicates && lr.RequireInstance() && strings.Contains(expr, "[")
+	values := dn.values
+	if sn.IsLeaf() {
+		values = []json.RawMessage{dn.value}
+	}
+	if predicated {
+		referring = matchingChildXNodes(parent, sn)
+		if len(referring) != len(values) {
+			return fmt.Errorf("%s: cannot locate referring instances for leafref path %q", path, expr)
+		}
+	}
+	for i, value := range values {
+		valuePath := path
+		if sn.IsLeafList() {
+			valuePath = fmt.Sprintf("%s[%d]", path, i)
+		}
+		if err := validateLeafValue(ti, value, valuePath, sn.Module().Name(), v.out); err != nil {
+			return err
+		}
+		if !lr.RequireInstance() || expr == "" {
+			continue
+		}
+		var current *xnode
+		if predicated {
+			current = referring[i]
+		}
+		if err := v.checkLeafRefInstance(sn, lr, expr, value, ancestors, valuePath, current); err != nil {
+			return err
 		}
 	}
 	return nil

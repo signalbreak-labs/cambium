@@ -174,6 +174,21 @@ on the device. Verify those patterns separately.
   growing XPath subset. Ordinary violations return a `*ValidationError`. Matcher
   operational failures return their wrapped typed cause, optionally joined with
   violations already found.
+- `tree.ValidateWithOptions(datatree.ValidationOptions{LeafRefPredicates: true})`
+  also checks list-key predicates such as `/m:user[m:name=current()/../m:sel]/m:alias`.
+  The alias must occur in a row selected by that referring instance's `sel`.
+  A missing match is an ordinary `*ValidationError`. If the path cannot be
+  evaluated, the method returns an evaluation error with the path. This includes
+  cyclic target chains retained by vendor-compatible schema loading. An evaluation
+  error stops validation before the `must`/`when` pass and carries any ordinary
+  violations already found. The option checks leaves and leaf-lists whose resolved
+  type is a required leafref, including typedefs. Leafref members of unions are
+  outside its scope. A leafref with `require-instance false` needs no target.
+  The zero-value options run the same checks as `Validate()`.
+  When a selector or target depends on a schema default, call `ApplyDefaults()`,
+  check its error, then call `ValidateWithOptions` on the same tree.
+  Each reference can scan every candidate row. Measure validation time on
+  representative data before enabling this option on large lists.
 - `(*Tree).ApplyDefaults() error` fills absent leaves and leaf-lists with their schema
   defaults inside the data that is present. On error, the original tree (including
   nested values and ordering) is unchanged.
@@ -240,7 +255,8 @@ several modules. It does **not** yet handle:
   plus the YANG functions `re-match`, `bit-is-set`, `derived-from`, and
   `derived-from-or-self`, and **skips** `deref()` (and any other unimplemented
   function) rather than mis-evaluating it. Validation that depends on an
-  unsupported construct is skipped, not failed. Operational errors from supported
+  unsupported construct is skipped by default. With `LeafRefPredicates` enabled,
+  unsupported predicated leafref paths return an error. Operational errors from supported
   `re-match` expressions are returned; unreachable operands of `and`/`or` stay
   unevaluated.
 
