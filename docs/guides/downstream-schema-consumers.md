@@ -247,6 +247,10 @@ only as lookup indexes. Same-local augmented siblings are matched using qualifie
 identity so a change to one augmenting module's `state` leaf is not confused with
 another module's same-local-name sibling.
 
+An empty schema diff is not proof that generated artifacts are unchanged.
+Regenerate when models, load options, generator options, or the SDK change.
+Compare the resulting artifacts independently.
+
 ## Leafref and identity helpers
 
 Use `cambium.ResolveLeafref(node)` for a single leafref hop and
