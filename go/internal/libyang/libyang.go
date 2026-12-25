@@ -294,13 +294,18 @@ func (c *RawContext) ParseData(format Format, parseOptions uint32, data []byte) 
 		cdata = C.CString(string(data))
 		defer C.free(unsafe.Pointer(cdata))
 	}
+	var validateOptions uint32
+	if parseOptions&ParseNoState != 0 && parseOptions&ParseOnly == 0 {
+		validateOptions |= ValidateNoState
+	}
 	var tree *C.struct_lyd_node
-	rc := C.lyd_parse_data_mem(c.ctx, cdata, format.c(), C.uint32_t(parseOptions), 0, &tree) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+	rc := C.lyd_parse_data_mem(c.ctx, cdata, format.c(), C.uint32_t(parseOptions), C.uint32_t(validateOptions), &tree) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
 	runtime.KeepAlive(keepAlive)
 	if rc != C.LY_SUCCESS {
 		return nil, lyError(c.ctx, "parse data", int(rc))
 	}
-	if tree == nil {
+	// Without implicit state defaults a validated config datastore may have no roots.
+	if tree == nil && validateOptions&ValidateNoState == 0 {
 		return nil, fmt.Errorf("parse data returned a null tree")
 	}
 	return newRawDataTree(tree, c, c.ctx), nil
@@ -386,7 +391,7 @@ func newRawDataTree(tree *C.struct_lyd_node, owner *RawContext, ctx *C.struct_ly
 }
 
 func (t *RawDataTree) requireContext() error {
-	if t == nil || t.ctx == nil {
+	if t == nil || t.ctx == nil || atomic.LoadInt32(&t.released) != 0 {
 		return ErrContextClosed
 	}
 	return nil
@@ -720,6 +725,9 @@ func (t *RawDataTree) Duplicate() (*RawDataTree, error) {
 	if ctxErr != nil {
 		return nil, ctxErr
 	}
+	if t.tree == nil {
+		return newRawDataTree(nil, t.owner, t.ctx), nil
+	}
 	first := C.lyd_first_sibling(t.tree)
 	var out *C.struct_lyd_node
 	rc := C.lyd_dup_siblings(first, nil, C.uint32_t(C.LYD_DUP_RECURSIVE|C.LYD_DUP_WITH_FLAGS), &out) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
@@ -842,7 +850,7 @@ func (t *RawDataTree) Validate(options uint32) error {
 	if ctxErr != nil {
 		return ctxErr
 	}
-	rc := C.lyd_validate_all(&t.tree, nil, C.uint32_t(options), nil) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+	rc := C.lyd_validate_all(&t.tree, t.ctx, C.uint32_t(options), nil) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
 	if rc != C.LY_SUCCESS {
 		return lyError(t.ctx, "validate", int(rc))
 	}
@@ -879,6 +887,9 @@ func (t *RawDataTree) FindNode(path string) (*C.struct_lyd_node, bool, error) {
 	ctxErr := t.requireContext()
 	if ctxErr != nil {
 		return nil, false, ctxErr
+	}
+	if t.tree == nil {
+		return nil, false, nil
 	}
 	cpath := C.CString(path)
 	defer C.free(unsafe.Pointer(cpath))
@@ -976,6 +987,16 @@ func (t *RawDataTree) XPathPaths(xpath string) ([]string, error) {
 	cxpath := C.CString(xpath)
 	defer C.free(unsafe.Pointer(cxpath))
 	var set *C.struct_ly_set
+	if t.tree == nil {
+		// The data evaluator needs a root node. Check the XPath against the
+		// schema for diagnostics, then discard any schema matches.
+		rc := C.lys_find_xpath(t.ctx, nil, cxpath, 0, &set) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+		if rc != C.LY_SUCCESS {
+			return nil, lyError(t.ctx, "xpath", int(rc))
+		}
+		C.ly_set_free(set, (*[0]byte)(nil))
+		return nil, nil
+	}
 	rc := C.lyd_find_xpath(t.tree, cxpath, &set) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
 	if rc != C.LY_SUCCESS {
 		return nil, lyError(t.ctx, "xpath", int(rc))
@@ -1074,7 +1095,7 @@ func (t *RawDataTree) ValidateCollect(options uint32) ([]RawDiagnostic, error) {
 	defer C.ly_log_options(prev)
 
 	C.ly_err_clean(t.ctx, nil)
-	rc := C.lyd_validate_all(&t.tree, nil, C.uint32_t(options), nil) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+	rc := C.lyd_validate_all(&t.tree, t.ctx, C.uint32_t(options), nil) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
 	if t.tree != nil {
 		t.tree = C.lyd_first_sibling(t.tree)
 	}
