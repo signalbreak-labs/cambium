@@ -46,3 +46,10 @@ recorded in `/VERSIONS`.
 
 PCRE2 is the regular-expression engine required by libyang. The pinned version
 is recorded in `/VERSIONS`.
+
+## xxHash (optional system header)
+
+When libyang detects xxHash, the static Go backend compiles the selected
+implementation from the system xxhash.h. See the upstream project at
+https://github.com/Cyan4973/xxHash and the BSD-2-Clause notice in
+`go/internal/libyang/XXHASH-LICENSE`.
