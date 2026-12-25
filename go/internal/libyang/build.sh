@@ -85,7 +85,8 @@ fi
 STAGE="$(mktemp -d "$BUILD/libyang-stage.XXXXXXXX")"
 trap 'chmod -R u+w "$STAGE"; rm -rf "$STAGE"' EXIT
 STAGED="$STAGE/source"
-cp -R "$LIBYANG_SRC" "$STAGED"
+# A symlinked source or plugin must become a private copy before editing.
+cp -RL "$LIBYANG_SRC" "$STAGED"
 chmod u+w "$STAGED/$XPATH_SRC"
 sed -e 's/ly_temp_log_options(&temp_lo);/uint32_t *prev_lo = &/' \
     -e 's/ly_temp_log_options(NULL);/ly_temp_log_options(prev_lo);/' \
