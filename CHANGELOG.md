@@ -5,8 +5,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- `libyangbackend.Context.ParseWithValidation` accepts an explicit validation
+  mode and returns structured diagnostics in a single parse call (#70).
+- The experimental pure-Go data tree can check leafref list-key predicates
+  with `ValidateWithOptions` and `ValidationOptions.LeafRefPredicates` (#83).
+  `Validate()` keeps its existing behavior. Apply defaults first if the lookup
+  needs them. `ResolvedLeafRef.ResolvePathPrefix` resolves explicit prefixes in
+  the declaring module or submodule.
+
 ### Fixed
 
+- Independent trees can validate concurrently. Each call collects its own
+  diagnostics, including after parsing XPath values (#62). Rebuild the native
+  archives when upgrading and use `go build -a` after replacing them in place.
+- Go module archives now include the native sources. Static builds use the
+  selected XXHash implementation without requiring downstream `-lxxhash`.
+  Keep the hash choice consistent when sharing stored LYB data.
 - When parsing and validating in one call with `NoState`, the libyang
   backend now validates only configuration data. It omits implicit state defaults
   and accepts valid configurations with no root nodes (#70).

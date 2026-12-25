@@ -81,3 +81,75 @@ func BenchmarkBackendParseValidateSerialize(b *testing.B) {
 		tree.Close()
 	}
 }
+
+// BenchmarkValidateParallel measures one parse, validation and close per
+// request on a shared context. Set CAMBIUM_BENCH_DIR to use a larger corpus
+// with implemented modules in models/, dependencies in imports/ and a valid
+// configuration document in data.json. Schema loading is outside the timer.
+func BenchmarkValidateParallel(b *testing.B) {
+	var ctx *cambium.Context
+	var data []byte
+	if dir := os.Getenv("CAMBIUM_BENCH_DIR"); dir != "" {
+		ctx, data = benchmarkCorpus(b, dir)
+	} else {
+		ctx = benchmarkValidationContext(b)
+		data = []byte(`{"cambium-validation-demo:top":{"name":"open","ref":"open","z":"ok"}}`)
+	}
+	pm := cambium.ParseMode{Strict: true, ParseOnly: true}
+	vm := cambium.ValidateMode{NoState: true, MultiError: true}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			tree, err := ctx.Parse(cambium.FormatJSONIETF, pm, data)
+			if err != nil {
+				b.Error(err)
+				return
+			}
+			err = tree.Validate(vm)
+			tree.Close()
+			if err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}
+
+func benchmarkCorpus(b *testing.B, dir string) (ctx *cambium.Context, data []byte) {
+	b.Helper()
+	ctx, err := cambium.NewContext()
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(ctx.Close)
+	models := filepath.Join(dir, "models")
+	for _, path := range []string{models, filepath.Join(dir, "imports")} {
+		if err := ctx.SetSearchPath(path); err != nil {
+			b.Fatal(err)
+		}
+	}
+	entries, err := os.ReadDir(models)
+	if err != nil {
+		b.Fatal(err)
+	}
+	loaded := 0
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".yang" {
+			continue
+		}
+		if err := ctx.LoadModuleFromPath(filepath.Join(models, entry.Name())); err != nil {
+			b.Fatal(err)
+		}
+		loaded++
+	}
+	if loaded == 0 {
+		b.Fatal("no YANG modules in models/")
+	}
+	data, err = os.ReadFile(filepath.Join(dir, "data.json"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Logf("loaded %d modules and %d input bytes", loaded, len(data))
+	return ctx, data
+}

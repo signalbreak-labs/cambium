@@ -16,6 +16,14 @@ This runs the two-stage CMake build pinned by /VERSIONS.
 2. **libyang** → static, `-fPIC`, `ENABLE_LYD_PRIV=OFF`, linked against the
    staged PCRE2, into `.build/libyang-install`.
 
+The pinned libyang `xpath1.0` type plugin temporarily changes logging while
+parsing a value. It clears the caller's thread-local options on return, which
+can discard earlier diagnostics from a multi-error validation. The build script
+restores the previous options in a private source copy under `.build/_deps/`.
+It checks the two upstream calls before applying the change. Revisit this
+workaround when changing the pin. The vendored snapshot and the standalone
+yanglint oracle keep their original sources.
+
 The upstream build probes for XXHash. If found, the static engine uses
 the implementation in `xxhash.h` for the selected algorithm so the Go
 link does not need `-lxxhash`. The independent yanglint build retains

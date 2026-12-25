@@ -24,6 +24,19 @@ package libyang
 #include <libyang/libyang.h>
 #include <libyang/metadata.h>
 
+// libyang retains this pointer until the pinned thread restores its prior
+// options. The shared value is read-only and must live in C memory.
+static uint32_t cam_log_options = LY_LOLOG | LY_LOSTORE;
+
+static uint32_t *cam_collect_errors(void) {
+    return ly_temp_log_options(&cam_log_options);
+}
+
+// A stale archive can lose the override inside the xpath1.0 plugin.
+static int cam_collection_intact(void) {
+    return cam_collect_errors() == &cam_log_options;
+}
+
 // lyd_parent is a function-like macro in libyang, so it cannot be called from
 // cgo directly. Wrap it (and normalize the return to a generic node pointer).
 static struct lyd_node *cam_lyd_parent(struct lyd_node *node) {
@@ -73,10 +86,6 @@ import (
 	"sync/atomic"
 	"unsafe" //nolint:gocritic // dupImport false positive: gocritic pairs "unsafe" with the cgo "C" pseudo-import
 )
-
-// validateLogMu protects the ctx-global libyang error-log options and the
-// ly_err_item list during multi-error validation collection.
-var validateLogMu sync.Mutex
 
 // ErrContextClosed is returned by RawContext operations invoked after Close.
 var ErrContextClosed = errors.New("libyang: context closed")
@@ -276,9 +285,20 @@ func checkNul(data []byte) error {
 
 // ParseData parses a whole data document in a single cgo call.
 func (c *RawContext) ParseData(format Format, parseOptions uint32, data []byte) (*RawDataTree, error) {
+	tree, _, err := c.parseData(format, parseOptions, 0, data, false)
+	return tree, err
+}
+
+// ParseDataCollect runs parsing and validation together. Exactly one of a
+// complete tree, engine diagnostics or an operational error is returned.
+func (c *RawContext) ParseDataCollect(format Format, parseOptions, validateOptions uint32, data []byte) (*RawDataTree, []RawDiagnostic, error) {
+	return c.parseData(format, parseOptions, validateOptions, data, true)
+}
+
+func (c *RawContext) parseData(format Format, parseOptions, validateOptions uint32, data []byte, collect bool) (*RawDataTree, []RawDiagnostic, error) {
 	defer pinToOSThread()()
 	if err := c.acquire(); err != nil { //nolint:gocritic // uncheckedInlineErr false positive on cgo-rewritten body
-		return nil, err
+		return nil, nil, err
 	}
 	defer c.release()
 	defer c.holdSchema()()
@@ -289,26 +309,33 @@ func (c *RawContext) ParseData(format Format, parseOptions uint32, data []byte) 
 		cdata = (*C.char)(unsafe.Pointer(&keepAlive[0]))
 	} else {
 		if err := checkNul(data); err != nil { //nolint:gocritic // uncheckedInlineErr false positive on cgo-rewritten body
-			return nil, err
+			return nil, nil, err
 		}
 		cdata = C.CString(string(data))
 		defer C.free(unsafe.Pointer(cdata))
 	}
-	var validateOptions uint32
 	if parseOptions&ParseNoState != 0 && parseOptions&ParseOnly == 0 {
 		validateOptions |= ValidateNoState
+	}
+	if collect {
+		defer collectErrors(c.ctx)()
 	}
 	var tree *C.struct_lyd_node
 	rc := C.lyd_parse_data_mem(c.ctx, cdata, format.c(), C.uint32_t(parseOptions), C.uint32_t(validateOptions), &tree) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
 	runtime.KeepAlive(keepAlive)
 	if rc != C.LY_SUCCESS {
-		return nil, lyError(c.ctx, "parse data", int(rc))
+		if collect && rc == C.LY_EVALID {
+			diagnostics, err := readDiagnostics(c.ctx, true)
+			return nil, diagnostics, err
+		}
+		return nil, nil, lyError(c.ctx, "parse data", int(rc))
 	}
-	// Without implicit state defaults a validated config datastore may have no roots.
-	if tree == nil && validateOptions&ValidateNoState == 0 {
-		return nil, fmt.Errorf("parse data returned a null tree")
+	// Successful validation can produce an empty datastore. Preserve the
+	// legacy Parse null-tree check outside configuration-only validation.
+	if tree == nil && !collect && validateOptions&ValidateNoState == 0 {
+		return nil, nil, fmt.Errorf("parse data returned a null tree")
 	}
-	return newRawDataTree(tree, c, c.ctx), nil
+	return newRawDataTree(tree, c, c.ctx), nil, nil
 }
 
 // ParseOp parses an RPC, action, or notification document.
@@ -1088,13 +1115,7 @@ func (t *RawDataTree) ValidateCollect(options uint32) ([]RawDiagnostic, error) {
 		return nil, ctxErr
 	}
 
-	validateLogMu.Lock()
-	defer validateLogMu.Unlock()
-
-	prev := C.ly_log_options(C.uint32_t(C.LY_LOLOG | C.LY_LOSTORE))
-	defer C.ly_log_options(prev)
-
-	C.ly_err_clean(t.ctx, nil)
+	defer collectErrors(t.ctx)()
 	rc := C.lyd_validate_all(&t.tree, t.ctx, C.uint32_t(options), nil) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
 	if t.tree != nil {
 		t.tree = C.lyd_first_sibling(t.tree)
@@ -1102,15 +1123,36 @@ func (t *RawDataTree) ValidateCollect(options uint32) ([]RawDiagnostic, error) {
 	t.incrementGen()
 
 	if rc == C.LY_SUCCESS {
-		C.ly_err_clean(t.ctx, nil)
 		return nil, nil
 	}
 	if rc != C.LY_EVALID {
 		return nil, lyError(t.ctx, "validate", int(rc))
 	}
 
+	// Preserve Validate's existing list, including any engine warnings.
+	return readDiagnostics(t.ctx, false)
+}
+
+// The caller must stay on its pinned OS thread until cleanup. This isolates
+// collection from both concurrent parses and other trees on the same context.
+func collectErrors(ctx *C.struct_ly_ctx) func() {
+	prev := C.cam_collect_errors()
+	C.ly_err_clean(ctx, nil)
+	return func() {
+		C.ly_err_clean(ctx, nil)
+		C.ly_temp_log_options(prev)
+	}
+}
+
+func readDiagnostics(ctx *C.struct_ly_ctx, errorsOnly bool) ([]RawDiagnostic, error) {
+	if C.cam_collection_intact() == 0 {
+		return nil, fmt.Errorf("libyang lost diagnostic collection during validation, rebuild the native archives")
+	}
 	var out []RawDiagnostic
-	for item := C.ly_err_first(t.ctx); item != nil; item = item.next {
+	for item := C.ly_err_first(ctx); item != nil; item = item.next {
+		if errorsOnly && item.level != C.LY_LLERR {
+			continue
+		}
 		out = append(out, RawDiagnostic{
 			Message:    cgoString(item.msg),
 			DataPath:   cgoString(item.data_path),
@@ -1120,10 +1162,8 @@ func (t *RawDataTree) ValidateCollect(options uint32) ([]RawDiagnostic, error) {
 		})
 	}
 	if len(out) == 0 {
-		C.ly_err_clean(t.ctx, nil)
-		return nil, fmt.Errorf("validate: validation failed (LY_EVALID) but libyang produced no retrievable diagnostics")
+		return nil, fmt.Errorf("validation failed (LY_EVALID) but libyang produced no retrievable diagnostics")
 	}
-	C.ly_err_clean(t.ctx, nil)
 	return out, nil
 }
 

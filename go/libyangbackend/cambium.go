@@ -159,9 +159,9 @@ func DefaultSerializeFlags() SerializeFlags {
 type ValidateMode struct {
 	// NoState rejects state data (LYD_VALIDATE_NO_STATE).
 	NoState bool
-	// Present validates only nodes that exist (LYD_VALIDATE_PRESENT).
+	// Present validates only modules with data (LYD_VALIDATE_PRESENT).
 	Present bool
-	// MultiError accumulates every error (LYD_VALIDATE_MULTI_ERROR).
+	// MultiError requests continued validation after errors (LYD_VALIDATE_MULTI_ERROR).
 	MultiError bool
 }
 
@@ -360,6 +360,31 @@ func (c *Context) Parse(format Format, mode ParseMode, data []byte) (*DataTree, 
 	raw, err := c.raw.ParseData(format.raw(), opts, data)
 	if err != nil {
 		return nil, wrap("parse", err)
+	}
+	return &DataTree{owner: c, raw: raw}, nil
+}
+
+// ParseWithValidation parses and validates in a single engine call. ParseOnly
+// is incompatible with this method. NoState in either mode applies to both
+// stages. On failure no tree is returned and the context keeps its previous freeze state.
+// Parse errors retain RuleCodeParse. Use errors.As with *ValidationErrors to
+// inspect diagnostics when available. MultiError requests all diagnostics
+// the engine can produce, but a syntax error can stop parsing early.
+func (c *Context) ParseWithValidation(format Format, mode ParseMode, validation ValidateMode, data []byte) (*DataTree, error) {
+	if mode.ParseOnly {
+		return nil, wrap("parse", fmt.Errorf("ParseOnly cannot be used with ParseWithValidation"))
+	}
+	mode.NoState = mode.NoState || validation.NoState
+	opts, err := mode.raw()
+	if err != nil {
+		return nil, err
+	}
+	raw, diagnostics, err := c.raw.ParseDataCollect(format.raw(), opts, validation.raw(), data)
+	if err != nil {
+		return nil, wrap("parse", err)
+	}
+	if ve := validationErrors(diagnostics, RuleCodeParse); ve != nil {
+		return nil, wrap("parse", ve)
 	}
 	return &DataTree{owner: c, raw: raw}, nil
 }

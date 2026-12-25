@@ -48,7 +48,7 @@ const (
 
 // Diagnostic is one structured validation diagnostic from the engine.
 type Diagnostic struct {
-	// Code is the stable top-level rule code (always RuleCodeValidate here).
+	// Code is the stable top-level rule code (RuleCodeParse for ParseWithValidation and RuleCodeValidate for Validate).
 	Code RuleCode
 	// Message is the human-readable message from the engine.
 	Message string
@@ -109,8 +109,8 @@ func (v *ValidationErrors) Error() string {
 
 // Validate validates the tree. If validation fails, the returned error wraps a
 // *ValidationErrors that can be recovered with errors.As. Validation is safe on
-// independent trees that share a frozen Context; libyang validation-log
-// collection is serialized process-wide by the backend.
+// independent trees that share a frozen Context. Each call collects diagnostics
+// on its own pinned OS thread.
 func (t *DataTree) Validate(mode ValidateMode) error {
 	ve, err := t.validateCollect(mode)
 	if err != nil {
@@ -125,6 +125,14 @@ func (t *DataTree) Validate(mode ValidateMode) error {
 // validateCollect validates the tree and returns every diagnostic libyang
 // produced. A successful validation returns (nil, nil).
 func (t *DataTree) validateCollect(mode ValidateMode) (*ValidationErrors, error) {
+	raws, err := t.raw.ValidateCollect(mode.raw())
+	if err != nil {
+		return nil, wrap("validate", err)
+	}
+	return validationErrors(raws, RuleCodeValidate), nil
+}
+
+func (mode ValidateMode) raw() uint32 {
 	var opts uint32
 	if mode.NoState {
 		opts |= libyang.ValidateNoState
@@ -135,23 +143,23 @@ func (t *DataTree) validateCollect(mode ValidateMode) (*ValidationErrors, error)
 	if mode.MultiError {
 		opts |= libyang.ValidateMultiError
 	}
-	raws, err := t.raw.ValidateCollect(opts)
-	if err != nil {
-		return nil, wrap("validate", err)
-	}
+	return opts
+}
+
+func validationErrors(raws []libyang.RawDiagnostic, code RuleCode) *ValidationErrors {
 	if len(raws) == 0 {
-		return nil, nil
+		return nil
 	}
 	out := make([]Diagnostic, len(raws))
 	for i, raw := range raws {
-		out[i] = diagnosticFromRaw(raw)
+		out[i] = diagnosticFromRaw(raw, code)
 	}
-	return &ValidationErrors{diagnostics: out}, nil
+	return &ValidationErrors{diagnostics: out}
 }
 
-func diagnosticFromRaw(raw libyang.RawDiagnostic) Diagnostic {
+func diagnosticFromRaw(raw libyang.RawDiagnostic, code RuleCode) Diagnostic {
 	return Diagnostic{
-		Code:           RuleCodeValidate,
+		Code:           code,
 		Message:        raw.Message,
 		DataPath:       raw.DataPath,
 		SchemaPath:     raw.SchemaPath,

@@ -89,8 +89,8 @@ boundary, and it is a real trade-off, not a formality.
   borrowed handles (`NodeRef`, ordered-list handles, diffs) are **not**
   concurrency-safe — give each goroutine its own tree (`Duplicate()` when needed)
   or serialize access.
-  Backend validation is safe on independent trees, but validation-log collection is
-  serialized process-wide today.
+  Backend validation collects diagnostics independently on each pinned OS thread.
+  Calls on separate trees can validate concurrently, even with a shared context.
 
 In exchange you get the complete, mature RFC-7950 data engine. The pure tiers never
 reach the backend: `//go:build cgo` tags and the import-closure check keep it
