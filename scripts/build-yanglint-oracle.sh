@@ -36,7 +36,7 @@ fi
 
 PCRE2_INSTALL="$BUILD/pcre2-install"
 ORACLE_INSTALL="$BUILD/yanglint-oracle-install"
-ORACLE_BUILD="$BUILD/yanglint-oracle-build"
+ORACLE_BUILD="$BUILD/_deps/yanglint-oracle-build"
 
 if [ -x "$ORACLE_INSTALL/bin/yanglint" ]; then
   echo "already built: $ORACLE_INSTALL/bin/yanglint"

@@ -84,9 +84,10 @@ local replacement. Pure-Go users can skip the native build entirely.
 
 ### From a Cambium checkout
 
-Build once from the repository root. When switching from the old `vendor/`
-layout, start with a clean `go/internal/libyang/.build/` directory because
-CMake records the original source paths.
+Build once from the repository root. The new source layout uses separate
+CMake build directories so old `vendor/` cache paths do not interfere.
+Start with a clean `go/internal/libyang/.build/` when changing toolchains,
+C sources or host libraries.
 
 ```bash
 bash go/internal/libyang/build.sh
