@@ -116,7 +116,7 @@ func BenchmarkValidateParallel(b *testing.B) {
 	})
 }
 
-func benchmarkCorpus(b *testing.B, dir string) (*cambium.Context, []byte) {
+func benchmarkCorpus(b *testing.B, dir string) (ctx *cambium.Context, data []byte) {
 	b.Helper()
 	ctx, err := cambium.NewContext()
 	if err != nil {
@@ -146,7 +146,7 @@ func benchmarkCorpus(b *testing.B, dir string) (*cambium.Context, []byte) {
 	if loaded == 0 {
 		b.Fatal("no YANG modules in models/")
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "data.json"))
+	data, err = os.ReadFile(filepath.Join(dir, "data.json"))
 	if err != nil {
 		b.Fatal(err)
 	}
