@@ -6,6 +6,7 @@
 package libyang
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,10 +49,16 @@ func TestRawDataTreeNewDataCarriesContext(t *testing.T) {
 		t.Fatal("NewData ctx pointer mismatch")
 	}
 
+	if err := tree.Validate(ValidateNoState); err != nil {
+		t.Errorf("Validate empty tree: %v", err)
+	}
 	// Close on an empty tree must be safe (the finalizer guards nil tree).
 	tree.Close()
 	if tree.tree != nil {
 		t.Fatal("Close did not nil the tree pointer")
+	}
+	if err := tree.Validate(ValidateNoState); !errors.Is(err, ErrContextClosed) {
+		t.Fatalf("Validate closed tree = %v, want ErrContextClosed", err)
 	}
 }
 

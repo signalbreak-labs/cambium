@@ -61,7 +61,7 @@ type ParseMode struct {
 	Opaque bool
 	// ParseOnly parses without validating (LYD_PARSE_ONLY).
 	ParseOnly bool
-	// NoState ignores state data during parsing (LYD_PARSE_NO_STATE).
+	// NoState rejects state data and excludes it from validation during parsing.
 	NoState bool
 	// LybModUpdate skips LYB module revision checks (LYD_PARSE_LYB_SKIP_MODULE_CHECK).
 	LybModUpdate bool

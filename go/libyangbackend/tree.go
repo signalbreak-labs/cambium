@@ -503,7 +503,8 @@ func (t *DataTree) Exists(path string) bool {
 }
 
 // Select evaluates an XPath against the tree and returns the matched nodes in
-// document order.
+// document order. On an empty tree, Select checks the expression against the
+// schema and returns no matches. Checking its runtime result type requires data.
 func (t *DataTree) Select(xpath string) (NodeSet, error) {
 	paths, err := t.raw.XPathPaths(xpath)
 	if err != nil {
