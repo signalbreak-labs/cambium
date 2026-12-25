@@ -63,8 +63,9 @@ bash go/internal/libyang/build.sh
 
 This runs a two-stage static CMake build of the vendored PCRE2 and libyang under
 `go/internal/libyang/.build/` (gitignored). The engine SHA and CMake flags are
-pinned in `/VERSIONS`; the build honors that pin so the linked engine is exactly
-the one the conformance corpus was generated against.
+pinned in `/VERSIONS`. The native build applies a [logging compatibility fix](../../go/internal/libyang/BUILD.md)
+in its build directory. Rebuild the archives after upgrading Cambium and use
+`go build -a` if replacing the archives in place.
 
 Then build and test with cgo enabled:
 
@@ -114,7 +115,7 @@ if err := ctx.LoadModule("ordered-user-demo"); err != nil {
 ```
 
 The freeze is enforced. The first data tree the context creates (a successful
-`Parse` or `ParseOp`, or any `NewData`) freezes it for good. After that,
+`Parse`, `ParseWithValidation` or `ParseOp`, or any `NewData`) freezes it for good. After that,
 `LoadModule` and `LoadModuleFromPath` return an `*Error` with `RuleCodeContext`
 (`CAMBIUM_E0001`) that wraps `ErrContextFrozen`, and the schema is left
 unchanged. Loading a module that augments or deviates an existing one makes
@@ -179,7 +180,31 @@ op, err := ctx.ParseOp(cambium.FormatXML, cambium.OpTypeRPC, rpcXML)
 
 ## Validating
 
-`Validate` runs full RFC 7950 semantic validation. On failure it returns an
+Use `ParseWithValidation` to parse and validate a configuration in one engine call
+and get structured diagnostics. Existing `Parse` calls keep their error behavior.
+
+```go
+tree, err := ctx.ParseWithValidation(cambium.FormatJSONIETF,
+    cambium.ParseMode{Strict: true},
+    cambium.ValidateMode{NoState: true, MultiError: true}, input)
+if err != nil {
+    var ve *cambium.ValidationErrors
+    if errors.As(err, &ve) {
+        for _, d := range ve.Diagnostics() {
+            log.Printf("%s [%d]: %s", d.DataPath, d.ValidationCode, d.Message)
+        }
+    }
+    return err
+}
+defer tree.Close()
+```
+
+`NoState` in either argument applies to both stages. `ParseOnly` conflicts with
+this method. Failure returns no tree. The outer error and each available diagnostic
+use `CAMBIUM_E0002` (`RuleCodeParse`). A syntax error can stop the parser early,
+and operational failures may have no structured diagnostics.
+
+To validate an already parsed or edited tree, use `Validate`. It runs full RFC 7950 semantic validation. On failure it returns an
 error that wraps a `*ValidationErrors`; recover it with `errors.As` to inspect
 the structured diagnostics.
 
@@ -199,12 +224,12 @@ if err := tree.Validate(cambium.ValidateMode{Present: true, MultiError: true}); 
 ```
 
 `ValidateMode` carries `NoState` (reject state data), `Present` (validate only
-the nodes that exist, as for a partial datastore), and `MultiError` (accumulate
-every diagnostic rather than stopping at the first). Each `Diagnostic` carries
+modules that have data), and `MultiError` (continue after recoverable errors).
+Mandatory nodes in present modules are still checked. Each `Diagnostic` carries
 `Message`, `DataPath`, `SchemaPath`, `ErrorType`, `ErrorAppTag`, and a
 fine-grained `ValidationCode` — `ValidationMust`, `ValidationWhen`,
 `ValidationMandatory`, `ValidationLeafref`, or `ValidationInvalidValue`. The
-top-level `Code` on a validation failure is always `CAMBIUM_E0003`
+top-level `Code` on failure of standalone `Validate` is `CAMBIUM_E0003`
 (`RuleCodeValidate`); see [rule-codes](../../spec/rule-codes.md).
 
 ## Serializing

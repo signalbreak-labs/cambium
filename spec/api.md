@@ -1365,6 +1365,12 @@ Backend/data-tier fixtures where both sides have a comparable backend.
   On failure returns `ValidationErrors` — a **list** of `Diagnostic`s (data path, schema path,
   `error-type`, `error-app-tag`, `validation_code`) — recovered via `errors.As`. Full
   `must`/`when`/`mandatory`/leafref validation is what this tier adds over the schema-only tiers.
+  `ParseWithValidation(format, parseMode, validateMode, data)` runs both stages together.
+  It rejects `ParseOnly` and applies `NoState` to both stages when either mode requests it.
+  `Present` limits validation to modules with data. `MultiError` requests all recoverable
+  diagnostics. A syntax error may stop parsing. Failure returns no tree and uses
+  `CAMBIUM_E0002` for the error and any structured diagnostics. Standalone `Validate`
+  uses `CAMBIUM_E0003`. The existing `Parse` interface is unchanged.
 - **F · Serialization (Backend/data tier).** Every format (XML / JSON / JSON_IETF / LYB) is
   produced by exactly one in-order walk of the backend's ordered data tree (libyang
   `lyd_node.next/prev` for the libyang backend; the experimental `datatree` walks its own ordered

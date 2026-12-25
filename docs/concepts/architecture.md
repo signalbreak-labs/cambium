@@ -222,10 +222,9 @@ concurrency rules are part of the architecture, not an implementation detail.
   internal locking. Do not share one across goroutines without external
   synchronization; give each goroutine its own (e.g. via `Duplicate()`), or
   serialize access. Borrowed handles (`NodeRef`, ordered-list handles, diffs)
-  inherit the same rule and are invalidated by tree mutations. Backend validation
-  serializes libyang validation-log collection process-wide, but the safe sharing
-  shape is still one independent tree per goroutine. The frozen context is the
-  shared, read-only part; the data tree is the per-operation, mutable part.
+  inherit the same rule and are invalidated by tree mutations. Each backend validation
+  call collects diagnostics on its pinned OS thread and restores that thread's
+  logging options before returning. Independent trees can share a frozen context.
 
 These rules follow directly from the hexagonal placement: the engine is an adapter
 the core does not own, so the contract for using it safely is stated explicitly at

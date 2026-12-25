@@ -70,11 +70,32 @@ cmake -S "$PCRE2_SRC" -B "$BUILD/pcre2-build" \
 cmake --build "$BUILD/pcre2-build" --target install -j "$JOBS"
 
 echo "=== Stage 2: libyang (static) against staged PCRE2 ==="
+# The pinned xpath1.0 plugin clears a caller's thread-local logging options
+# after parsing a value, losing all but the last validation error. Restore
+# the previous pointer in a private build copy. Keep the snapshot and the
+# independent yanglint oracle unchanged. Recheck the workaround on upgrades.
+XPATH_SRC=src/plugins_types/xpath1.0.c
+if [ "$(grep -F 'ly_temp_log_options(' "$LIBYANG_SRC/$XPATH_SRC")" != '    ly_temp_log_options(&temp_lo);
+    ly_temp_log_options(NULL);' ]; then
+  echo "error: review the libyang xpath1.0 logging workaround for this version" >&2
+  exit 1
+fi
+# Use a fresh source and matching CMake cache even after an interrupted
+# build from a read-only Go module. Never remove a caller's build directory.
+STAGE="$(mktemp -d "$BUILD/libyang-stage.XXXXXXXX")"
+trap 'chmod -R u+w "$STAGE"; rm -rf "$STAGE"' EXIT
+STAGED="$STAGE/source"
+cp -R "$LIBYANG_SRC" "$STAGED"
+chmod u+w "$STAGED/$XPATH_SRC"
+sed -e 's/ly_temp_log_options(&temp_lo);/uint32_t *prev_lo = &/' \
+    -e 's/ly_temp_log_options(NULL);/ly_temp_log_options(prev_lo);/' \
+    "$LIBYANG_SRC/$XPATH_SRC" > "$STAGED/$XPATH_SRC"
+
 # libyang's FindPCRE2 only short-circuits on the PLURAL PCRE2_LIBRARIES/_INCLUDE_DIRS;
 # without them it falls through to find_library and links a system pcre2 (or fails
 # outright under cross-toolchains like zig/musl, where no host pcre2 exists). Seed
 # both spellings so it always uses our pinned static lib.
-cmake -S "$LIBYANG_SRC" -B "$BUILD/libyang-build" \
+cmake -S "$STAGED" -B "$STAGE/build" \
   -DBUILD_SHARED_LIBS=OFF \
   -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
   -DCMAKE_PROJECT_libyang_INCLUDE="$HERE/inline-xxhash.cmake" \
@@ -87,7 +108,7 @@ cmake -S "$LIBYANG_SRC" -B "$BUILD/libyang-build" \
   -DPCRE2_INCLUDE_DIR="$PCRE2_INSTALL/include" \
   -DCMAKE_INSTALL_PREFIX="$LIBYANG_INSTALL" \
   -DCMAKE_BUILD_TYPE=Release
-cmake --build "$BUILD/libyang-build" --target install -j "$JOBS"
+cmake --build "$STAGE/build" --target install -j "$JOBS"
 printf '%s\n' "$RECIPE" > "$STAMP"
 
 echo "=== Done ==="
