@@ -2597,7 +2597,7 @@ func pruneRefinedOut(roots, pruned []*schemaNodeData) []*schemaNodeData {
 func (m *moduleData) featureExcludedRelativePath(parent *schemaNodeData, roots []*schemaNodeData, path []string, fromStmt *yangparse.Statement) bool {
 	from := parent
 	for _, step := range path {
-		next := findRelativeSchemaNode(m, roots, []string{step}, fromStmt)
+		next := findRelativeSchemaChild(m, roots, step, fromStmt)
 		if next == nil {
 			_, excluded := m.featureExcludedChild(from, step, fromStmt)
 			return excluded
@@ -2630,10 +2630,18 @@ func (m *moduleData) applyUsesWhen(uses *yangparse.Statement, roots []*schemaNod
 }
 
 func findRelativeSchemaNode(source *moduleData, roots []*schemaNodeData, path []string, fromStmt *yangparse.Statement) *schemaNodeData {
-	if len(path) == 0 {
-		return nil
+	var node *schemaNodeData
+	for _, step := range path {
+		node = findRelativeSchemaChild(source, roots, step, fromStmt)
+		if node == nil {
+			return nil
+		}
+		roots = node.children
 	}
-	head, rest := path[0], path[1:]
+	return node
+}
+
+func findRelativeSchemaChild(source *moduleData, roots []*schemaNodeData, head string, fromStmt *yangparse.Statement) *schemaNodeData {
 	if head == "" || strings.TrimSpace(head) != head {
 		return nil
 	}
@@ -2655,10 +2663,7 @@ func findRelativeSchemaNode(source *moduleData, roots []*schemaNodeData, path []
 		if wantModule != nil && root.module != wantModule {
 			continue
 		}
-		if len(rest) == 0 {
-			return root
-		}
-		return findRelativeSchemaNode(source, root.children, rest, fromStmt)
+		return root
 	}
 	return nil
 }
