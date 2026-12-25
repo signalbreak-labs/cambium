@@ -28,15 +28,15 @@ if [ -n "${CAMBIUM_CC:-}" ]; then
   fi
 fi
 
-# Release-flatten layout: vendor/ takes precedence over workspace third_party.
-if [ -d "$HERE/vendor/libyang" ] && [ -d "$HERE/vendor/pcre2" ]; then
-  PCRE2_SRC="$HERE/vendor/pcre2"
-  LIBYANG_SRC="$HERE/vendor/libyang"
+# Release-flatten layout: _deps/ takes precedence over workspace third_party.
+if [ -d "$HERE/_deps/libyang" ] && [ -d "$HERE/_deps/pcre2" ]; then
+  PCRE2_SRC="$HERE/_deps/pcre2"
+  LIBYANG_SRC="$HERE/_deps/libyang"
 elif [ -d "$ROOT/third_party/pcre2" ] && [ -d "$ROOT/third_party/libyang" ]; then
   PCRE2_SRC="$ROOT/third_party/pcre2"
   LIBYANG_SRC="$ROOT/third_party/libyang"
 else
-  echo "error: no vendored libyang/pcre2 source found (looked in vendor/ and $ROOT/third_party/)" >&2
+  echo "error: no vendored libyang/pcre2 source found (looked in _deps/ and $ROOT/third_party/)" >&2
   exit 1
 fi
 PCRE2_INSTALL="$BUILD/pcre2-install"

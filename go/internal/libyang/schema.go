@@ -11,7 +11,7 @@
 package libyang
 
 /*
-#cgo CFLAGS: -I${SRCDIR}/.build/libyang-install/include -I${SRCDIR}/.build/pcre2-install/include -I${SRCDIR}/vendor/libyang/src -I${SRCDIR}/../../../third_party/libyang/src
+#cgo CFLAGS: -I${SRCDIR}/.build/libyang-install/include -I${SRCDIR}/.build/pcre2-install/include -I${SRCDIR}/_deps/libyang/src -I${SRCDIR}/../../../third_party/libyang/src
 #include <stdlib.h>
 #include <string.h>
 #include <libyang/libyang.h>

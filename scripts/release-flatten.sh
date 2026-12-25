@@ -4,7 +4,7 @@
 # clone them).
 #
 # Output:
-#   go/internal/libyang/vendor/{libyang,pcre2}
+#   go/internal/libyang/_deps/{libyang,pcre2}
 #
 # Tests/ are stripped; LICENSE/NOTICE files are preserved.
 #
@@ -17,26 +17,32 @@ THIRD_PARTY="$ROOT/third_party"
 echo "=== Release flatten ==="
 
 for src in libyang pcre2; do
-  if [ ! -d "$THIRD_PARTY/$src" ]; then
-    echo "error: missing $THIRD_PARTY/$src (run git submodule update --init)" >&2
+  if [ ! -f "$THIRD_PARTY/$src/CMakeLists.txt" ]; then
+    echo "error: missing $THIRD_PARTY/$src (run git submodule update --init --recursive)" >&2
     exit 1
   fi
 done
+if [ ! -f "$THIRD_PARTY/pcre2/deps/sljit/sljit_src/sljitLir.c" ]; then
+  echo "error: missing sljit (run git submodule update --init --recursive)" >&2
+  exit 1
+fi
 
 # ---- Go module -----------------------------------------------------------------
-GO_VENDOR="$ROOT/go/internal/libyang/vendor"
-mkdir -p "$GO_VENDOR"
-rm -rf "$GO_VENDOR/libyang" "$GO_VENDOR/pcre2"
+GO_DEPS="$ROOT/go/internal/libyang/_deps"
+mkdir -p "$GO_DEPS"
+rm -rf "$GO_DEPS/libyang" "$GO_DEPS/pcre2"
 
-echo "Copying C source into go/internal/libyang/vendor ..."
-cp -R "$THIRD_PARTY/libyang" "$GO_VENDOR/libyang"
-cp -R "$THIRD_PARTY/pcre2" "$GO_VENDOR/pcre2"
+echo "Copying C source into go/internal/libyang/_deps ..."
+cp -R "$THIRD_PARTY/libyang" "$GO_DEPS/libyang"
+cp -R "$THIRD_PARTY/pcre2" "$GO_DEPS/pcre2"
 
-rm -rf "$GO_VENDOR/libyang/tests"
-rm -rf "$GO_VENDOR/pcre2/tests" 2>/dev/null || true
+rm -rf "$GO_DEPS/libyang/tests"
+rm -rf "$GO_DEPS/pcre2/tests"
+# Submodule checkout pointers must never travel with a source snapshot.
+find "$GO_DEPS/libyang" "$GO_DEPS/pcre2" -name .git -prune -exec rm -rf {} +
 
 echo "=== Done ==="
 echo "Flattened vendored C is in:"
-echo "  $GO_VENDOR"
+echo "  $GO_DEPS"
 echo ""
 echo "Next: run scripts/check-flattened-build.sh to build the flattened module in isolation."

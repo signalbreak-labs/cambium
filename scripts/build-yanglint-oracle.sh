@@ -25,12 +25,12 @@ if [ -n "${CAMBIUM_CC:-}" ]; then
   fi
 fi
 
-if [ -d "$LIBYANG_BINDINGS/vendor/libyang" ] && [ -d "$LIBYANG_BINDINGS/vendor/pcre2" ]; then
-  LIBYANG_SRC="$LIBYANG_BINDINGS/vendor/libyang"
+if [ -d "$LIBYANG_BINDINGS/_deps/libyang" ] && [ -d "$LIBYANG_BINDINGS/_deps/pcre2" ]; then
+  LIBYANG_SRC="$LIBYANG_BINDINGS/_deps/libyang"
 elif [ -d "$ROOT/third_party/libyang" ] && [ -d "$ROOT/third_party/pcre2" ]; then
   LIBYANG_SRC="$ROOT/third_party/libyang"
 else
-  echo "error: no vendored libyang/pcre2 source found (looked in vendor/ and $ROOT/third_party/)" >&2
+  echo "error: no vendored libyang/pcre2 source found (looked in _deps/ and $ROOT/third_party/)" >&2
   exit 1
 fi
 

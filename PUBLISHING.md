@@ -32,7 +32,12 @@ bash scripts/release-flatten.sh
 ```
 
 This copies `third_party/libyang` and `third_party/pcre2` into
-`go/internal/libyang/vendor/{libyang,pcre2}`.
+`go/internal/libyang/_deps/{libyang,pcre2}`. Go [excludes vendored packages
+from module archives](https://go.dev/ref/mod#zip-files), including files
+under the old nested `vendor/` directory. Stage the intended source files with
+`git add go/internal/libyang/_deps` before running the isolation check.
+If an upstream ignore rule hides a required file, verify it against the
+pinned submodule and use `git add -f -- <path>` for that file.
 
 ## Verify the flattened unit builds in isolation
 
@@ -40,9 +45,10 @@ This copies `third_party/libyang` and `third_party/pcre2` into
 bash scripts/check-flattened-build.sh
 ```
 
-This creates a temporary copy of the Go module (with only the flattened
-`vendor/` C source visible) and builds it. It catches the classic "works in the
-workspace, breaks on publish" drift.
+The check builds a temporary Git repository from tracked paths and their
+current contents. It downloads a tagged module through Go into a fresh cache,
+builds a writable copy without submodules, and runs a separate consumer using
+a local `replace`. Run it again on a clean release checkout before tagging.
 
 ## What stays, what is stripped
 
@@ -66,12 +72,17 @@ time).
    bash scripts/green-bar.sh
    ```
 
-5. Run `bash scripts/release-flatten.sh`.
+5. Run `bash scripts/release-flatten.sh` and stage the updated `_deps/` tree.
 6. Run `bash scripts/check-flattened-build.sh`.
-7. Commit the updated `vendor/` directory.
-8. Pre-flight the tag name, then tag the Go module:
+7. Commit the updated `_deps/` directory on the release branch and verify CI.
+8. From a clean checkout of the approved release commit with recursive
+   submodules, repeat the flatten and isolation checks, then pre-flight the
+   tag name and tag the Go module.
 
    ```bash
+   bash scripts/release-flatten.sh
+   git diff --exit-code -- go/internal/libyang/_deps
+   bash scripts/check-flattened-build.sh
    scripts/check-release-tags.sh go/vX.Y.Z   # must pass before you tag
    git tag -s go/vX.Y.Z -m "Cambium Go vX.Y.Z"   # annotated + signed, like go/v0.4.0
    git push origin go/vX.Y.Z
@@ -82,7 +93,7 @@ time).
    `cambium-conformance-*.tar.gz` corpus package (and its `.sha256`) to the
    release.
 
-> Do not publish from a tree where `vendor/` is missing or stale. The flattened
+> Do not publish from a tree where `_deps/` is missing or stale. The flattened
 > build is the publish gate.
 
 ## Tag hygiene (read before you tag)
