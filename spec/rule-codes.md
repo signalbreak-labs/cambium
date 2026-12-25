@@ -14,7 +14,7 @@ Every Cambium error carries a stable `CAMBIUM_E####` rule code. Codes are assign
 |---|---|---|---|
 | `CAMBIUM_E0000` | Unknown | (fallback) | Unclassified internal error. |
 | `CAMBIUM_E0001` | Context | new context · set search path · load module · schema tree / schema path lookup | Context/schema setup failed (e.g. module not found, bad search dir, missing schema path, module load after the context froze). |
-| `CAMBIUM_E0002` | Parse | parse · parse op | Input could not be parsed: malformed, unknown schema (strict mode), invalid UTF-8, or illegal source characters including interior NUL. |
+| `CAMBIUM_E0002` | Parse | parse · parse with validation · parse op | Parsing failed due to malformed data, unknown schema (strict mode), invalid UTF-8, illegal source characters including interior NUL, or validation during parsing. |
 | `CAMBIUM_E0003` | Validate | validate · merge | RFC-7950 validation failed (`must`/`when`, `mandatory`, leafref, type restriction); also a `merge` conflict where both trees set the same leaf to different values. |
 | `CAMBIUM_E0004` | Serialize | serialize | Serialization to XML/JSON failed. |
 | `CAMBIUM_E0005` | OrderedList | user-ordered list lookup + positional ops | A path/positional list op failed (path not found, index out of range, non-user-ordered target). |
@@ -28,8 +28,8 @@ Every Cambium error carries a stable `CAMBIUM_E####` rule code. Codes are assign
 ## Future (tracked, not v0.1)
 - ~~Refine `E0002`/`E0003` into sub-codes~~ — **resolved by design**: `LY_VECODE` and the
   `error-app-tag` (RFC 8040 §7.1) are surfaced as informational sub-fields (`validation_code`,
-  `error_app_tag`, `data_path`, `schema_path`) on the structured `Diagnostic` carried under the
-  **stable** `E0003`, not as new top-level codes (preserves the append-only contract). See
-  `spec/api.md` §Error contract.
+  `error_app_tag`, `data_path`, `schema_path`) on the structured `Diagnostic`. Each diagnostic
+  keeps the code of the operation that produced it. `ParseWithValidation` uses `E0002`
+  and standalone `Validate` uses `E0003`. See [Error contract](api.md#error-contract).
 - Per-code doc URLs (clippy-style `--explain`) once the docs site exists.
 - A `RuleCode`-aware diff in the migration tooling so goyang/ygot users get mapped diagnostics.

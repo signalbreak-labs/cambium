@@ -191,7 +191,7 @@ if err != nil {
     var ve *cambium.ValidationErrors
     if errors.As(err, &ve) {
         for _, d := range ve.Diagnostics() {
-            log.Printf("%s [%d]: %s", d.DataPath, d.ValidationCode, d.Message)
+            log.Printf("validation failed with code %s [%d]", d.Code, d.ValidationCode)
         }
     }
     return err
@@ -204,19 +204,23 @@ this method. Failure returns no tree. The outer error and each available diagnos
 use `CAMBIUM_E0002` (`RuleCodeParse`). A syntax error can stop the parser early,
 and operational failures may have no structured diagnostics.
 
-To validate an already parsed or edited tree, use `Validate`. It runs full RFC 7950 semantic validation. On failure it returns an
-error that wraps a `*ValidationErrors`; recover it with `errors.As` to inspect
-the structured diagnostics.
+Libyang can also write diagnostics to standard error. Paths and messages may
+contain keys and rejected configuration values. Treat that output as sensitive
+and check where your application forwards it before enabling multi-error collection.
+
+To validate an already parsed or edited tree, use `Validate`. It runs full
+RFC 7950 semantic validation. Use `errors.As` to recover a `*ValidationErrors`
+from a validation failure and inspect the structured diagnostics.
 
 ```go
 if err := tree.Validate(cambium.ValidateMode{Present: true, MultiError: true}); err != nil {
     var ve *cambium.ValidationErrors
     if errors.As(err, &ve) {
         if primary, ok := ve.Primary(); ok {
-            log.Printf("validation failed: %s (%s)", primary.Message, primary.DataPath)
+            log.Printf("first validation code %d", primary.ValidationCode)
         }
         for _, d := range ve.Diagnostics() {
-            log.Printf("  %s [%d]: %s", d.DataPath, d.ValidationCode, d.Message)
+            log.Printf("validation failed with code %s [%d]", d.Code, d.ValidationCode)
         }
     }
     return err
