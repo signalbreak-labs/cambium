@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Two-stage static build of the vendored PCRE2 + libyang for the Go cgo layer.
 # The engine-affecting CMake flags must match the cmake_flags pinned in /VERSIONS
-# (asserted by scripts/diff-engine-config.sh), so every language binding links a
-# byte-identical engine (see spec/ordering-invariants.md §4).
+# (asserted by scripts/diff-engine-config.sh) for consistent backend output
+# across language bindings (see spec/ordering-invariants.md §4).
 #
 # Output: go/internal/libyang/.build/{pcre2-install,libyang-install} (gitignored).
 # cgo references these via ${SRCDIR}/.build/... in build.go.
@@ -10,7 +10,10 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
-BUILD="${CAMBIUM_BUILD_DIR:-$HERE/.build}"
+BUILD_ROOT="${CAMBIUM_BUILD_DIR:-$HERE/.build}"
+# Old CMake caches record absolute vendor/ paths. Use fresh configure
+# directories for the new layout without deleting a caller's build tree.
+BUILD="$BUILD_ROOT/_deps"
 JOBS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
 
 # Optional cross-compiler override (e.g. CAMBIUM_CC="zig cc -target x86_64-linux-musl").
@@ -18,8 +21,8 @@ JOBS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
 # single compiler executable and does not inject host-specific flags.
 if [ -n "${CAMBIUM_CC:-}" ]; then
   if [[ "$CAMBIUM_CC" == *" "* ]]; then
-    CC_WRAPPER="$BUILD/cambium-cc"
-    mkdir -p "$BUILD"
+    CC_WRAPPER="$BUILD_ROOT/cambium-cc"
+    mkdir -p "$BUILD_ROOT"
     printf '#!/bin/sh\nexec %s "$@"\n' "$CAMBIUM_CC" > "$CC_WRAPPER"
     chmod +x "$CC_WRAPPER"
     export CC="$CC_WRAPPER"
@@ -39,8 +42,8 @@ else
   echo "error: no vendored libyang/pcre2 source found (looked in _deps/ and $ROOT/third_party/)" >&2
   exit 1
 fi
-PCRE2_INSTALL="$BUILD/pcre2-install"
-LIBYANG_INSTALL="$BUILD/libyang-install"
+PCRE2_INSTALL="$BUILD_ROOT/pcre2-install"
+LIBYANG_INSTALL="$BUILD_ROOT/libyang-install"
 
 mkdir -p "$BUILD"
 
@@ -49,10 +52,8 @@ if [ -f "$LIBYANG_INSTALL/lib/libyang.a" ] && [ -f "$PCRE2_INSTALL/lib/libpcre2-
   exit 0
 fi
 
-# Old CMake caches record absolute vendor/ paths. Use fresh configure
-# directories for the new layout without deleting a caller's build tree.
 echo "=== Stage 1: PCRE2 (static, -fPIC) ==="
-cmake -S "$PCRE2_SRC" -B "$BUILD/_deps/pcre2-build" \
+cmake -S "$PCRE2_SRC" -B "$BUILD/pcre2-build" \
   -DBUILD_SHARED_LIBS=OFF \
   -DPCRE2_BUILD_PCRE2_8=ON -DPCRE2_BUILD_PCRE2_16=OFF -DPCRE2_BUILD_PCRE2_32=OFF \
   -DPCRE2_BUILD_PCRE2GREP=OFF -DPCRE2_BUILD_TESTS=OFF \
@@ -60,14 +61,14 @@ cmake -S "$PCRE2_SRC" -B "$BUILD/_deps/pcre2-build" \
   -DCMAKE_INSTALL_LIBDIR=lib \
   -DCMAKE_INSTALL_PREFIX="$PCRE2_INSTALL" \
   -DCMAKE_BUILD_TYPE=Release
-cmake --build "$BUILD/_deps/pcre2-build" --target install -j "$JOBS"
+cmake --build "$BUILD/pcre2-build" --target install -j "$JOBS"
 
 echo "=== Stage 2: libyang (static) against staged PCRE2 ==="
 # libyang's FindPCRE2 only short-circuits on the PLURAL PCRE2_LIBRARIES/_INCLUDE_DIRS;
 # without them it falls through to find_library and links a system pcre2 (or fails
 # outright under cross-toolchains like zig/musl, where no host pcre2 exists). Seed
 # both spellings so it always uses our pinned static lib.
-cmake -S "$LIBYANG_SRC" -B "$BUILD/_deps/libyang-build" \
+cmake -S "$LIBYANG_SRC" -B "$BUILD/libyang-build" \
   -DBUILD_SHARED_LIBS=OFF \
   -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
   -DENABLE_LYD_PRIV=OFF \
@@ -79,7 +80,7 @@ cmake -S "$LIBYANG_SRC" -B "$BUILD/_deps/libyang-build" \
   -DPCRE2_INCLUDE_DIR="$PCRE2_INSTALL/include" \
   -DCMAKE_INSTALL_PREFIX="$LIBYANG_INSTALL" \
   -DCMAKE_BUILD_TYPE=Release
-cmake --build "$BUILD/_deps/libyang-build" --target install -j "$JOBS"
+cmake --build "$BUILD/libyang-build" --target install -j "$JOBS"
 
 echo "=== Done ==="
 ls -la "$LIBYANG_INSTALL/lib/libyang.a" "$PCRE2_INSTALL/lib/libpcre2-8.a"
