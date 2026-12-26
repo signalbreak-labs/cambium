@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 signalbreak-labs
+
+//go:build cgo
+
+package libyangbackend_test
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
+	b "github.com/signalbreak-labs/cambium/go/libyangbackend"
+)
+
+// Register both modules before loading either, so callers control which one
+// the engine implements first.
+func conditionalModels(t *testing.T, consumer string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, model := range map[string]string{
+		"provider": `module provider {
+ yang-version 1.1; namespace "urn:provider"; prefix p;
+ leaf enabled {type boolean;}
+ leaf gate {type string; when "/p:enabled = 'true'";}
+ }`,
+		"consumer": `module consumer {
+ yang-version 1.1; namespace "urn:consumer"; prefix c;
+ import provider {prefix p;}
+ import ietf-yang-metadata {prefix md;}
+ md:annotation watch {type instance-identifier;}
+ container top {
+ ` + consumer + `
+ }
+ }`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name+".yang"), []byte(model), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// Conditions in earlier modules can read a node whose own condition has
+// not yet been evaluated. Present changes traversal to data sibling order.
+func TestValidateCrossModuleWhen(t *testing.T) {
+	dir := conditionalModels(t, `
+   leaf x {type string; when "/p:gate = 'open'";}
+   leaf y {type string; must "../x";}`)
+	for _, order := range [][]string{{"consumer", "provider"}, {"provider", "consumer"}} {
+		ctx, err := b.LoadModules([]string{dir}, order, b.LoadOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ctx.Close)
+		for _, present := range []bool{false, true} {
+			for _, test := range []struct {
+				name, extra string
+				multi       bool
+			}{
+				{"when", "", false},
+				{"must", `,"y":"must see x"`, false},
+				{"multiple", `,"y":"must see x"`, true},
+			} {
+				for _, gate := range []string{"shut", "open"} {
+					t.Run(fmt.Sprintf("%s-first/present-%t/%s/%s", order[0], present, test.name, gate), func(t *testing.T) {
+						doc := fmt.Sprintf(`{"consumer:top":{"x":"value"%s},"provider:enabled":true,"provider:gate":%q}`, test.extra, gate)
+						tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true, NoState: true}, []byte(doc))
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer tree.Close()
+						node, err := tree.Get("/consumer:top/x")
+						if err != nil {
+							t.Fatal(err)
+						}
+						err = tree.Validate(b.ValidateMode{NoState: true, Present: present, MultiError: test.multi})
+						assertStale(t, node)
+						if gate == "open" {
+							if err != nil {
+								t.Fatalf("valid dependency rejected: %v", err)
+							}
+							if _, err := tree.Get("/consumer:top/x"); err != nil {
+								t.Fatalf("valid node missing: %v", err)
+							}
+							return
+						}
+						var diagnostics *b.ValidationErrors
+						if !errors.As(err, &diagnostics) {
+							t.Fatalf("expected failed when condition, got %v", err)
+						}
+						primary, ok := diagnostics.Primary()
+						if !ok || primary.DataPath != "/consumer:top/x" || primary.ValidationCode != b.ValidationWhen {
+							t.Fatalf("unexpected diagnostic: %+v", primary)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestValidateWhenChain(t *testing.T) {
+	dir := t.TempDir()
+	for name, model := range map[string]string{
+		"alpha": `module alpha {
+ yang-version 1.1; namespace "urn:alpha"; prefix a;
+ import beta {prefix b;}
+ leaf derived {type string; default "auto"; when "/b:guard = 'open'";}
+ leaf explicit {type string; when "/b:guard = 'open'";}
+ }`,
+		"beta": `module beta {
+ yang-version 1.1; namespace "urn:beta"; prefix b;
+ import gamma {prefix g;}
+ leaf guard {type string; when "/g:enabled = 'yes'";}
+ }`,
+		"gamma": `module gamma {
+ yang-version 1.1; namespace "urn:gamma"; prefix g;
+ leaf enabled {type string; when "/g:mode = 'set'";}
+ leaf mode {type string;}
+ }`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name+".yang"), []byte(model), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, err := b.LoadModules([]string{dir}, []string{"alpha", "beta", "gamma"}, b.LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.Close()
+	for _, tc := range []struct {
+		name, gate, extra    string
+		wantDefault, invalid bool
+	}{
+		{"resolve", "open", `"alpha:explicit":"x",`, true, false},
+		{"reject", "shut", `"alpha:explicit":"x",`, false, true},
+		{"remove-first-default", "shut", "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := fmt.Sprintf(`{%s"beta:guard":%q,"gamma:enabled":"yes","gamma:mode":"set"}`, tc.extra, tc.gate)
+			tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tree.Close()
+			err = tree.Validate(b.ValidateMode{NoState: true, MultiError: true})
+			if tc.invalid {
+				var ve *b.ValidationErrors
+				if !errors.As(err, &ve) {
+					t.Fatalf("expected failed condition, got %v", err)
+				}
+				if d, ok := ve.Primary(); !ok || d.ValidationCode != b.ValidationWhen || d.DataPath != "/alpha:explicit" {
+					t.Fatalf("diagnostic: %+v", d)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, found := tree.TryGet("/alpha:derived"); found != tc.wantDefault {
+				t.Fatalf("default present = %t", found)
+			}
+			for _, path := range []string{"/beta:guard", "/gamma:enabled", "/gamma:mode"} {
+				if _, err := tree.Get(path); err != nil {
+					t.Fatalf("lost sibling %s: %v", path, err)
+				}
+			}
+		})
+	}
+}
+
+func TestValidateDeferredDefaultBeforeDependentWhen(t *testing.T) {
+	dir := conditionalModels(t, `
+   leaf d {type string; default "v"; when "/p:gate = 'shut'";}
+   leaf x {type string; when "/p:gate = 'open' and not(../d)";}
+   leaf needs-d {type string; when "../d";}
+   leaf ref {type leafref {path "../d";}}`)
+	for _, order := range [][]string{{"consumer", "provider"}, {"provider", "consumer"}} {
+		ctx, err := b.LoadModules([]string{dir}, order, b.LoadOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ctx.Close)
+		for _, tc := range []struct {
+			leaf, gate string
+			want       b.ValidationCode
+		}{
+			{"x", "open", b.ValidationNone},
+			{"needs-d", "open", b.ValidationWhen},
+			{"ref", "open", b.ValidationLeafref},
+			{"needs-d", "shut", b.ValidationNone},
+			{"ref", "shut", b.ValidationNone},
+		} {
+			t.Run(order[0]+"/"+tc.leaf+"/"+tc.gate, func(t *testing.T) {
+				doc := fmt.Sprintf(`{"consumer:top":{%q:"v"},"provider:enabled":true,"provider:gate":%q}`, tc.leaf, tc.gate)
+				tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(doc))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tree.Close()
+				err = tree.Validate(b.ValidateMode{})
+				if tc.want != b.ValidationNone {
+					var ve *b.ValidationErrors
+					if !errors.As(err, &ve) {
+						t.Fatalf("expected validation failure for %s, got %v", tc.leaf, err)
+					}
+					if d, ok := ve.Primary(); !ok || d.ValidationCode != tc.want || d.DataPath != "/consumer:top/"+tc.leaf {
+						t.Fatalf("wrong diagnostic: %+v", d)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("default should resolve before %s: %v", tc.leaf, err)
+				}
+				if _, found := tree.TryGet("/consumer:top/d"); found != (tc.gate == "shut") {
+					t.Fatalf("conditional default present = %t", found)
+				}
+				if _, err := tree.Get("/consumer:top/" + tc.leaf); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
+}
+
+func TestValidateRemoveConditionalRoot(t *testing.T) {
+	dir := conditionalModels(t, `
+   presence "configured"; when "/p:enabled = 'true'";
+   leaf x {type string; when "/p:gate = 'open'";}
+   leaf ref {type leafref {path "/p:gate";}}`)
+	ctx, err := b.LoadModules([]string{dir}, []string{"consumer", "provider"}, b.LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.Close()
+	for _, present := range []bool{false, true} {
+		t.Run(fmt.Sprintf("present-%t", present), func(t *testing.T) {
+			mode := b.ValidateMode{Present: present}
+			tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(`{"consumer:top":{"ref":"open","@ref":{"consumer:watch":"/provider:gate"}},"provider:enabled":true,"provider:gate":"open"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tree.Close()
+			if err := tree.Validate(mode); err != nil {
+				t.Fatal(err)
+			}
+			value := "value"
+			if _, err := tree.NewPath("/consumer:top/x", &value, b.NewPathOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tree.SetValue("/provider:enabled", "false"); err != nil {
+				t.Fatal(err)
+			}
+			if err := tree.Validate(mode); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{"/consumer:top", "/provider:gate"} {
+				if _, found := tree.TryGet(path); found {
+					t.Fatalf("disabled %s survived", path)
+				}
+			}
+			if _, err := tree.Get("/provider:enabled"); err != nil {
+				t.Fatal(err)
+			}
+			if err := tree.Validate(mode); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A failed pass must retain the distinction between previously validated
+// data (eligible for automatic deletion) and invalid new input.
+func TestValidateRetryAfterWhenError(t *testing.T) {
+	ctx := constraintContext(t, "retry", `module retry {
+ yang-version 1.1; namespace "urn:retry"; prefix r;
+ leaf on {type boolean;}
+ leaf previous {type string; when "/r:on = 'true'";}
+ leaf invalid {type string; when "/r:on = 'true'";}
+ }`)
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(`{"retry:on":true,"retry:previous":"previous"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	if err := tree.Validate(b.ValidateMode{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tree.SetValue("/retry:on", "false"); err != nil {
+		t.Fatal(err)
+	}
+	v := "new"
+	if _, err := tree.NewPath("/retry:invalid", &v, b.NewPathOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	var ve *b.ValidationErrors
+	if err := tree.Validate(b.ValidateMode{}); !errors.As(err, &ve) {
+		t.Fatalf("expected invalid new node: %v", err)
+	}
+	if d, ok := ve.Primary(); !ok || d.DataPath != "/retry:invalid" || d.ValidationCode != b.ValidationWhen {
+		t.Fatalf("unexpected failure: %+v", d)
+	}
+	if err := tree.RemovePath("/retry:invalid"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tree.Validate(b.ValidateMode{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, found := tree.TryGet("/retry:previous"); found {
+		t.Fatal("disabled node survived retry")
+	}
+}
+
+func TestValidateOnlyConditionalDefault(t *testing.T) {
+	ctx := constraintContext(t, "sole", `module sole {
+ yang-version 1.1; namespace "urn:sole"; prefix s;
+ leaf on {type boolean;}
+ leaf implicit {type string; default "v"; when "/s:on = 'true'";}
+ }`)
+	tree := ctx.NewData()
+	defer tree.Close()
+	for range 2 {
+		if err := tree.Validate(b.ValidateMode{NoState: true}); err != nil {
+			t.Fatal(err)
+		}
+		if roots, err := tree.RootNodes(); err != nil || !roots.IsEmpty() {
+			t.Fatalf("expected empty tree after validation, got %+v, %v", roots, err)
+		}
+	}
+}
+
+func TestValidatePendingDefaultMultiError(t *testing.T) {
+	ctx := constraintContext(t, "pending", `module pending {
+ yang-version 1.1; namespace "urn:pending"; prefix p;
+ leaf enabled {type boolean;}
+ leaf gate {type string; when "/p:enabled = 'true'";}
+ leaf d {type string; default "v"; when "/p:gate = 'open'";}
+ leaf y {type string; must "../d";}
+ leaf required {type string; mandatory true;}
+ }`)
+	doc := []byte(`{"pending:enabled":false,"pending:gate":"open","pending:y":"a"}`)
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	var ve *b.ValidationErrors
+	if err := tree.Validate(b.ValidateMode{MultiError: true}); !errors.As(err, &ve) {
+		t.Fatalf("expected validation diagnostics: %v", err)
+	}
+	var gate, required bool
+	for _, d := range ve.Diagnostics() {
+		if d.DataPath == "/pending:gate" && d.ValidationCode == b.ValidationWhen {
+			gate = true
+		}
+		if d.ValidationCode == b.ValidationMandatory {
+			required = true
+		}
+	}
+	if !gate || !required {
+		t.Fatalf("missing when or mandatory diagnostic: %+v", ve.Diagnostics())
+	}
+}
+
+func TestValidateConditionalMandatoryMultiError(t *testing.T) {
+	ctx := constraintContext(t, "pending", `module pending {
+ yang-version 1.1; namespace "urn:pending"; prefix p;
+ leaf enabled {type boolean;}
+ leaf gate {type string; when "/p:enabled = 'true'";}
+ leaf req {type string; mandatory true; when "/p:gate = 'open'";}
+ }`)
+	doc := []byte(`{"pending:enabled":false,"pending:gate":"open"}`)
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	var ve *b.ValidationErrors
+	if err := tree.Validate(b.ValidateMode{MultiError: true}); !errors.As(err, &ve) {
+		t.Fatalf("expected validation diagnostics: %v", err)
+	}
+	if d, ok := ve.Primary(); !ok || d.DataPath != "/pending:gate" || d.ValidationCode != b.ValidationWhen {
+		t.Fatalf("missing when diagnostic: %+v", ve.Diagnostics())
+	}
+}
+
+func TestValidateDescendantDefaults(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf mode {type string;}
+ leaf a {type string; default "1"; when "//m:mode = 'on'";}
+ leaf b {type string; default "2"; when "//m:mode = 'on'";}
+ }`)
+	for _, doc := range []string{`{"m:mode":"on"}`, `{"m:mode":"on","m:a":"v","m:b":"w"}`} {
+		tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tree.Close)
+		for range 2 {
+			if err := tree.Validate(b.ValidateMode{}); err != nil {
+				t.Errorf("failed %s: %v", doc, err)
+				break
+			}
+			for _, p := range []string{"/m:a", "/m:b"} {
+				if _, err := tree.Get(p); err != nil {
+					t.Errorf("missing %s: %v", p, err)
+				}
+			}
+		}
+	}
+}
+
+func TestValidateDescendantPendingParent(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf mode {type string;}
+ container top {
+  container p {when "/m:mode = 'on'"; leaf x {type string; default "v";}}
+  leaf y {type string; when "//m:x";}
+ }
+ }`)
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(`{"m:mode":"off","m:top":{"y":"1"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	var ve *b.ValidationErrors
+	if err := tree.Validate(b.ValidateMode{}); !errors.As(err, &ve) {
+		t.Fatalf("want rejected y: %v", err)
+	}
+	if d, ok := ve.Primary(); !ok || d.DataPath != "/m:top/y" || d.ValidationCode != b.ValidationWhen {
+		t.Fatalf("wrong error: %+v", ve.Diagnostics())
+	}
+}
+
+func TestValidateRemoveOpaqueDescendant(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf enabled {type boolean;}
+ container p {presence "configured"; when "/m:enabled = 'true'"; leaf known {type string;}}
+ leaf ref {type leafref {path "/m:enabled";}}
+ }`)
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Opaque: true, ParseOnly: true}, []byte(`{"m:enabled":true,"m:p":{"unknown":"v"},"m:ref":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	var ve *b.ValidationErrors
+	if err := tree.Validate(b.ValidateMode{}); !errors.As(err, &ve) {
+		t.Fatalf("want rejected opaque: %v", err)
+	}
+	if _, err := tree.SetValue("/m:enabled", "false"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tree.SetValue("/m:ref", "false"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tree.Validate(b.ValidateMode{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := tree.TryGet("/m:p"); ok {
+		t.Fatal("disabled parent survived")
+	}
+}

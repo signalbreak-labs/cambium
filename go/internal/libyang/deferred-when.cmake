@@ -1,0 +1,222 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 signalbreak-labs
+#
+# Only the private build copy of libyang 5.4.9 is edited. Review this
+# workaround on any upstream change, including changes in queue ownership.
+file(SHA256 "${SOURCE}" digest)
+if(NOT digest STREQUAL "db002fd43c6af45042cb9310978fc0e0bb55c53bf3133e086b192eae8b4d450a")
+    message(FATAL_ERROR "Review the libyang cross-module when workaround for this version")
+endif()
+file(READ "${SOURCE}" source)
+function(replace_once before after)
+    string(FIND "${source}" "${before}" first)
+    string(FIND "${source}" "${before}" last REVERSE)
+    if(first EQUAL -1 OR NOT first EQUAL last)
+        message(FATAL_ERROR "Unexpected libyang validation source near ${before}")
+    endif()
+    string(REPLACE "${before}" "${after}" source "${source}")
+    set(source "${source}" PARENT_SCOPE)
+endfunction()
+
+# A parent whose when becomes false can still have pending descendants.
+# Drop the descendants before freeing them, retaining traversal order.
+replace_once([=[
+                assert(0 && "Please contact libyang support with the use-case that triggered this assert.");
+                // ly_set_rm_index(node_when, idx, NULL);
+]=] [=[
+                ly_set_rm_index_ordered(node_when, idx, NULL);
+]=])
+
+# Opaque children have no schema or typed value to remove from the queue.
+replace_once("            if ((iter->schema->nodetype & LYD_NODE_TERM) &&"
+             "            if (iter->schema && (iter->schema->nodetype & LYD_NODE_TERM) &&")
+
+# The pinned engine uses LYD_WHEN_TRUE both for XPath visibility and as
+# permission to remove a default or previously valid node. During the whole
+# tree pass save the latter separately using a private, unused node flag.
+replace_once([=[
+static LY_ERR
+lyd_validate_unres_when(struct lyd_node **tree, const struct lys_module *mod, struct ly_set *node_when,
+        uint32_t val_opts, uint32_t xpath_options, struct ly_set *node_types, struct lyd_node **diff)
+]=] [=[
+#define CAM_PREVIOUS_WHEN 0x10u
+
+static LY_ERR
+lyd_validate_unres_when(struct lyd_node **tree, const struct lys_module *mod, struct ly_set *node_when,
+        uint32_t val_opts, uint32_t xpath_options, struct ly_set *node_types, struct ly_set *meta_types, struct lyd_node **diff)
+]=])
+replace_once([=[
+        /* evaluate all when expressions that affect this node's existence */
+]=] [=[
+        /* A disabled ancestor removes even a newly supplied child. */
+        const struct lyd_node *ancestor = node->parent;
+        while (ancestor && !(ancestor->flags & CAM_PREVIOUS_WHEN)) {
+            ancestor = ancestor->parent;
+        }
+        if (ancestor) {
+            continue;
+        }
+
+        /* evaluate all when expressions that affect this node's existence */
+]=])
+replace_once([=[
+                if (node->flags & LYD_WHEN_TRUE) {
+                    /* autodelete */
+]=] [=[
+                if (node->flags & (LYD_WHEN_TRUE | CAM_PREVIOUS_WHEN)) {
+                    /* Drop pending annotations before their owners disappear. */
+                    for (uint32_t j = meta_types ? meta_types->count : 0; j; --j) {
+                        struct lyd_meta *meta = meta_types->objs[j - 1];
+                        for (ancestor = meta->parent; ancestor; ancestor = ancestor->parent) {
+                            if (ancestor == node) {
+                                ly_set_rm_index(meta_types, j - 1, NULL);
+                                break;
+                            }
+                        }
+                    }
+                    /* autodelete */
+]=])
+replace_once("                node->flags |= LYD_WHEN_TRUE;"
+             "                node->flags = (node->flags & ~CAM_PREVIOUS_WHEN) | LYD_WHEN_TRUE;")
+replace_once("node_when, val_opts, when_xp_opts, node_types, diff);"
+             "node_when, val_opts, when_xp_opts, node_types, meta_types, diff);")
+
+# Only lyd_validate_all owns these queues for a whole datastore. Parser,
+# operation, and module validation retain their original resolution scope.
+replace_once("    uint32_t i = 0, impl_opts;" [=[
+    uint32_t i = 0, impl_opts;
+    ly_bool whole = validate_subtree && !module && !node_when_p;]=])
+replace_once([=[
+        /* finish incompletely validated terminal values/attributes and when conditions */
+        r = lyd_validate_unres(first2, mod, LYD_TYPE_DATA_YANG, node_when_p, 0, node_types_p, meta_types_p,
+                ext_val_p, val_opts, diff);
+        LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+    }
+]=] [=[
+        if (whole) {
+            /* Keep extension callbacks in their original module. Resolve conditions
+             * and references only once all modules have contributed defaults. */
+            r = lyd_validate_unres(first2, mod, LYD_TYPE_DATA_YANG, NULL, 0, NULL, NULL, ext_val_p, val_opts, diff);
+            if (!(val_opts & LYD_VALIDATE_PRESENT)) {
+                next = *tree;
+            }
+        } else {
+            r = lyd_validate_unres(first2, mod, LYD_TYPE_DATA_YANG, node_when_p, 0, node_types_p, meta_types_p,
+                    ext_val_p, val_opts, diff);
+        }
+        LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+    }
+
+    if (whole) {
+        if (*tree) {
+            *tree = lyd_first_sibling(*tree);
+        }
+        for (i = 0; i < node_when.count; ++i) {
+            iter = node_when.dnodes[i];
+            if (iter->flags & LYD_WHEN_TRUE) {
+                iter->flags = (iter->flags & ~LYD_WHEN_TRUE) | CAM_PREVIOUS_WHEN;
+            }
+        }
+
+        uint32_t before;
+        do {
+            before = node_when.count;
+            r = lyd_validate_unres_when(tree, NULL, &node_when, val_opts, 0, &node_types, &meta_types, diff);
+            LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+        } while (node_when.count && (node_when.count < before));
+
+        if (node_when.count && !rc && !(val_opts & LYD_VALIDATE_OPERATIONAL)) {
+            LOGERR(ctx, LY_EINCOMPLETE, "Unresolved when condition on %s.", node_when.dnodes[0]->schema->name);
+            rc = LY_EINCOMPLETE;
+            goto cleanup;
+        }
+        ly_set_clean(&node_when, cam_restore_when);
+        r = lyd_validate_unres(tree, NULL, LYD_TYPE_DATA_YANG, NULL, 0, &node_types, &meta_types, NULL, val_opts, diff);
+        LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+    }
+]=])
+# Restore provisional visibility before continuing after recoverable errors,
+# and also on every early exit. Only unresolved nodes remain in the set.
+replace_once([=[
+LY_ERR
+lyd_validate(struct lyd_node **tree, const struct lys_module *module, const struct ly_ctx *ctx, uint32_t val_opts,
+]=] [=[
+static void
+cam_restore_when(void *ptr)
+{
+    struct lyd_node *node = ptr;
+
+    if (node->flags & CAM_PREVIOUS_WHEN) {
+        node->flags = (node->flags & ~CAM_PREVIOUS_WHEN) | LYD_WHEN_TRUE;
+    }
+}
+
+LY_ERR
+lyd_validate(struct lyd_node **tree, const struct lys_module *module, const struct ly_ctx *ctx, uint32_t val_opts,
+]=])
+replace_once([=[
+    ly_set_erase(&node_when, NULL);
+    ly_set_erase(&node_types, NULL);
+    ly_set_erase(&meta_types, NULL);
+    ly_set_erase(&ext_val, free);
+    ly_set_erase(&mod_set, NULL);
+]=] [=[
+    ly_set_erase(&node_when, whole ? cam_restore_when : NULL);
+    ly_set_erase(&node_types, NULL);
+    ly_set_erase(&meta_types, NULL);
+    ly_set_erase(&ext_val, free);
+    ly_set_erase(&mod_set, NULL);
+]=])
+# A missing mandatory node or minimum can depend on a failed explicit when.
+# Propagate an incomplete evaluation, as for must, instead of converting it
+# to an internal error that hides the original validation failure.
+replace_once([=[
+        /* all other when must be resolved by now */
+        LOGINT(snode->module->ctx);
+        rc = LY_EINT;
+]=] [=[
+        LOGERR(snode->module->ctx, LY_EINCOMPLETE, "Unresolved when condition on %s.", snode->name);
+]=])
+# Preserve the validation diagnostics in MultiError mode when a subsequent
+# constraint depends on an explicit node whose when failed.
+replace_once([=[
+            r = lyd_validate_final_r(first, NULL, NULL, mod, NULL, val_opts, 0, 0, getnext_ht);
+            LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+]=] [=[
+            r = lyd_validate_final_r(first, NULL, NULL, mod, NULL, val_opts, 0, 0, getnext_ht);
+            if (whole && (rc == LY_EVALID) && (r == LY_EINCOMPLETE)) {
+                continue;
+            }
+            LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+]=])
+file(WRITE "${SOURCE}" "${source}")
+
+# For //name, the initial child expansion is only a traversal frontier.
+# Wait on conditions of actual matches and their ancestors. An unrelated
+# conditional sibling must not prevent the expression from resolving.
+get_filename_component(directory "${SOURCE}" DIRECTORY)
+set(xpath "${directory}/xpath.c")
+file(SHA256 "${xpath}" digest)
+if(NOT digest STREQUAL "fc5b382e7510a25a11f6b002fc9d74ec44dec55ff1d91fc32af535adbe8e4310")
+    message(FATAL_ERROR "Review the libyang descendant XPath workaround for this version")
+endif()
+file(READ "${xpath}" source)
+replace_once("    rc = xpath_pi_node(set, LYXP_AXIS_CHILD, options);"
+             "    rc = xpath_pi_node(set, LYXP_AXIS_CHILD, options | LYXP_IGNORE_WHEN);")
+replace_once([=[
+            rc = moveto_node_check(elem, LYXP_NODE_ELEM, set, ncname, ncname_len, moveto_mod, options);
+]=] [=[
+            rc = moveto_node_check(elem, LYXP_NODE_ELEM, set, ncname, ncname_len, moveto_mod, options);
+            if (!rc && !(options & LYXP_IGNORE_WHEN)) {
+                for (const struct lyd_node *p = elem->parent; p; p = p->parent) {
+                    if (p->schema && (p != set->cur_node) && !(p->flags & LYD_WHEN_TRUE) && lysc_has_when(p->schema)) {
+                        rc = LY_EINCOMPLETE;
+                        break;
+                    }
+                }
+            }
+            if (rc == LY_EINCOMPLETE) {
+                lyxp_set_free_content(&ret_set);
+            }
+]=])
+file(WRITE "${xpath}" "${source}")

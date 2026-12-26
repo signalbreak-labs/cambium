@@ -60,6 +60,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Native `DataTree.Validate` now resolves cross-module `when` conditions
+  after adding defaults in the selected modules and before checking leafrefs.
+  This can reject invalid data that previously passed, accept valid data
+  that previously failed, and change which error is reported first. Rebuild
+  the native archives and relink with `go build -a` for an in-place upgrade.
+
 - Native schema and diff handles now report user ordering only for lists
   and leaf-lists. An explicit `mandatory false` on a leaf, choice,
   `anydata` or `anyxml` could previously be mistaken for `ordered-by user`.
