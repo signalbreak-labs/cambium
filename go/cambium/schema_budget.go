@@ -42,6 +42,9 @@ type buildState struct {
 	validFeatures map[*featureData]bool
 	// featureEnabled holds each evaluated enabled feature's if-feature result.
 	featureEnabled map[*featureData]bool
+	// Valid syntax is shared by every occurrence of an expression. Pattern
+	// metadata, modifiers and warnings still belong to individual statements.
+	validPatterns map[string]bool
 	// unenforcedPatterns holds the pattern statements already reported as not
 	// enforced, so each is reported once.
 	unenforcedPatterns map[*yangparse.Statement]bool
@@ -73,6 +76,7 @@ func (c *Context) beginRebuild() {
 	c.build.typedefTypes = make(map[typedefKey]TypeInfo)
 	c.build.validFeatures = make(map[*featureData]bool)
 	c.build.featureEnabled = make(map[*featureData]bool)
+	c.build.validPatterns = make(map[string]bool)
 	c.build.unenforcedPatterns = make(map[*yangparse.Statement]bool)
 }
 
@@ -84,6 +88,7 @@ func (c *Context) endRebuild(err error) error {
 	c.build.typedefTypes = nil
 	c.build.validFeatures = nil
 	c.build.featureEnabled = nil
+	c.build.validPatterns = nil
 	c.build.unenforcedPatterns = nil
 	if c.build.limitErr != nil {
 		c.dirty = true
