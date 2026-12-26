@@ -28,10 +28,10 @@ func (r LoadReport) SourceRewrites() []cambium.SourceRewrite {
 // LoadReport returns a snapshot of applied source corrections. Ordinary
 // loads have no corrections.
 func (c *Context) LoadReport() LoadReport {
-	if c == nil {
+	if c == nil || c.report == nil {
 		return LoadReport{}
 	}
-	return c.report
+	return *c.report
 }
 
 // LoadModulesWithSources loads a batch using explicit corrected snapshots for
@@ -51,6 +51,9 @@ func LoadModulesWithSources(searchPaths, names []string, options LoadOptions, so
 		return nil, wrap("load modules", err)
 	}
 	c := &Context{raw: raw}
+	if len(sources) > 0 {
+		c.report = &LoadReport{}
+	}
 	for _, s := range sources {
 		c.report.rewrites = append(c.report.rewrites, s.SourceRewrites()...)
 	}
