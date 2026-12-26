@@ -17,7 +17,7 @@ func validateTopLevelStatementPlacement(st *yangparse.Statement) error {
 	return fmt.Errorf("%s at %s is not valid at module or submodule top level", st.Keyword, st.Location())
 }
 
-func validateTopLevelStatementOrderMode(root *yangparse.Statement, mode ValidationMode) ([]Diagnostic, error) {
+func validateTopLevelStatementOrder(root *yangparse.Statement, policy RevisionPolicy) ([]Diagnostic, error) {
 	if root == nil || root.Keyword != "module" && root.Keyword != "submodule" {
 		return nil, nil
 	}
@@ -48,7 +48,7 @@ func validateTopLevelStatementOrderMode(root *yangparse.Statement, mode Validati
 			validRevisionDate(previousRevision.Argument) &&
 			validRevisionDate(st.Argument) &&
 			st.Argument > previousRevision.Argument {
-			if mode != ValidationVendorCompatible {
+			if !policy.AllowOutOfOrderDates {
 				return nil, diagnosticErrorf(
 					st,
 					[]*yangparse.Statement{previousRevision},

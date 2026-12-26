@@ -39,7 +39,7 @@ func (b *ContextBuilder) RegisterSourcePaths(paths ...string) error {
 		if err != nil {
 			return wrap("context builder", err)
 		}
-		identity, err := readSourceIdentity(abs, b.ctx.validationMode)
+		identity, err := readSourceIdentity(abs, b.ctx.sourceValidation)
 		if err != nil {
 			return wrap("context builder", err)
 		}
@@ -52,12 +52,12 @@ func (b *ContextBuilder) RegisterSourcePaths(paths ...string) error {
 	return nil
 }
 
-func readSourceIdentity(path string, mode ValidationMode) (sourceIdentity, error) {
+func readSourceIdentity(path string, validation sourceValidation) (sourceIdentity, error) {
 	raw, err := yangparse.ReadFile(path)
 	if err != nil {
 		return sourceIdentity{}, err
 	}
-	statements, _, err := yangparse.ParseWithOptions(raw, path, parseOptionsForMode(mode))
+	statements, _, err := yangparse.ParseWithOptions(raw, path, parseOptionsForMode(validation.validationMode))
 	if err != nil {
 		return sourceIdentity{}, err
 	}
@@ -71,7 +71,7 @@ func readSourceIdentity(path string, mode ValidationMode) (sourceIdentity, error
 	if err := validateYangIdentifierArg(stmt.Keyword, stmt.Argument, stmt, sourceRootYangVersion(stmt) == "1.1"); err != nil {
 		return sourceIdentity{}, err
 	}
-	revision, _, err := moduleRevisionValidatedMode(stmt, mode)
+	revision, _, err := moduleRevisionValidated(stmt, validation.effectiveRevisionPolicy())
 	if err != nil {
 		return sourceIdentity{}, err
 	}

@@ -165,13 +165,23 @@ Backend/data-tier fixtures where both sides have a comparable backend.
     non-extension children with `CAMBIUM_E0001`.
   - Loaded module and submodule `revision` statements, plus `import` and
     `include` `revision-date` pins, must use valid `YYYY-MM-DD` calendar dates.
-    A source file cannot repeat the same `revision` statement or provide more
-    than one `revision-date` on one dependency statement; malformed or duplicate
-    revisions fail loading with `CAMBIUM_E0001`. Revision `description` and
+    By default, duplicate direct revision dates fail loading with
+    `CAMBIUM_E0001`. Malformed dates and multiple `revision-date` statements
+    on one dependency always fail with that code. Revision `description` and
     `reference` metadata are singleton statements, and direct known
     non-extension children of `revision` are limited to those statements. The
     same singleton metadata rule applies to import/include `description` and
     `reference` metadata.
+  - `ContextBuilder.SetRevisionPolicy(RevisionPolicy)` selects independent
+    allowances for direct module and submodule revision dates in subsequent
+    source registrations and loads. The zero value keeps the selected validation
+    mode's behavior. In strict mode, `AllowDuplicateDates` preserves repeated
+    declarations and `AllowOutOfOrderDates` accepts dates outside newest-first
+    order. Each accepted defect uses its existing `LoadReport.Warnings`
+    diagnostic with the offending and previous source locations. Revision
+    history stays in declaration order and the latest date remains the effective
+    revision. Strict filename matching, import/include pins, statement placement,
+    and revision metadata validation retain their existing rules.
   - `ValidationStrict` is the default schema-source validation mode. An explicit
     `ValidationVendorCompatible` mode may downgrade selected real-world vendor
     YANG defects to `LoadReport.Warnings` diagnostics while preserving strict
