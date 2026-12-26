@@ -4,7 +4,6 @@
 package cambium_test
 
 import (
-	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -12,19 +11,9 @@ import (
 	"github.com/signalbreak-labs/cambium/go/cambium"
 )
 
-// deviationTestDir returns the temporary module directory used by deviation tests.
-func deviationTestDir(t *testing.T) string {
-	t.Helper()
-	dir := filepath.Join("..", "..", "target", "tests", "deviation", "modules")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return dir
-}
-
 func TestDeviationDeleteRemovesOneDefault(t *testing.T) {
 	t.Helper()
-	dir := deviationTestDir(t)
+	dir := t.TempDir()
 	writeModuleFile(t, filepath.Join(dir, "cambium-deviate-delete-default-target.yang"), []byte(`module cambium-deviate-delete-default-target {
     namespace "urn:cambium:deviate-delete-default-target";
     prefix cdddt;
@@ -85,7 +74,7 @@ func TestDeviationDeleteRemovesOneDefault(t *testing.T) {
 
 func TestDeviationDeleteRemovesOneMust(t *testing.T) {
 	t.Helper()
-	dir := deviationTestDir(t)
+	dir := t.TempDir()
 	writeModuleFile(t, filepath.Join(dir, "cambium-deviate-delete-must-target.yang"), []byte(`module cambium-deviate-delete-must-target {
     namespace "urn:cambium:deviate-delete-must-target";
     prefix cddmt;
@@ -145,7 +134,7 @@ func TestDeviationDeleteRemovesOneMust(t *testing.T) {
 
 func TestDeviationDeleteRemovesOneUnique(t *testing.T) {
 	t.Helper()
-	dir := deviationTestDir(t)
+	dir := t.TempDir()
 	writeModuleFile(t, filepath.Join(dir, "cambium-deviate-delete-unique-target.yang"), []byte(`module cambium-deviate-delete-unique-target {
     namespace "urn:cambium:deviate-delete-unique-target";
     prefix cddut;
@@ -218,7 +207,7 @@ func TestDeviationDeleteRemovesOneUnique(t *testing.T) {
 
 func TestDeviationReplaceTypeUsesSourceModuleTypedef(t *testing.T) {
 	t.Helper()
-	dir := deviationTestDir(t)
+	dir := t.TempDir()
 	writeModuleFile(t, filepath.Join(dir, "cambium-deviate-replace-type-target.yang"), []byte(`module cambium-deviate-replace-type-target {
     namespace "urn:cambium:deviate-replace-type-target";
     prefix cdrtt;
@@ -279,7 +268,7 @@ func TestDeviationReplaceTypeUsesSourceModuleTypedef(t *testing.T) {
 
 func TestDeviationReplaceTypeUsesPrefixedTargetTypedef(t *testing.T) {
 	t.Helper()
-	dir := deviationTestDir(t)
+	dir := t.TempDir()
 	writeModuleFile(t, filepath.Join(dir, "cambium-deviate-replace-type-cross-target.yang"), []byte(`module cambium-deviate-replace-type-cross-target {
     namespace "urn:cambium:deviate-replace-type-cross-target";
     prefix cdrttc;
@@ -340,7 +329,7 @@ func TestDeviationReplaceTypeUsesPrefixedTargetTypedef(t *testing.T) {
 
 func TestDeviationNotSupportedRemovesTopLevelNode(t *testing.T) {
 	t.Helper()
-	dir := deviationTestDir(t)
+	dir := t.TempDir()
 	writeModuleFile(t, filepath.Join(dir, "cambium-deviate-not-supported-target.yang"), []byte(`module cambium-deviate-not-supported-target {
     namespace "urn:cambium:deviate-not-supported-target";
     prefix cdnst;
@@ -399,7 +388,7 @@ func TestDeviationNotSupportedRemovesTopLevelNode(t *testing.T) {
 
 func TestDeviationAddOnGroupingUseDoesNotAliasOtherUses(t *testing.T) {
 	t.Helper()
-	dir := deviationTestDir(t)
+	dir := t.TempDir()
 	writeModuleFile(t, filepath.Join(dir, "cambium-deviate-grouping-isolation-target.yang"), []byte(`module cambium-deviate-grouping-isolation-target {
     namespace "urn:cambium:deviate-grouping-isolation-target";
     prefix cdgit;
@@ -505,7 +494,7 @@ func TestDeviationAddOnGroupingUseDoesNotAliasOtherUses(t *testing.T) {
 
 func TestDeviationTargetsAugmentedSameLocalNameByPrefix(t *testing.T) {
 	t.Helper()
-	dir := deviationTestDir(t)
+	dir := t.TempDir()
 	writeModuleFile(t, filepath.Join(dir, "cambium-deviate-augment-collision-target.yang"), []byte(`module cambium-deviate-augment-collision-target {
     namespace "urn:cambium:deviate-augment-collision-target";
     prefix cdact;

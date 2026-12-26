@@ -165,10 +165,7 @@ func detachedOrderedEntry(t *testing.T, ctx *cambium.Context, name, value string
 // inserting/moving relative to the wrong node. The filter must index only the
 // list's own entries.
 func TestUserOrderedListHeterogeneousParent(t *testing.T) {
-	dir := filepath.Join("..", "..", "target", "tests", "ordered-hetero", "modules")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	dir := t.TempDir()
 	const modName = "hetero-ordered"
 	yang := `module hetero-ordered {
     namespace "urn:cambium:hetero-ordered";
@@ -242,10 +239,7 @@ func TestUserOrderedListHeterogeneousParent(t *testing.T) {
 // system-ordered list — so Cambium must reject the target at the API boundary,
 // matching the adapter contract.
 func TestUserOrderedListAtRejectsSystemOrdered(t *testing.T) {
-	dir := filepath.Join("..", "..", "target", "tests", "ordered-system-reject", "modules")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	dir := t.TempDir()
 	const modName = "system-reject"
 	yang := `module system-reject {
     namespace "urn:cambium:system-reject";

@@ -19,10 +19,7 @@ import (
 // having a schema name. Without the gate, opaque nodes would surface in generic
 // data accessors and fail to round-trip through lyd_find_path.
 func TestOpaqueNodesExcludedFromChildren(t *testing.T) {
-	dir := filepath.Join("..", "..", "target", "tests", "opaque-exclude", "modules")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	dir := t.TempDir()
 	const modName = "opaque-demo"
 	yang := `module opaque-demo {
     namespace "urn:cambium:opaque-demo";
