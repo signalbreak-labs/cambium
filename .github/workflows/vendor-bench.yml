@@ -1,0 +1,60 @@
+name: Vendor benchmarks
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - VERSIONS
+      - third_party/libyang
+      - go/internal/libyang/_deps/libyang/**
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/vendor-bench.yml
+      - go/bench/**
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - name: Check benchmark payloads and percentiles
+        run: |
+          bash go/internal/libyang/build.sh
+          cd go
+          go test -tags vendorbench ./bench/internal/worker
+      - name: Measure Junos and OpenConfig
+        shell: bash
+        run: |
+          {
+            git rev-parse HEAD
+            echo "libyang source tree $(git rev-parse HEAD:go/internal/libyang/_deps/libyang)"
+            go version
+            nproc
+            grep -m 1 '^model name' /proc/cpuinfo
+            grep -E '^(MemTotal|MemAvailable):' /proc/meminfo
+            cat VERSIONS
+            cd go
+            go test ./bench -bench . -tags vendorbench -v -benchtime=1x -timeout=30m
+          } | tee vendor-bench.txt
+          grep -Fq 'juniper |' vendor-bench.txt
+          grep -Fq 'openconfig |' vendor-bench.txt
+          test "$(grep -Ec '^[[:space:]]+[SML][[:space:]]+[0-9]+' vendor-bench.txt)" = 6
+      - name: Store benchmark tables
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vendor-bench
+          path: vendor-bench.txt
+          if-no-files-found: error
+          retention-days: 30
