@@ -205,8 +205,15 @@ use `CAMBIUM_E0002` (`RuleCodeParse`). A syntax error can stop the parser early,
 and operational failures may have no structured diagnostics.
 
 Libyang can also write diagnostics to standard error. Paths and messages may
-contain keys and rejected configuration values. Treat that output as sensitive
-and check where your application forwards it before enabling multi-error collection.
+contain keys and rejected configuration values. Treat returned errors, diagnostic
+fields and standard error as sensitive when logging or forwarding them.
+
+An empty tree from `NewData()` can pass validation. For example, with
+`ValidateMode{NoState: true}`, a schema with only optional configuration
+leaves permits an empty tree. A mandatory top-level configuration leaf must
+still be present. If your application requires a nonempty tree, call
+`tree.RootNodes()` before validation, handle its error, and check the
+result with `IsEmpty()`. Validation can add defaults.
 
 To validate an already parsed or edited tree, use `Validate`. It runs full
 RFC 7950 semantic validation. Use `errors.As` to recover a `*ValidationErrors`
@@ -270,9 +277,10 @@ through `Parse(cambium.FormatLYB, ...)` with a compatible build.
 its hash based on the available XXHash library and features. The static Go
 engine now inlines the selected XXHash implementation. Hosts without
 XXHash still use the built-in algorithm. These formats are incompatible.
-Before changing build environments, check a representative blob with the
-target reader and verify the decoded data. Keep the original reader and
-blobs for rollback. For a migration between incompatible builds, pause
+Even on the same host, a rebuild can select a different hash if the installed
+dependencies have changed. Before deploying a rebuilt engine, read a
+representative stored blob with it and verify the decoded data. Keep the
+original reader and blobs for rollback. To migrate between incompatible builds, pause
 writes, export with the original reader to XML or JSON_IETF and validate
 against the same schemas before re-encoding. Compare explicit values,
 defaults, metadata and order. If writes resumed, include the latest changes

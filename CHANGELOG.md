@@ -22,10 +22,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   archives when upgrading and use `go build -a` after replacing them in place.
 - Go module archives now include the native sources. Static builds use the
   selected XXHash implementation without requiring downstream `-lxxhash`.
-  Keep the hash choice consistent when sharing stored LYB data.
+  Rebuilding can change the selected hash if host dependencies have changed.
+  [Check stored LYB data](docs/guides/data-tree-libyang.md#serializing) before switching builds.
 - When parsing and validating in one call with `NoState`, the libyang
   backend now validates only configuration data. It omits implicit state defaults
   and accepts valid configurations with no root nodes (#70).
+- On an empty libyang tree, including one created by `NewData()`, `Validate`
+  now checks the schema constraints selected by the validation mode. An empty
+  tree can pass. `Duplicate` can copy it and `Select` returns no matches for
+  valid node paths. Applications that require a nonempty tree should check
+  for roots explicitly before validation.
 
 ## [go/v0.8.1] - 2026-10-20
 
