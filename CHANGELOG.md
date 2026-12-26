@@ -104,10 +104,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - XPath in the native backend finds a list entry by the text of a key with a
   union type, whatever type of the union it has. In JSON, the number `1` and
   the string `"1"` can have different types, and a predicate or `leafref` with
-  the text `1` found only one of them. A predicate on a key, such as `l[k = 1]`,
-  compares numbers, booleans and several nodes like any other predicate, and
-  `position()`, `last()`, `.` and `@name` in it refer to the entry. They
-  referred to the first one.
+  the text `1` found only one of them. A predicate on a key, such as
+  `l[k = 1]`, compares numbers, booleans and several nodes like any other
+  predicate, and `.` and `@name` in it refer to the entry. They referred to the
+  first one. A second comparison, as in `l[k = 1 != 2]`, is no longer ignored.
 
 - Native validation no longer rejects a valid `leafref` to an `identityref` or
   `instance-identifier` if the module imports another one with a prefix that is

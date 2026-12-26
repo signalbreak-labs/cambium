@@ -139,6 +139,7 @@ func BenchmarkLeafref(bm *testing.B) {
 	for _, tc := range []struct{ name, keyType, value string }{
 		{"prefix", "string;", "abcd:%d"}, {"other", "string;", "zz:%d"}, {"address", "inet:ipv6-address;", "abcd::%x"},
 		{"host", "inet:host;", "abcd::%x"}, {"numbers", "union {type uint32; type decimal64 {fraction-digits 1;}}", "%d"},
+		{"instance", "union {type instance-identifier; type uint32;}", "%d"},
 	} {
 		bm.Run(tc.name, func(bm *testing.B) {
 			ctx := constraintContext(bm, "other", fmt.Sprintf(`module other {
@@ -163,6 +164,26 @@ func BenchmarkLeafref(bm *testing.B) {
 				tree.Close()
 			}
 		})
+	}
+}
+
+// BenchmarkSelectRepeatedValue finds all the entries of a leaf-list that has one
+// value many times. They have the same hash.
+func BenchmarkSelectRepeatedValue(bm *testing.B) {
+	ctx := constraintContext(bm, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {leaf-list x {config false; type uint8;}}
+}`)
+	tree, err := ctx.Parse(cambium.FormatXML, cambium.ParseMode{Strict: true},
+		[]byte(`<p xmlns="urn:m">`+strings.Repeat("<x>1</x>", 8000)+`</p>`))
+	if err != nil {
+		bm.Fatal(err)
+	}
+	defer tree.Close()
+	for bm.Loop() {
+		if set, err := tree.Select("/m:p[count(m:x[. = '1']) = 8000]"); err != nil || set.Len() != 1 {
+			bm.Fatal(set.Len(), err)
+		}
 	}
 }
 
