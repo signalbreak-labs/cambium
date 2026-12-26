@@ -272,7 +272,7 @@ func wrap(op string, err error) error {
 // of recompiling the schema that live trees point at. Closing every tree does
 // not lift the freeze; use a new Context for a different module set.
 type Context struct {
-	report   LoadReport
+	report   *LoadReport // Keep Context comparable even though LoadReport contains a slice.
 	raw      *libyang.RawContext
 	forestMu sync.Mutex
 	forest   *schemaForest

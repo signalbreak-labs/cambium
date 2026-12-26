@@ -15,6 +15,9 @@ import (
 	backend "github.com/signalbreak-labs/cambium/go/libyangbackend"
 )
 
+// Keep Context comparable as in v0.8.1 without copying a live context's mutex.
+var _ map[backend.Context]struct{}
+
 func TestCorrectedSourcesNativeReport(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "dev.yang")
@@ -76,6 +79,10 @@ func TestCorrectedSourcesNativeReport(t *testing.T) {
 }
 
 func TestNilContextLoadReport(t *testing.T) {
+	var zero backend.Context
+	if len(zero.LoadReport().SourceRewrites()) != 0 {
+		t.Fatal("zero context has corrections")
+	}
 	var ctx *backend.Context
 	if len(ctx.LoadReport().SourceRewrites()) != 0 {
 		t.Fatal("expected empty load report")
