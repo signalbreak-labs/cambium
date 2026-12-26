@@ -71,8 +71,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   in a `when` skip the nodes it controls, and a node cannot read its own
   value or children. Conditions that wait on each other are rejected,
   including conditional siblings that select each other through `*` or
-  `node()`. A missing mandatory node whose own `when` calls `enum-value()`,
-  `bit-is-set()` or `deref()` on it no longer crashes the process.
+  `node()`. `enum-value()`, `bit-is-set()` and `deref()` no longer crash the
+  process on a node parsed as opaque, or on a missing mandatory node whose own
+  `when` calls them. With `MultiError`, parsing now also reports duplicates
+  beside an invalid value, but a syntax error hides those found before it.
   This can reject invalid data that previously passed, accept valid data
   that previously failed, and change which error is reported first. Rebuild
   the native archives and relink with `go build -a` for an in-place upgrade.

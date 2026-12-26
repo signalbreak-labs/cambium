@@ -35,7 +35,8 @@ upstream helper body requires review when it changes.
 `tree_data.c` in that copy. It resolves conditions once all selected modules
 have added their defaults, hides the nodes a condition controls while evaluating
 it, and keeps earlier diagnostics when a condition cannot be resolved. Parsing
-with validation parses first, then runs standalone validation. A checksum on
+with validation parses first, then runs standalone validation, so errors for
+duplicate nodes and choices carry no input line number. A checksum on
 each file stops the build if the source changes, so review every edit when
 moving the pin. The yanglint oracle does not have these fixes. It can accept
 data with a false or unresolved `when` that the Go engine rejects, and the
