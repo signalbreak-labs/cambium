@@ -561,6 +561,36 @@ func TestWhenIgnoresOtherInstances(t *testing.T) {
 	})
 }
 
+// The schema compiler rejects only some conditions that read the value of
+// their own node. For the rest, RFC 7950 leaves a node without a value.
+func TestWhenIgnoresOwnValue(t *testing.T) {
+	const reads = `not(contains(/m:p/m:a, 'x')) and not(contains(., 'x')) and string-length(/m:p/m:a) = 0
+ and not(/m:p/m:a[. = 'x']) and not(text() = 'x') and not(contains(/m:p, 'x'))`
+	for _, tc := range []struct{ name, body, value, when string }{
+		{"leaf", "leaf a {type string; when %q;}", `"x"`, reads},
+		{"leaf-list", "leaf-list a {type string; when %q;}", `["x"]`, reads},
+		{"list", "list a {key x; when %q; leaf x {type string;}}", `[{"x":"x"}]`, reads},
+		{"container", "container a {when %q; leaf x {type string;}}", `{"x":"x"}`, reads},
+		{"anydata", "anydata a {when %q;}", `{"x":"x"}`, reads},
+		{"uses", "uses g {when %q;}", `"x"`, "not(contains(/m:p, 'x')) and not(contains(., 'x'))"},
+		{"enum", "leaf a {type enumeration {enum x {value 7;}} when %q;}", `"x"`, "not(enum-value(/m:p/m:a) = 7)"},
+		{"identity", "leaf a {type identityref {base m:i;} when %q;}", `"x"`, "not(derived-from(/m:p/m:a, 'm:i')) and not(derived-from-or-self(., 'm:x'))"},
+		{"bits", "leaf a {type bits {bit x;} when %q;}", `"x"`, "not(bit-is-set(/m:p/m:a, 'x'))"},
+		{"leafref", "leaf a {type leafref {path '/m:target';} when %q;}", `"x"`, "not(deref(/m:p/m:a))"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ identity i; identity x {base i;} leaf target {type string;}
+ grouping g {leaf a {type string;}}
+ container p {leaf o {type string;} `+fmt.Sprintf(tc.body, tc.when+" and /m:p/m:o = 'on'")+`}}`)
+			for _, mode := range []string{"on", "off"} {
+				checkCondition(t, ctx, fmt.Sprintf(`{"m:target":"x","m:p":{"o":%q,"a":%s}}`, mode, tc.value), mode == "on")
+			}
+		})
+	}
+}
+
 // checkCondition runs doc through parse-time and standalone validation. An
 // invalid document must fail on a false when, never on an unresolved one.
 func checkCondition(t *testing.T, ctx *b.Context, doc string, valid bool) {

@@ -295,12 +295,15 @@ When an XPath query skips over a parent, the engine waits for the conditions
 of the matching nodes and of any parents in between. This applies to `//m:mode`
 and to the `descendant`, `descendant-or-self`, `preceding`, and `following`
 axes. While a `when` is evaluated, element steps skip the nodes it controls,
-as RFC 7950 section 7.21.5 requires.
+as RFC 7950 section 7.21.5 requires. A `when` written directly on a data node
+still sees that node, but not its value, its children, or its other instances.
 
 Conditions that wait on each other fail with an unresolved condition. Two
 conditional siblings can cause this by selecting each other through `*` or
-`node()`, so name the node you need. Unless an earlier validation error was
-collected, this failure has no `*ValidationErrors` to recover.
+`node()`, so name the node you need. A grouping used in two places can do the
+same if its condition uses `//` to find a name that also occurs inside it. Give
+the full path instead. Unless an earlier validation error was collected, this
+failure has no `*ValidationErrors` to recover.
 
 Validation during parsing uses a separate engine path. It can evaluate a
 condition before the defaults it depends on are added or removed, and give a
