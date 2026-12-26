@@ -50,6 +50,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Native [`DataTree.Merge`](docs/guides/data-tree-libyang.md#validating-a-proposed-merge)
+  skips the conflict diff when a bounded scan proves that the two trees
+  have disjoint top-level schema nodes (#72).
 - Pure-Go schema nodes allocate uncommon metadata only when present.
   `SchemaNodeRef.Path()` now builds a string from the parent chain. Reuse
   a path within hot loops to avoid repeated allocations. The path format

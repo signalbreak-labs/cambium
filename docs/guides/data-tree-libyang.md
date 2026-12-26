@@ -509,10 +509,10 @@ document order); each `DiffEdit` exposes `Op()` (`DiffOpCreate`, `DiffOpDelete`,
 `ordered-by user` list is reported as a single atomic edit flagged
 `IsUserOrdered()`, never decomposed into order-losing scalar replaces.
 
-`Merge` pre-scans for conflicts: a leaf present in both trees with differing
-values is **rejected before any mutation** with `CAMBIUM_E0003`
-(`RuleCodeValidate`), rather than silently overwriting. Check for it with the
-same `errors.As` pattern used for validation:
+When both trees supply different explicit values for the same leaf,
+`Merge` **rejects the change before any mutation** with `CAMBIUM_E0003`
+(`RuleCodeValidate`). An explicit value can replace an implicit default.
+Use the same `errors.As` pattern as for validation.
 
 ```go
 if err := dst.Merge(src, cambium.MergeOpts{}); err != nil {
@@ -523,6 +523,48 @@ if err := dst.Merge(src, cambium.MergeOpts{}); err != nil {
     return err
 }
 ```
+
+### Validating a proposed merge
+
+Keep the base and incoming trees in the same context. Parse the update
+without validation when it refers to nodes in the base. Use a private
+candidate so validation can add defaults or remove nodes without changing
+either input. This example checks configuration in the modules present
+in the combined tree.
+
+```go
+candidate, err := base.Duplicate()
+if err != nil {
+    return err
+}
+defer candidate.Close()
+if err := candidate.Merge(incoming, cambium.MergeOpts{}); err != nil {
+    return err
+}
+return candidate.Validate(cambium.ValidateMode{NoState: true, Present: true})
+```
+
+This checks an additive merge. When a bounded scan proves that the trees
+share no top-level schema nodes, `Merge` can skip building a full diff.
+The example still copies the base and validates the combined tree.
+
+Use a base known to be valid under the same validation policy. A constraint
+on a base node can fail because of the incoming value. Filtering diagnostics
+by the incoming subtree would hide that failure. An invalid base can also
+produce unrelated errors.
+
+To measure this path, set `CAMBIUM_OPENCONFIG` to the
+[pinned OpenConfig checkout](constraint-census.md). From `go/`, run
+
+```sh
+CGO_ENABLED=1 go test -tags vendormodels ./libyangbackend -run '^TestCandidateOpenConfigLeafrefs$' \
+  -bench '^BenchmarkCandidateOpenConfig$' -benchtime=200x -benchmem -count=1
+```
+
+The benchmark reports the 99th percentile for runs of at least 100
+iterations. It times duplication, merge, validation and cleanup with
+preparsed inputs. It checks both a valid association and one whose
+subinterface exists only on a different physical interface.
 
 ## Round-trip worked example
 
