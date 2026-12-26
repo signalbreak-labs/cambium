@@ -20,6 +20,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   through `libyangbackend.Context.Constraints`. Snapshots expose XPath scope,
   resolved leafref targets and counts before and after grouping repeated
   occurrences (#67).
+- [DataTree.Slice](docs/guides/data-tree-libyang.md#comparing-selected-instances)
+  selects exact instances for comparison and preserves ancestor keys,
+  source order, metadata and default flags (#68).
 - `libyangbackend.Context.ModuleNames` copies implemented names without
   building the full Go schema mirror (#73).
 - Call [`ContextBuilder.SetRevisionPolicy`](docs/guides/revision-policy.md)
