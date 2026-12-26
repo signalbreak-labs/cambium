@@ -32,8 +32,8 @@ replace_once("            if ((iter->schema->nodetype & LYD_NODE_TERM) &&"
              "            if (iter->schema && (iter->schema->nodetype & LYD_NODE_TERM) &&")
 
 # The pinned engine uses LYD_WHEN_TRUE both for XPath visibility and as
-# permission to remove a default or previously valid node. During the whole
-# tree pass save the latter separately using a private, unused node flag.
+# permission to remove a default or previously valid node. During standalone
+# validation save the latter separately using a private, unused node flag.
 replace_once([=[
 static LY_ERR
 lyd_validate_unres_when(struct lyd_node **tree, const struct lys_module *mod, struct ly_set *node_when,
@@ -81,11 +81,11 @@ replace_once("                node->flags |= LYD_WHEN_TRUE;"
 replace_once("node_when, val_opts, when_xp_opts, node_types, diff);"
              "node_when, val_opts, when_xp_opts, node_types, meta_types, diff);")
 
-# Only lyd_validate_all owns these queues for a whole datastore. Parser,
-# operation, and module validation retain their original resolution scope.
+# Both standalone entry points own their queues. With a module selected,
+# only that module contributes nodes. Parser and operation queues stay local.
 replace_once("    uint32_t i = 0, impl_opts;" [=[
     uint32_t i = 0, impl_opts;
-    ly_bool whole = validate_subtree && !module && !node_when_p;]=])
+    ly_bool standalone = validate_subtree && !node_when_p;]=])
 replace_once([=[
         /* finish incompletely validated terminal values/attributes and when conditions */
         r = lyd_validate_unres(first2, mod, LYD_TYPE_DATA_YANG, node_when_p, 0, node_types_p, meta_types_p,
@@ -93,9 +93,9 @@ replace_once([=[
         LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
     }
 ]=] [=[
-        if (whole) {
+        if (standalone) {
             /* Keep extension callbacks in their original module. Resolve conditions
-             * and references only once all modules have contributed defaults. */
+             * and references only once the selected modules have contributed defaults. */
             r = lyd_validate_unres(first2, mod, LYD_TYPE_DATA_YANG, NULL, 0, NULL, NULL, ext_val_p, val_opts, diff);
             if (!(val_opts & LYD_VALIDATE_PRESENT)) {
                 next = *tree;
@@ -107,7 +107,7 @@ replace_once([=[
         LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
     }
 
-    if (whole) {
+    if (standalone) {
         if (*tree) {
             *tree = lyd_first_sibling(*tree);
         }
@@ -161,7 +161,7 @@ replace_once([=[
     ly_set_erase(&ext_val, free);
     ly_set_erase(&mod_set, NULL);
 ]=] [=[
-    ly_set_erase(&node_when, whole ? cam_restore_when : NULL);
+    ly_set_erase(&node_when, standalone ? cam_restore_when : NULL);
     ly_set_erase(&node_types, NULL);
     ly_set_erase(&meta_types, NULL);
     ly_set_erase(&ext_val, free);
@@ -184,7 +184,7 @@ replace_once([=[
             LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
 ]=] [=[
             r = lyd_validate_final_r(first, NULL, NULL, mod, NULL, val_opts, 0, 0, getnext_ht);
-            if (whole && (rc == LY_EVALID) && (r == LY_EINCOMPLETE)) {
+            if (standalone && (rc == LY_EVALID) && (r == LY_EINCOMPLETE)) {
                 continue;
             }
             LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);

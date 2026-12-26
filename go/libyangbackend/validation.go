@@ -122,6 +122,32 @@ func (t *DataTree) Validate(mode ValidateMode) error {
 	return &Error{Code: RuleCodeValidate, Op: "validate", Err: ve}
 }
 
+// ValidateModule checks the top-level data owned by module, including augmented
+// descendants and existing data under those roots. The module must be implemented
+// and define top-level data. Other modules supply their current values only.
+// The tree must contain ordinary datastore nodes in module order. The call
+// rejects unevaluated when conditions on nodes under other modules' roots.
+// Present is unsupported. NoState and MultiError apply to the selected scope.
+//
+// This is a diagnostic preflight. Foreign defaults and when conditions may be
+// stale, and constraints in other roots can depend on the change. For an
+// acceptance decision, use Validate without Present on a fresh full candidate.
+// Like Validate, native validation mutates the tree and invalidates handles even
+// on failure. Validation errors wrap *ValidationErrors with error diagnostics.
+func (t *DataTree) ValidateModule(module string, mode ValidateMode) error {
+	if t == nil || t.raw == nil {
+		return wrap("validate", ErrContextClosed)
+	}
+	raws, err := t.raw.ValidateModuleCollect(module, mode.raw())
+	if err != nil {
+		return wrap("validate", err)
+	}
+	if ve := validationErrors(raws, RuleCodeValidate); ve != nil {
+		return wrap("validate", ve)
+	}
+	return nil
+}
+
 // validateCollect validates the tree and returns every diagnostic libyang
 // produced. A successful validation returns (nil, nil).
 func (t *DataTree) validateCollect(mode ValidateMode) (*ValidationErrors, error) {

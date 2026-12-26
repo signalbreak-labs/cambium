@@ -1190,6 +1190,13 @@ func (t *RawDataTree) ValidateCollect(options uint32) ([]RawDiagnostic, error) {
 
 	defer collectErrors(t.ctx)()
 	rc := C.lyd_validate_all(&t.tree, t.ctx, C.uint32_t(options), nil) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+	// Preserve Validate's existing list, including any engine warnings.
+	return t.validationResult(rc, false)
+}
+
+// Validation can replace or free nodes even on failure. Refresh the root and
+// invalidate all outstanding handles before processing the result.
+func (t *RawDataTree) validationResult(rc C.LY_ERR, errorsOnly bool) ([]RawDiagnostic, error) {
 	if t.tree != nil {
 		t.tree = C.lyd_first_sibling(t.tree)
 	}
@@ -1202,8 +1209,7 @@ func (t *RawDataTree) ValidateCollect(options uint32) ([]RawDiagnostic, error) {
 		return nil, lyError(t.ctx, "validate", int(rc))
 	}
 
-	// Preserve Validate's existing list, including any engine warnings.
-	return readDiagnostics(t.ctx, false)
+	return readDiagnostics(t.ctx, errorsOnly)
 }
 
 // The caller must stay on its pinned OS thread until cleanup. This isolates

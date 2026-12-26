@@ -542,8 +542,9 @@ if err := dst.Merge(src, cambium.MergeOpts{}); err != nil {
 Keep the base and incoming trees in the same context. Parse the update
 without validation when it refers to nodes in the base. Use a private
 candidate so validation can add defaults or remove nodes without changing
-either input. This example checks configuration in the modules present
-in the combined tree.
+either input. For an admission decision, check all implemented modules.
+Leave `Present` off so the engine also evaluates requirements in modules
+with no explicit data.
 
 ```go
 candidate, err := base.Duplicate()
@@ -554,19 +555,53 @@ defer candidate.Close()
 if err := candidate.Merge(incoming, cambium.MergeOpts{}); err != nil {
     return err
 }
-return candidate.Validate(cambium.ValidateMode{NoState: true, Present: true})
+return candidate.Validate(cambium.ValidateMode{NoState: true})
 ```
 
 This checks an additive merge. When a bounded scan proves that the trees
 share no top-level schema nodes, `Merge` can skip building a full diff.
-The example still copies the base and validates the combined tree.
+The example still copies the base and validates the combined tree. For
+replacement or deletion, first construct a base without the old object's
+contribution. An additive merge retains omitted values.
 
 Use a base known to be valid under the same validation policy. A constraint
 on a base node can fail because of the incoming value. Filtering diagnostics
 by the incoming subtree would hide that failure. An invalid base can also
-produce unrelated errors.
+produce unrelated errors. Comparing old and new error lists cannot prove
+that a change is safe. Two failures at the same path can have different causes.
 
-To measure this path, set `CAMBIUM_OPENCONFIG` to the
+### Checking one module for diagnostics
+
+When investigating a network instance, you can check its interface
+references against the interfaces already in the candidate. On a separate
+private candidate built as above, replace the last line with
+
+```go
+return candidate.ValidateModule("openconfig-network-instance",
+    cambium.ValidateMode{NoState: true, MultiError: true})
+```
+
+Pass the name of the module that owns the top-level data. This checks
+*all* its roots, including existing entries and augmented descendants.
+It can report earlier errors under those roots. An augment-only module
+has no roots to select. Unknown, unimplemented and rootless modules,
+`Present`, opaque or extension nodes, operations and detached children
+give operational errors. The check also scans the candidate for unevaluated
+`when` conditions on nodes under other modules' roots. If it finds one, it
+returns an operational error before changing the tree. This can happen with
+parse-only inputs. Use full validation instead.
+Use `errors.As` to recover `*cambium.ValidationErrors`
+for data failures. Even with `MultiError`, the engine can stop early.
+
+**Use the full check for admission.** Other roots supply their current
+values. A missing default in another module can make a valid reference
+fail. A stale node whose `when` has become false can make a broken
+reference succeed. A constraint anchored elsewhere can also reject the
+change. Running module checks in sequence does not resolve these cases.
+Validation can modify the tree and invalidate node handles even on
+failure. Build a fresh candidate for the full check.
+
+To compare the checks, set `CAMBIUM_OPENCONFIG` to the
 [pinned OpenConfig checkout](constraint-census.md). From `go/`, run
 
 ```sh
@@ -577,7 +612,9 @@ CGO_ENABLED=1 go test -tags vendormodels ./libyangbackend -run '^TestCandidateOp
 The benchmark reports the 99th percentile for runs of at least 100
 iterations. It times duplication, merge, validation and cleanup with
 preparsed inputs. It checks both a valid association and one whose
-subinterface exists only on a different physical interface.
+subinterface exists only on a different physical interface. Unprefixed
+cases use the original `Present` baseline, `full-` checks all implemented
+modules and `module-` checks only the network-instance roots.
 
 ## Round-trip worked example
 
