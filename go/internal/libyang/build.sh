@@ -80,6 +80,15 @@ if [ "$(grep -F 'ly_temp_log_options(' "$LIBYANG_SRC/$XPATH_SRC")" != '    ly_te
   echo "error: review the libyang xpath1.0 logging workaround for this version" >&2
   exit 1
 fi
+# Preparing an augment/deviation replaces the top thread-local log path
+# even when compilation is deferred. Give the pinned helper a balanced
+# frame of its own, including on failure, so later contexts see clean paths.
+AMEND_SRC=src/schema_compile_amend.c
+AMEND_RANGE='/^lys_precompile_mod_augments_deviations(/,/^}/'
+if [ "$(sed -n "${AMEND_RANGE}p" "$LIBYANG_SRC/$AMEND_SRC" | cksum)" != '1852126920 2967' ]; then
+  echo "error: review the libyang augment/deviation log-location workaround for this version" >&2
+  exit 1
+fi
 # Use a fresh source and matching CMake cache even after an interrupted
 # build from a read-only Go module. Never remove a caller's build directory.
 STAGE="$(mktemp -d "$BUILD/libyang-stage.XXXXXXXX")"
@@ -87,10 +96,18 @@ trap 'chmod -R u+w "$STAGE"; rm -rf "$STAGE"' EXIT
 STAGED="$STAGE/source"
 # A symlinked source or plugin must become a private copy before editing.
 cp -RL "$LIBYANG_SRC" "$STAGED"
-chmod u+w "$STAGED/$XPATH_SRC"
+chmod u+w "$STAGED/$XPATH_SRC" "$STAGED/$AMEND_SRC"
 sed -e 's/ly_temp_log_options(&temp_lo);/uint32_t *prev_lo = &/' \
     -e 's/ly_temp_log_options(NULL);/ly_temp_log_options(prev_lo);/' \
     "$LIBYANG_SRC/$XPATH_SRC" > "$STAGED/$XPATH_SRC"
+
+awk '
+  /^lys_precompile_mod_augments_deviations\(/ { in_helper = 1 }
+  { print }
+  in_helper && /LYSC_CTX_INIT_PMOD\(ctx, pmod, NULL\);/ { print "    ly_log_location(NULL, \"\", NULL);" }
+  in_helper && /^cleanup:$/ { print "    ly_log_location_revert(0, 1, 0);" }
+  /^}/ { in_helper = 0 }
+' "$LIBYANG_SRC/$AMEND_SRC" > "$STAGED/$AMEND_SRC"
 
 # libyang's FindPCRE2 only short-circuits on the PLURAL PCRE2_LIBRARIES/_INCLUDE_DIRS;
 # without them it falls through to find_library and links a system pcre2 (or fails

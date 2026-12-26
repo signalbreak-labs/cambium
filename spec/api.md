@@ -1378,6 +1378,14 @@ Backend/data-tier fixtures where both sides have a comparable backend.
   diagnostics. A syntax error may stop parsing. Failure returns no tree and uses
   `CAMBIUM_E0002` for the error and any structured diagnostics. Standalone `Validate`
   uses `CAMBIUM_E0003`. The existing `Parse` interface is unchanged.
+  A compiled constraint snapshot lists effective must, when, leafref,
+  mandatory (excluding list keys), positive minimum and finite maximum
+  restrictions in schema traversal order. A module filter selects defining
+  modules, including nodes introduced by augment. Each expression has a
+  conservative scope relative to its node (local, external, or unknown).
+  Leafrefs include the resolved target path. The census counts occurrences
+  after expansion. A separate distinct census groups equal restrictions at
+  the same parsed node and slot. Snapshots survive later loads and closure.
 - **F · Serialization (Backend/data tier).** Every format (XML / JSON / JSON_IETF / LYB) is
   produced by exactly one in-order walk of the backend's ordered data tree (libyang
   `lyd_node.next/prev` for the libyang backend; the experimental `datatree` walks its own ordered

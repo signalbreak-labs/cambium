@@ -11,6 +11,7 @@ package libyangbackend
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/signalbreak-labs/cambium/go/internal/libyang"
@@ -202,7 +203,7 @@ const (
 
 func codeForOp(op string) RuleCode {
 	switch op {
-	case "new context", "set search path", "load module", "schema tree":
+	case "new context", "set search path", "load module", "load modules", "schema tree":
 		return RuleCodeContext
 	case "parse", "parse op":
 		return RuleCodeParse
@@ -252,6 +253,9 @@ func wrap(op string, err error) error {
 	if err == nil {
 		return nil
 	}
+	if (op == "load module" || op == "load modules") && strings.Contains(err.Error(), "identity found in non-implemented module") {
+		err = fmt.Errorf("%w (include the named identity module in LoadModules, or enable LoadOptions.ImplementReferences for schema defaults)", err)
+	}
 	return &Error{Code: codeForOp(op), Op: op, Err: err}
 }
 
@@ -281,13 +285,37 @@ func NewContext() (*Context, error) {
 	return &Context{raw: raw}, nil
 }
 
+// LoadOptions controls how LoadModules implements dependencies.
+type LoadOptions struct {
+	// ImplementReferences implements modules referenced by schema defaults
+	// (including identityrefs), must, and when expressions. Libyang already
+	// implements leafref, augment, and deviation targets by default. Modules
+	// that supply identities used only in instance data still need to be
+	// listed by name.
+	ImplementReferences bool
+}
+
+// LoadModules creates a context, adds searchPaths in order, and implements
+// names in caller order before compiling the complete schema once. An empty
+// list compiles the built-in modules. Module features and import resolution
+// follow LoadModule. A failure returns a nil context and a RuleCodeContext
+// error. The returned Context supports incremental loading until its first
+// data tree and must be closed by the caller.
+func LoadModules(searchPaths, names []string, options LoadOptions) (*Context, error) {
+	raw, err := libyang.LoadModules(searchPaths, names, options.ImplementReferences)
+	if err != nil {
+		return nil, wrap("load modules", err)
+	}
+	return &Context{raw: raw}, nil
+}
+
 // SetSearchPath appends a directory to the module search path. It is part of
 // context construction and must not race with reads or parses.
 func (c *Context) SetSearchPath(path string) error {
 	return wrap("set search path", c.raw.SetSearchPath(path))
 }
 
-// LoadModule loads a YANG module (all features) into the context. It is part of
+// LoadModule implements a YANG module with its current feature settings. It is part of
 // context construction and must not race with reads or parses. Once the Context
 // has created a data tree it fails with ErrContextFrozen (RuleCodeContext) and
 // leaves the schema unchanged. Module and SchemaNodeRef handles obtained

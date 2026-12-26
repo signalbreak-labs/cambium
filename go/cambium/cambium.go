@@ -2100,7 +2100,7 @@ func (c *Context) rebuild() (amending int, err error) {
 		mod.collectDeviations()
 	}
 	for _, mod := range c.loadOrder {
-		mod.buildIndexes()
+		mod.prepareSchemaPaths()
 	}
 	for _, mod := range c.loadOrder {
 		mod.validateSiblingNames()

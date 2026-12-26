@@ -861,6 +861,16 @@ func (c *Context) SchemaTree(module string) (*SchemaTree, error) {
 	return &SchemaTree{root: nodeFromRaw(*raw), moduleNs: raw.ModuleNs}, nil
 }
 
+// ModuleNames returns the names of implemented modules in the same order as
+// Modules, without building the Go schema forest. The caller owns the returned
+// slice. A nil or closed context returns nil.
+func (c *Context) ModuleNames() []string {
+	if c == nil {
+		return nil
+	}
+	return c.raw.ModuleNames()
+}
+
 // Schema returns a borrowed module handle for the loaded module named `module`.
 func (c *Context) Schema(module string) (Module, error) {
 	f, err := c.schemaForest()

@@ -2012,6 +2012,27 @@ func (c *RawContext) LoadModuleFromPath(path string) error {
 	return nil
 }
 
+// ModuleNames copies only the names of implemented modules, in context order.
+func (c *RawContext) ModuleNames() []string {
+	if c.acquire() != nil {
+		return nil
+	}
+	defer c.release()
+	defer c.holdSchema()()
+
+	var names []string
+	var idx C.uint32_t
+	for {
+		mod := C.ly_ctx_get_module_iter(c.ctx, &idx)
+		if mod == nil {
+			return names
+		}
+		if mod.implemented != 0 {
+			names = append(names, C.GoString(mod.name))
+		}
+	}
+}
+
 // Modules returns metadata for every implemented module in the context. The
 // iteration is one coarse FFI walk of ly_ctx_get_module_iter.
 func (c *RawContext) Modules() []RawModuleInfo {
