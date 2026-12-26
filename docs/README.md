@@ -60,11 +60,17 @@ This suite has three authorities, with no overlap between them:
 - [guides/data-tree-libyang.md](guides/data-tree-libyang.md) — package
   `libyangbackend`: build the engine, then parse, validate, serialize, diff, merge,
   and emit LYB over real data; includes the `gnmi` atomic JSON_IETF payload helper.
+- [Loading multiple modules](guides/batch-loading.md) and
+  [listing implemented names](guides/schema-memory.md) with the native backend.
+- [Compiled constraints](guides/constraint-census.md) and the limits of
+  static XPath scope analysis.
+- [Revision date policies](guides/revision-policy.md) for pure-Go loaders.
 - [guides/goyang-migration.md](guides/goyang-migration.md) — package `compat`: the
   goyang-shaped read-only projection and the migration notes.
 
 ## Contributing & contract
 
+- [Vendor benchmarks](../go/bench/README.md) for Junos and OpenConfig.
 - [contributing/development.md](contributing/development.md) — build/test/lint, the
   green-bar gate, the cgo-free purity check, and the TDD rule.
 - [contributing/conformance.md](contributing/conformance.md) — the shared

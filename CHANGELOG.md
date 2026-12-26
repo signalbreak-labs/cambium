@@ -7,6 +7,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- [Batch loading](docs/guides/batch-loading.md) with `libyangbackend.LoadModules`
+  requests modules in slice order, compiles once and returns a fresh context.
+  `LoadOptions.ImplementReferences` also implements modules referenced by
+  schema defaults, `must` and `when`. When identities appear only in instance
+  data, list their defining modules explicitly (#64, #71).
+- [Compiled constraints](docs/guides/constraint-census.md) are available
+  through `libyangbackend.Context.Constraints`. Snapshots expose XPath scope,
+  resolved leafref targets and counts before and after grouping repeated
+  occurrences (#67).
+- `libyangbackend.Context.ModuleNames` copies implemented names without
+  building the full Go schema mirror (#73).
+- Call [`ContextBuilder.SetRevisionPolicy`](docs/guides/revision-policy.md)
+  before registering or loading sources to allow duplicate or out-of-order
+  revision dates independently. Each exception produces a load warning.
+  Strict defaults stay unchanged (#74).
+- The [vendor benchmark](go/bench/README.md) measures Junos and OpenConfig
+  loading, resident memory, latency and throughput (#69).
 - `libyangbackend.Context.ParseWithValidation` accepts an explicit validation
   mode and returns structured diagnostics in a single parse call (#70).
 - The experimental pure-Go data tree can check leafref list-key predicates
@@ -15,8 +32,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   needs them. `ResolvedLeafRef.ResolvePathPrefix` resolves explicit prefixes in
   the declaring module or submodule.
 
+### Changed
+
+- Pure-Go schema nodes allocate uncommon metadata only when present.
+  `SchemaNodeRef.Path()` now builds a string from the parent chain. Reuse
+  a path within hot loops to avoid repeated allocations. The path format
+  and schema order are unchanged (#73).
+
 ### Fixed
 
+- Failed native loads no longer leave a trailing slash in diagnostic paths
+  from later parses on the same thread. For an in-place upgrade, run
+  `env -u CAMBIUM_BUILD_DIR bash go/internal/libyang/build.sh` from the
+  Cambium checkout root. Then relink with `go build -a` in your application
+  module (#88).
 - Independent trees can validate concurrently. Each call collects its own
   diagnostics, including after parsing XPath values (#62). Rebuild the native
   archives when upgrading and use `go build -a` after replacing them in place.

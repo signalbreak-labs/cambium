@@ -268,6 +268,12 @@ entries. `DataChildren(true)` already returns keys first for the same reason.
 (`ConfigRw`/`ConfigRo`), `Status()`, `OrderedBy()`
 (`OrderedBySystem`/`OrderedByUser`), `Path()`, and `Parent()`.
 
+`Path()` builds the path from the parent chain. Keep the result in a local
+variable if a generator uses the same path several times per node.
+`SchemaIRStats().PathBytes` sums the byte lengths of the local, qualified
+and namespace-qualified paths across all nodes.
+Use a heap profile to measure retained memory.
+
 For operation roots, `Input()` and `Output()` return the `input`/`output`
 subtrees of an RPC or action; their children are themselves in schema order (I4).
 
