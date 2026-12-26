@@ -241,6 +241,40 @@ func BenchmarkRemoveSubtree(bm *testing.B) {
 	}
 }
 
+// BenchmarkUnionThatChanges validates values of a union whose type depends on other
+// nodes, also as list keys that references name, and as defaults that are discarded.
+func BenchmarkUnionThatChanges(bm *testing.B) {
+	const entries = 2000
+	const list = `list l {key k; leaf k {type union {type leafref {path "/m:absent";} type uint32;}}}`
+	for _, tc := range []struct{ name, nodes, each string }{
+		{"keys", list, "<l><k>+%d</k></l>"},
+		{"references", list + `leaf-list r {type leafref {path "../l/k";}}`, "<l><k>+%[1]d</k></l><r>+%[1]d</r>"},
+		{"paths", list + `leaf-list r {type instance-identifier;}`, "<l><k>+%[1]d</k></l><r>/m:c/m:l[m:k='+%[1]d']</r>"},
+		{"discarded defaults", `list l {key k; leaf k {type uint32;} leaf v {type string;}
+ leaf x {type union {type leafref {path "../../l/v";} type string;} default a; when "../k = 0";}}`, "<l><k>%d</k><v>b</v></l>"},
+	} {
+		bm.Run(tc.name, func(bm *testing.B) {
+			ctx := constraintContext(bm, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m; leaf absent {type string;} container c {`+tc.nodes+`}
+}`)
+			var doc strings.Builder
+			doc.WriteString(`<c xmlns="urn:m" xmlns:m="urn:m">`)
+			for i := range entries {
+				fmt.Fprintf(&doc, tc.each, i+1)
+			}
+			doc.WriteString("</c>")
+			data := []byte(doc.String())
+			for bm.Loop() {
+				tree, err := ctx.Parse(cambium.FormatXML, cambium.ParseMode{Strict: true}, data)
+				if err != nil {
+					bm.Fatal(err)
+				}
+				tree.Close()
+			}
+		})
+	}
+}
+
 // BenchmarkSelectRepeatedValue finds all the entries of a leaf-list that has one
 // value many times. They have the same hash.
 func BenchmarkSelectRepeatedValue(bm *testing.B) {

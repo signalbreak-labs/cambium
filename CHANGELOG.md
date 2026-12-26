@@ -68,16 +68,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `when` with an `ancestor`, `preceding` or `preceding-sibling` step, or with
   nodes inside `anydata`, `string()` of an empty `anydata`, functions applied
   to the document root, `deref()` of a union with an `instance-identifier`
-  member, and steps, comparisons or `@*` on annotations. Data
-  using an annotation with a `leafref` type is now rejected instead of
-  crashing the parser. Parsing a `date-and-time` value of a union no longer
-  reads memory after its text. Rebuild the native archives and relink with
-  `go build -a` for an in-place upgrade.
+  member, and steps, comparisons or `@*` on annotations. Removing or adding a
+  list entry no longer does so after validation has changed the type of a
+  union in its key. Data using an annotation with a `leafref` type is now
+  rejected instead of crashing the parser. Parsing a `date-and-time` value of a
+  union no longer reads memory after its text. Rebuild the native archives and
+  relink with `go build -a` for an in-place upgrade.
 
 - Validating a union value that was parsed from LYB no longer gives it a type
   that rejected its original text. When the target of a `leafref` in the union
-  was removed, the string `01` could turn into the number `1`. As with JSON and
-  XML, only the types after it in the union are possible now.
+  was removed, the string `01` could turn into the number `1`. LYB output now
+  names the type that the value has after validation. It named the first one
+  that accepts the text, so a value could be different after reading it again.
+
+- The type of a union value can depend on other nodes, if the union has a
+  `leafref` or `instance-identifier`. Native validation now uses the final type
+  everywhere. A `leafref` to such a leaf takes the value that it has there, as
+  RFC 7950 requires, and is resolved also if its own text is another form of
+  this value, such as `+1` for the number `1`. An `instance-identifier`,
+  `NewPath` and `RemovePath` find a list entry by each such text of its key.
+  Entries that are equal only with their final types are rejected as
+  duplicates.
 
 - XPath in the native backend reads annotations by their type. Comparing an
   `identityref` or `instance-identifier` annotation uses the prefixes of the
@@ -116,8 +127,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   first one. A second comparison, as in `l[k = 1 != 2]`, is no longer ignored.
 
 - `DataTree.AddDefaults` in the native backend resolves the conditions of all
-  the defaults together, also if one depends on a default in another top-level
-  node or module. It kept defaults with a false condition and left out others.
+  the defaults that it adds together, also if one depends on a default in
+  another top-level node or module. It kept defaults with a false condition and
+  left out others. Defaults that are already in the data stay there, also if
+  their condition has become false. `Validate` removes those.
 
 - Native validation no longer rejects a valid `leafref` to an `identityref` or
   `instance-identifier` if the module imports another one with a prefix that is
@@ -131,7 +144,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   in a `when` skip the nodes it controls, and a node cannot read its own
   value or children. A condition reads the final text of a union value, also
   if another condition removes the target of a `leafref` in the union, and is
-  resolved again if necessary. Conditions that wait on each other are rejected,
+  resolved again if necessary. The default case of a choice is added as soon as
+  a false condition removes the last node of another case, not with the next
+  validation. The condition of a choice, case or `uses` of state data sees
+  state data. Conditions that wait on each other are rejected,
   including conditional siblings that select each other through `*` or
   `node()`. `enum-value()`, `bit-is-set()` and `deref()` no longer crash the
   process on a node parsed as opaque, or on a missing mandatory node whose own

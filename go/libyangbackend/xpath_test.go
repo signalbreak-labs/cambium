@@ -857,21 +857,22 @@ func TestConditionsUseFinalTypes(t *testing.T) {
  leaf ptr {type instance-identifier {require-instance false;}}
  container p {leaf x {type string; when "deref(../../ptr) = 'yes'";}}
  container q {leaf y {type string; when "string(../../v) = '+1' or ../../p/x = '2'";}}`
+	const entry1 = "<l><k>1</k><s>+2</s></l><pick>1</pick><v>+2</v>"
 	const entry, pending = "<l><k>1</k><s>+2</s></l><pick>+1</pick><v>+2</v>", "<v>+1</v><ptr>/m:c/m:q/m:y</ptr><p><x>2</x></p><q><y>yes</y></q>"
-	for _, tc := range []struct{ name, nodes, data, err, path string }{
-		{"reference through a union", lookup + `leaf x {type string; when "string(../v) = '+2'";}`, entry + "<x>x</x>", "", "/m:c/x"},
+	for _, tc := range []struct{ name, nodes, data, err, want string }{
+		{"reference through a union", lookup + `leaf x {type string; when "string(../v) = '+2'";}`, entry + "<x>x</x>", "", entry1 + "<x>x</x>"},
 		{"reference through a union, false", lookup + `leaf x {type string; when "string(../v) = '2'";}`, entry + "<x>x</x>", "not satisfied", ""},
-		{"new node", target + `leaf x {type string; when "string(../v) = '1'";}`, "<v>+1</v><x>x</x>", "", "/m:c/x"},
+		{"new node", target + `leaf x {type string; when "string(../v) = '1'";}`, "<v>+1</v><x>x</x>", "", "<v>1</v><x>x</x>"},
 		{"new node, false", target + `leaf x {type string; when "string(../v) = '+1'";}`, "<v>+1</v><x>x</x>", "not satisfied", ""},
-		{"removed reference", target + `leaf x {type leafref {path "../target";} default "+1"; when "string(../v) = '+1'";}`, "<v>+1</v>", "", ""},
-		{"removed parent", target + `container g {when "string(../v) = '+1'"; leaf x {type leafref {path "../../target";} default "+1";}}`, "<v>+1</v>", "", ""},
-		{"removed instance", target + `leaf x {type instance-identifier; default "/m:c/m:target"; when "string(../v) = '+1'";}`, "<v>+1</v>", "", ""},
-		{"default of the final text", target + `leaf x {type string; default "x"; when "string(../v) = '1'";}`, "<v>+1</v>", "", "/m:c/x"},
-		{"error for the earlier text", target + `leaf x {type string; when "re-match('1', string(../v))";}`, "<v>+1</v><x>x</x>", "", "/m:c/x"},
+		{"removed reference", target + `leaf x {type leafref {path "../target";} default "+1"; when "string(../v) = '+1'";}`, "<v>+1</v>", "", "<v>1</v>"},
+		{"removed parent", target + `container g {when "string(../v) = '+1'"; leaf x {type leafref {path "../../target";} default "+1";}}`, "<v>+1</v>", "", "<v>1</v>"},
+		{"removed instance", target + `leaf x {type instance-identifier; default "/m:c/m:target"; when "string(../v) = '+1'";}`, "<v>+1</v>", "", "<v>1</v>"},
+		{"default of the final text", target + `leaf x {type string; default "x"; when "string(../v) = '1'";}`, "<v>+1</v>", "", "<v>1</v><x>x</x>"},
+		{"error for the earlier text", target + `leaf x {type string; when "re-match('1', string(../v))";}`, "<v>+1</v><x>x</x>", "", "<v>1</v><x>x</x>"},
 		{"error for the final text", target + `leaf x {type string; when "re-match('1', string(../v))";}`, "<mode>on</mode><v>+1</v><x>x</x>", `Regular expression "+1" is not valid`, ""},
 		{"depends on itself", `leaf x {type string; default "+1"; when "string(../v) = '1'";}
  leaf v {type union {type leafref {path "../x";} type uint8;}}`, "<v>+1</v>", "Unresolved when", ""},
-		{"last reason to wait removed", wait, pending, "", ""},
+		{"last reason to wait removed", wait, pending, "", strings.Replace(pending, "<ptr>", `<ptr xmlns:m="urn:m">`, 1)},
 		{"still waits", wait, "<mode>on</mode>" + pending, "Unresolved when", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -888,13 +889,13 @@ func TestConditionsUseFinalTypes(t *testing.T) {
 					t.Error(err)
 					continue
 				}
-				var want []string
-				if tc.path != "" {
-					want = []string{tc.path}
-				}
-				checkSelect(t, tree, "/m:c/m:x | /m:c/m:g/m:x", want)
-				if err := tree.Validate(b.ValidateMode{}); err != nil {
-					t.Error("second validation:", err)
+				for range 2 {
+					if got, want := dataWithDefaults(t, tree, b.FormatXML), `<c xmlns="urn:m">`+tc.want+`</c>`; got != want {
+						t.Errorf("got %s, want %s", got, want)
+					}
+					if err := tree.Validate(b.ValidateMode{}); err != nil {
+						t.Error("second validation:", err)
+					}
 				}
 				tree.Close()
 			}
