@@ -40,7 +40,7 @@ jobs:
           path: go/internal/libyang/.build
           # Exact-key only: a restored .build must correspond byte-for-byte to
           # the pinned engine inputs (build.sh early-exits on a hit).
-          key: cbuild-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('VERSIONS', 'go/internal/libyang/build.sh', 'scripts/build-yanglint-oracle.sh') }}
+          key: cbuild-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('VERSIONS', 'go/internal/libyang/build.sh', 'go/internal/libyang/*.cmake', 'scripts/build-yanglint-oracle.sh') }}
       - name: Go default pure gate
         env:
           # Randomize test order in CI only; locally -shuffle would bypass the
@@ -75,7 +75,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: go/internal/libyang/.build
-          key: cbuild-${{ runner.os }}-${{ runner.arch }}-glibc-${{ hashFiles('VERSIONS', 'go/internal/libyang/build.sh', 'scripts/build-yanglint-oracle.sh') }}
+          key: cbuild-${{ runner.os }}-${{ runner.arch }}-glibc-${{ hashFiles('VERSIONS', 'go/internal/libyang/build.sh', 'go/internal/libyang/*.cmake', 'scripts/build-yanglint-oracle.sh') }}
       - name: Go default pure gate
         env:
           # Randomize test order in CI only; locally -shuffle would bypass the
@@ -123,7 +123,7 @@ jobs:
           path: go/internal/libyang/.build
           # The musl toolchain (zig target/version) is declared in this file,
           # so hash the workflow itself into the key.
-          key: cbuild-${{ runner.os }}-${{ runner.arch }}-musl-${{ hashFiles('VERSIONS', 'go/internal/libyang/build.sh', '.github/workflows/ci.yml') }}
+          key: cbuild-${{ runner.os }}-${{ runner.arch }}-musl-${{ hashFiles('VERSIONS', 'go/internal/libyang/build.sh', 'go/internal/libyang/*.cmake', '.github/workflows/ci.yml') }}
       - name: Build static engine for musl
         env:
           CAMBIUM_CC: zig cc -target x86_64-linux-musl
