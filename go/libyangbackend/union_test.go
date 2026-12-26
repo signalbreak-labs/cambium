@@ -232,6 +232,95 @@ func TestPathsOfUnionKeys(t *testing.T) {
 	}
 }
 
+// A path names the entry that its text means in the data, not the entry whose text is
+// the canonical form of the first type that accepts it.
+func TestPathMeansFinalText(t *testing.T) {
+	const union = `union {type leafref {path "/m:n";} type string;}`
+	for _, tc := range []struct{ name, nodes, entry, data, plus string }{
+		{"list", `list l {key k; leaf k {type ` + union + `} leaf v {type string;}}`, "/m:c/%sl[%[1]sk='%[2]s']", "<l><k>+1</k></l><l><k>1</k></l>", "<l><k>+1</k></l>"},
+		{"leaf-list", `leaf-list l {type ` + union + `}`, "/m:c/%sl[.='%s']", "<l>+1</l><l>1</l>", "<l>+1</l>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m; leaf n {type uint8;}
+ container c {`+tc.nodes+` leaf-list ptr {type instance-identifier;}}}`)
+			parse := func(data string) (*b.DataTree, error) {
+				tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(`<c xmlns="urn:m" xmlns:m="urn:m">`+data+`</c>`))
+				if err == nil {
+					t.Cleanup(tree.Close)
+				}
+				return tree, err
+			}
+			ptr := func(text string) string { return "<ptr>" + fmt.Sprintf(tc.entry, "m:", text) + "</ptr>" }
+			for _, text := range []string{"+1", "1"} {
+				tree, err := parse(tc.data + ptr(text))
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := []string{fmt.Sprintf(tc.entry, "", text)}
+				checkSelect(t, tree, "deref(/m:c/m:ptr)", want)
+				for _, format := range []b.Format{b.FormatXML, b.FormatJSONIETF, b.FormatLYB} {
+					data, err := tree.Serialize(format, b.SerializeFlags{Siblings: true})
+					if err != nil {
+						t.Fatal(err)
+					}
+					again, err := ctx.Parse(format, b.ParseMode{Strict: true}, data)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(again.Close)
+					checkSelect(t, again, "deref(/m:c/m:ptr)", want)
+				}
+			}
+			if _, err := parse(tc.plus + ptr("1")); err == nil {
+				t.Error("a path to an entry that does not exist is accepted")
+			}
+			tree, err := parse(tc.plus)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, text := range []string{"1", "+2"} {
+				if _, err := tree.NewPath(fmt.Sprintf(tc.entry, "", text), nil, b.NewPathOpts{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tree.Validate(b.ValidateMode{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tree.RemovePath(fmt.Sprintf(tc.entry, "", "+1")); err != nil {
+				t.Fatal(err)
+			}
+			checkSelect(t, tree, "/m:c/m:l", []string{fmt.Sprintf(tc.entry, "", "+2"), fmt.Sprintf(tc.entry, "", "1")})
+		})
+	}
+}
+
+// The order of a list that the system sorts is that of the final values. The engine
+// sorts by type first, with the first type of the union at the end.
+func TestOrderOfFinalTypes(t *testing.T) {
+	const list, leafList = `list l {key k; leaf k {type ` + changingUnion + `}}`, `leaf-list l {type ` + changingUnion + `}`
+	for _, tc := range []struct{ name, nodes, data, want string }{
+		{"list", list, "<l><k>+10</k></l><l><k>+2</k></l><l><k>+1</k></l>", "<l><k>1</k></l><l><k>2</k></l><l><k>10</k></l>"},
+		{"leaf-list", leafList, "<l>+10</l><l>+2</l><l>+1</l>", "<l>1</l><l>2</l><l>10</l>"},
+		{"two keys", `list l {key "n k"; leaf n {type uint8;} leaf k {type ` + changingUnion + `}}`,
+			"<l><n>1</n><k>+10</k></l><l><n>1</n><k>+2</k></l>", "<l><n>1</n><k>2</k></l><l><n>1</n><k>10</k></l>"},
+		{"some change", `leaf t {type string;} leaf-list l {type union {type leafref {path "../t";} type uint8;}}`, "<t>+3</t><l>+10</l><l>+3</l><l>+2</l>", "<t>+3</t><l>2</l><l>10</l><l>+3</l>"},
+		{"sorted by the user", `leaf-list l {ordered-by user; type ` + changingUnion + `}`, "<l>+10</l><l>+2</l>", "<l>10</l><l>2</l>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkValidation(t, unionContext(t, tc.nodes), b.FormatXML, tc.data, tc.want) })
+	}
+	t.Run("top level", func(t *testing.T) {
+		ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m; leaf absent {type string;}`+leafList+`}`)
+		tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(`<l xmlns="urn:m">+10</l><l xmlns="urn:m">+2</l>`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tree.Close)
+		if got, want := dataWithDefaults(t, tree, b.FormatXML), `<l xmlns="urn:m">2</l><l xmlns="urn:m">10</l>`; got != want {
+			t.Errorf("got %s, want %s", got, want)
+		}
+	})
+}
+
 // Two entries that have the same value only as another type than the first one that
 // accepts their text are duplicates.
 func TestDuplicatesOfFinalTypes(t *testing.T) {
@@ -250,6 +339,16 @@ func TestDuplicatesOfFinalTypes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) { checkValidation(t, unionContext(t, tc.nodes), b.FormatXML, tc.data, tc.want) })
 	}
+	t.Run("with other errors", func(t *testing.T) {
+		tree, err := unionContext(t, leafList).Parse(b.FormatXML, b.ParseMode{Strict: true, ParseOnly: true}, []byte(`<c xmlns="urn:m"><l>+10</l><l>10</l><l>+2</l></c>`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tree.Close)
+		if err := tree.Validate(b.ValidateMode{MultiError: true}); err == nil {
+			t.Error("accepted")
+		}
+	})
 	t.Run("top level", func(t *testing.T) {
 		ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m; leaf absent {type string;}`+leafList+`}`)
 		tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(`<l xmlns="urn:m">+1</l><l xmlns="urn:m">1</l>`))
@@ -299,8 +398,7 @@ func TestSortedListAfterTypeChange(t *testing.T) {
 		for _, path := range selectPaths(t, tree, "/m:c/m:l") {
 			got = append(got, strings.Split(path, "'")[1])
 		}
-		slices.Sort(got)
-		if want := []string{"1", "20", "200", "60", "7", "9"}; !slices.Equal(got, want) {
+		if want := []string{"1", "7", "9", "20", "60", "200"}; !slices.Equal(got, want) {
 			t.Errorf("got %q, want %q", got, want)
 		}
 	}
@@ -326,6 +424,8 @@ func TestDefaultCaseAfterRemovedNode(t *testing.T) {
 		{"nested choice", "", "<f>f</f>", "<f>f</f><g>g</g>", off},
 		{"default of a nested choice", "", "<other2>b</other2>", "<other2>b</other2><k>k</k>", off},
 		{"another given node", "", "<other>b</other><more>b</more>", "<other>b</other><more>b</more>", "<mode>off</mode><more>b</more>"},
+		{"kept because of the default case", `leaf w {type string; when "../mode = 'on' or ../x";} leaf v {type string; when "../w";}`, "<other>b</other><w>w</w><v>v</v>",
+			"<other>b</other><more>m</more><w>w</w><v>v</v>", off + "<w>w</w><v>v</v>"},
 		{"condition on the default case", `leaf w {type string; when "not(../x)";}`, "<other>b</other><w>w</w>", "<other>b</other><more>m</more><w>w</w>", off},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -351,6 +451,13 @@ func TestDefaultCaseAfterRemovedNode(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A case has its defaults also if its only given node is in a choice inside it.
+func TestDefaultsAroundNestedChoice(t *testing.T) {
+	ctx := unionContext(t, `choice ch {case a {choice in {default b; case b {leaf b {type string;}} case c {leaf c {type string;}}} leaf x {type string; default x;}}}`)
+	checkValidation(t, ctx, b.FormatXML, "<b>b</b>", "<b>b</b><x>x</x>")
+	checkValidation(t, ctx, b.FormatXML, "<c>c</c>", "<c>c</c><x>x</x>")
 }
 
 // A new node whose condition becomes false because the default case is added is an

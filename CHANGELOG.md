@@ -87,8 +87,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   RFC 7950 requires, and is resolved also if its own text is another form of
   this value, such as `+1` for the number `1`. An `instance-identifier`,
   `NewPath` and `RemovePath` find a list entry by each such text of its key.
-  Entries that are equal only with their final types are rejected as
-  duplicates.
+  They used the first type that accepts the text. Entries that are equal only
+  with their final types are rejected as duplicates, and a sorted list has the
+  order of the final values.
 
 - XPath in the native backend reads annotations by their type. Comparing an
   `identityref` or `instance-identifier` annotation uses the prefixes of the
@@ -132,30 +133,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   left out others. Defaults that are already in the data stay there, also if
   their condition has become false. `Validate` removes those.
 
+- Native validation adds the defaults of a case also if the only given node of
+  the case is in a choice inside it. It removes the defaults of such a choice
+  together with the case around it.
+
 - Native validation no longer rejects a valid `leafref` to an `identityref` or
   `instance-identifier` if the module imports another one with a prefix that is
   the name of the module in the value.
 
-- Native validation now resolves `when` conditions after adding defaults in
-  the selected modules and before checking leafrefs. Validation during
-  parsing uses the same rules as `DataTree.Validate`, including for LYB.
-  Native XPath queries using the descendant, preceding, or following axes
-  now wait for pending conditions on the parents of a match. Element steps
-  in a `when` skip the nodes it controls, and a node cannot read its own
-  value or children. A condition reads the final text of a union value, also
-  if another condition removes the target of a `leafref` in the union, and is
-  resolved again if necessary. The default case of a choice is added as soon as
-  a false condition removes the last given node of another case, not with the
-  next validation, and the defaults of a choice in that case are removed. The condition of a choice, case or `uses` of state data sees
-  state data. Conditions that wait on each other are rejected,
-  including conditional siblings that select each other through `*` or
-  `node()`. `enum-value()`, `bit-is-set()` and `deref()` no longer crash the
-  process on a node parsed as opaque, or on a missing mandatory node whose own
-  `when` calls them. With `MultiError`, parsing now also reports duplicates
-  beside an invalid value, but a syntax error hides those found before it.
-  This can reject invalid data that previously passed, accept valid data
-  that previously failed, and change which error is reported first. Rebuild
-  the native archives and relink with `go build -a` for an in-place upgrade.
+- Native validation now resolves `when` conditions after adding defaults in the
+  selected modules and before checking leafrefs. Validation during parsing uses
+  the same rules as `DataTree.Validate`, including for LYB. Native XPath
+  queries using the descendant, preceding, or following axes now wait for
+  pending conditions on the parents of a match. Element steps in a `when` skip
+  the nodes it controls, and a node cannot read its own value or children. A
+  condition reads the final text of a union value, also if another condition
+  removes the target of a `leafref` in the union, and is resolved again if
+  necessary. The default case of a choice is added as soon as a false condition
+  removes the last given node of another case, not with the next validation,
+  and before other conditions decide what is removed. The condition of a
+  choice, case or `uses` of state data sees state data. Conditions that wait on
+  each other are rejected, including conditional siblings that select each
+  other through `*` or `node()`. `enum-value()`, `bit-is-set()` and `deref()`
+  no longer crash the process on a node parsed as opaque, or on a missing
+  mandatory node whose own `when` calls them. With `MultiError`, parsing now
+  also reports duplicates beside an invalid value, but a syntax error hides
+  those found before it. This can reject invalid data that previously passed,
+  accept valid data that previously failed, and change which error is reported
+  first. Rebuild the native archives and relink with `go build -a` for an
+  in-place upgrade.
 
 - Native schema and diff handles now report user ordering only for lists
   and leaf-lists. An explicit `mandatory false` on a leaf, choice,
