@@ -207,8 +207,9 @@ and interfaces declaring `ApplyDefaults()` require migration to the new signatur
 String patterns and XPath `re-match` use the shared bounded XSD matcher, including
 large and leading-zero counts. A resource or configuration failure preserves its
 `yangpattern` error cause through `errors.As`; it cannot select a later union arm,
-become an inverted success, or silently omit a default. The same error propagation
-applies to parsing, canonical sorting, and XML serialization.
+become an inverted success, or silently omit a default. Parsing returns the same
+errors. Canonical sorting and serialization do not match patterns: they use the
+union member that parsing has found.
 
 Within the supported subset, validation applies the following RFC 7950 rules.
 
@@ -232,13 +233,27 @@ Within the supported subset, validation applies the following RFC 7950 rules.
   compare canonical values, so `"01"` equals `"1"` and an identityref names the
   same identity with or without its module (`"one"` in its own module's leaf,
   `"m:one"` elsewhere).
+- **Unions** (§9.12) — a value belongs to the first member type that accepts it as it
+  is written. Two values with the same canonical text but different member types are
+  different, for duplicates, list keys, `unique`, and the keys in an
+  instance-identifier. A leafref compares only the canonical text, like libyang. Text
+  such as `/var/log` is an instance-identifier only if its names have the
+  qualifiers that the encoding demands and the schema can have the node.
+- **`require-instance`** (§9.13) — the names in a value are module names in JSON_IETF
+  (RFC 7951 §6.11) and prefixes of the document in XML. The check is skipped if the
+  value names a module that neither the tree nor an import has.
 - **Names in comparisons** (§6.4.1, §9.10.3) — in `../if:type = 'ianaift:lag'`, the
   prefix in the string is one of the module that the expression is written in,
   not of the document. The same holds for a comparison with an
   instance-identifier, and for both types inside a union.
 - **`when` on a data node** (§7.21.5) is evaluated with a dummy node, which has
-  no value and no children, in place of all instances of that node. The dummy is
-  there also if the node is absent, so `count(../x) = 0` on `x` itself is false.
+  no value and no children, in place of all instances of that node, also of those
+  below other parents. The dummy is there also if the node is absent, so
+  `count(../x) = 0` on `x` itself is false. The `when` of a `uses`, `augment`,
+  `choice`, or `case` applies to all nodes below it, also at the top level.
+- **State data in constraints** (§6.4.1) — a `must` or `when` on configuration data
+  does not see `config false` nodes. One on a `config false` node sees everything.
+  For a `when` that several nodes depend on, the topmost data node decides.
 
 Defaults are in use as RFC 7950 §7.6.1 and §7.9.3 define: in a choice, only in
 the case whose data exists or, when no case has data, in the default case
@@ -270,11 +285,13 @@ several modules. It does **not** yet handle:
     predicate after a parenthesis or a function call, such as `(//m:x)[1]`;
   - the string-value and the children of an `anydata` or `anyxml` node that is not
     empty. A test for the node itself works, such as `../m:any`. A path such as
-    `//m:x` is skipped only if some content has a member `x`;
-  - a comparison of an instance-identifier whose path does not resolve against
-    the schema of its leaf with a path that has the same node names. The two are
-    then equal or not depending on prefixes that are not known. Paths with other
-    node names or key values are compared.
+    `//m:x` is skipped only if some content has a member `x` of that module, or of
+    a module that the content does not tell;
+  - a comparison of two instance-identifiers that do not resolve against the schema,
+    because they name a module that is not known, if they may be two forms of one
+    path. The types of the keys are then not known, so `[k='1']` and `[k='01']` may
+    be the same or not. The same holds for two such paths in XML that have different
+    prefixes, or that use one prefix for two modules.
 
   With `LeafRefPredicates` enabled, unsupported predicated leafref paths return an
   error. Operational errors from supported `re-match` expressions are returned;

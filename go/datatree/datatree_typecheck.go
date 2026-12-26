@@ -30,16 +30,33 @@ var intImplicitBounds = map[cambium.IntKind][2]string{
 	cambium.IntKindU64: {"0", "18446744073709551615"},
 }
 
-// validateLeafValue checks one leaf value (the raw JSON token) against its
-// resolved YANG type and appends any violations. It covers string length and
-// patterns, integer ranges (including the base-type width), decimal64
-// fraction-digits and ranges (including the int64 range the fraction-digits
-// scale implies), boolean and empty shapes, enumeration and bits
-// membership, binary base64 + length, unions (first matching member wins),
-// leafrefs (delegated to the referenced type), and identityref derivation.
-// Leafref instance existence and instance-identifier resolution need data/path
-// context and are later slices; instance-identifiers get a shape check only.
-func validateLeafValue(ti cambium.TypeInfo, raw json.RawMessage, path, leafModule string, out *[]string) error {
+// validateValue checks one leaf value against its type and appends any violations.
+// Reading the value has found the identity or union member that it belongs to
+// (see valueReader).
+func validateValue(t *leafType, v leafValue, path string, out *[]string) error {
+	switch {
+	case v.isIdentity() || v.member != nil:
+		return nil
+	case t.members != nil:
+		*out = append(*out, fmt.Sprintf("%s: %s matches no union member type", path, rawDisplay(v.token)))
+		return nil
+	case t.Base() == cambium.BaseTypeIdentityRef:
+		if name, ok := jsonStringValue(v.token); ok {
+			*out = append(*out, fmt.Sprintf("%s: %q is not an identity derived from the required base identity", path, name))
+		} else {
+			*out = append(*out, fmt.Sprintf("%s: expected a JSON string", path))
+		}
+		return nil
+	}
+	return validateLeafValue(t.TypeInfo, v.token, path, out)
+}
+
+// validateLeafValue checks the raw JSON token of a value whose type is not a
+// union, leafref or identityref. It covers string length and patterns, integer
+// ranges (including the base-type width), decimal64 fraction-digits and ranges
+// (including the int64 range the fraction-digits scale implies), boolean and empty
+// shapes, enumeration and bits membership, and binary base64 + length.
+func validateLeafValue(ti cambium.TypeInfo, raw json.RawMessage, path string, out *[]string) error {
 	switch r := ti.Resolved().(type) {
 	case cambium.ResolvedString:
 		s, ok := jsonStringValue(raw)
@@ -106,38 +123,8 @@ func validateLeafValue(ti cambium.TypeInfo, raw json.RawMessage, path, leafModul
 			return nil
 		}
 		checkLengthRanges(int64(len(decoded)), r.Length, path, out)
-	case cambium.ResolvedUnion:
-		members := r.Members()
-		if len(members) == 0 {
-			return nil
-		}
-		for _, m := range members {
-			var trial []string
-			if err := validateLeafValue(m, raw, path, leafModule, &trial); err != nil {
-				return err
-			}
-			if len(trial) == 0 {
-				return nil // first matching member type wins
-			}
-		}
-		*out = append(*out, fmt.Sprintf("%s: %s matches no union member type", path, rawDisplay(raw)))
-	case cambium.ResolvedLeafRef:
-		if rt, ok := r.Realtype(); ok && rt != nil {
-			if err := validateLeafValue(*rt, raw, path, leafModule, out); err != nil {
-				return err
-			}
-		}
-		// instance existence is a later slice
-	case cambium.ResolvedIdentityRef:
-		s, ok := jsonStringValue(raw)
-		if !ok {
-			*out = append(*out, fmt.Sprintf("%s: expected a JSON string", path))
-			return nil
-		}
-		validateIdentityRef(r, s, path, leafModule, out)
 	case cambium.ResolvedInstanceIdentifier:
-		// instance-identifier resolution needs data/XPath context (deferred);
-		// verify the JSON shape only.
+		// Only the shape: checkInstanceIdentifier looks for the node.
 		if _, ok := jsonStringValue(raw); !ok {
 			*out = append(*out, fmt.Sprintf("%s: expected a JSON string", path))
 		}
@@ -205,33 +192,6 @@ func rawDisplay(raw json.RawMessage) string {
 		return strconv.Quote(s)
 	}
 	return string(raw)
-}
-
-// validateIdentityRef requires strict derivation from every base (RFC 7950
-// section 9.10.2). Bare values name identities in the leaf's defining module.
-func validateIdentityRef(r cambium.ResolvedIdentityRef, value, path, leafModule string, out *[]string) {
-	qualified := value
-	if !strings.Contains(value, ":") {
-		qualified = leafModule + ":" + value
-	}
-	bases := r.Bases()
-	valid := len(bases) > 0
-	for _, base := range bases {
-		matched := false
-		for _, derived := range base.DerivedClosure() {
-			if derived.Module().Name()+":"+derived.Name() == qualified {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			valid = false
-			break
-		}
-	}
-	if !valid {
-		*out = append(*out, fmt.Sprintf("%s: %q is not an identity derived from the required base identity", path, value))
-	}
 }
 
 func enumHasName(values []cambium.EnumValue, name string) bool {

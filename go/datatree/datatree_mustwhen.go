@@ -6,33 +6,29 @@ package datatree
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/signalbreak-labs/cambium/go/cambium"
 )
 
-// must/when validation (O8 slice 4b). Builds an XML-data-model view of the tree,
-// then evaluates each present node's when and must constraints with the XPath
-// evaluator. An unsupported construct or function leaves that constraint
-// unchecked. Supported matcher operational failures are returned.
-func (t *Tree) checkMustWhen(out *[]string) error {
-	root := t.xroot()
-	return walkMustWhen(root, root, out)
-}
-
-func walkMustWhen(root, n *xnode, out *[]string) error {
+// walkMustWhen checks the must and when constraints (O8 slice 4b) of n and of the
+// nodes below it, with the XPath evaluator. An unsupported construct or function
+// leaves that constraint unchecked. Supported matcher operational failures are
+// returned.
+func walkMustWhen(view *dataView, n *xnode, out *[]string) error {
 	if n.hasSchema {
-		for _, w := range n.schema.Whens() {
-			contextNode := constraintContextNode(n, w.ContextAncestorDepth())
+		for _, w := range conditions(n.schema) {
+			contextNode := constraintContextNode(n, w.depth)
 			if contextNode == nil {
 				continue
 			}
 			var dummy *xnode
-			if w.ContextAncestorDepth() == 0 {
+			if w.depth == 0 {
 				dummy = dummyConstraintNode(n)
 				contextNode = dummy
 			}
-			ev := constraintEvaluator(root, contextNode, contextNode, w.SourceModule(), n.schema.Module(), w.ExcludedSubtreeRoots())
+			ev := constraintEvaluator(view, contextNode, w.holder, w.SourceModule(), w.excluded)
 			ev.dummy = dummy
 			c := ectx{node: contextNode, pos: 1, size: 1}
 			disposition, err := constraintDisposition(ev, w.Expression(), c)
@@ -45,7 +41,7 @@ func walkMustWhen(root, n *xnode, out *[]string) error {
 		}
 		c := ectx{node: n, pos: 1, size: 1}
 		for _, m := range n.schema.Musts() {
-			ev := constraintEvaluator(root, n, n, m.SourceModule(), n.schema.Module(), nil)
+			ev := constraintEvaluator(view, n, n.schema, m.SourceModule(), nil)
 			disposition, err := constraintDisposition(ev, m.Expression(), c)
 			if err != nil {
 				return fmt.Errorf("%s: must %q: %w", xnodePath(n), m.Expression(), err)
@@ -54,16 +50,60 @@ func walkMustWhen(root, n *xnode, out *[]string) error {
 				*out = append(*out, fmt.Sprintf("%s: %s", xnodePath(n), mustMessage(m)))
 			}
 		}
-		if err := checkInstanceIdentifier(constraintEvaluator(root, n, n, n.schema.Module(), n.schema.Module(), nil), n, out); err != nil {
+		if err := checkInstanceIdentifier(view.root, n, out); err != nil {
 			return fmt.Errorf("%s: %w", xnodePath(n), err)
 		}
 	}
 	for _, k := range n.kids {
-		if err := walkMustWhen(root, k, out); err != nil {
+		if err := walkMustWhen(view, k, out); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// condition is a when statement that a node depends on.
+type condition struct {
+	cambium.WhenConstraint
+
+	// depth is the number of data ancestors from the node up to the context node.
+	// It is 0 for the statement of the node itself, whose context node is a dummy.
+	depth    int
+	excluded []cambium.SchemaNodeRef
+
+	// holder is the topmost data node that depends on the statement. It tells whether
+	// the statement is on state data, with one answer for all that is below it.
+	holder cambium.SchemaNodeRef
+}
+
+// conditions returns the when statements that a data node or choice depends on.
+func conditions(sn cambium.SchemaNodeRef) []condition {
+	var out []condition
+	for _, w := range sn.Whens() {
+		c := condition{WhenConstraint: w, depth: w.ContextAncestorDepth(), excluded: w.ExcludedSubtreeRoots(), holder: sn}
+		for range c.depth - 1 {
+			if parent, ok := c.holder.DataParent(); ok {
+				c.holder = parent
+			}
+		}
+		out = append(out, c)
+	}
+	// The schema passes on the statement of a choice or case, but not at the top
+	// level of a module, nor to what an augment adds to the choice.
+	for {
+		parent, ok := sn.Parent()
+		if !ok || !parent.IsChoice() && !parent.IsCase() {
+			return out
+		}
+		for _, w := range parent.Whens() {
+			if w.ContextAncestorDepth() == 0 && !slices.ContainsFunc(out, func(c condition) bool {
+				return c.depth == 1 && c.Expression() == w.Expression() && c.SourceModule() == w.SourceModule()
+			}) {
+				out = append(out, condition{WhenConstraint: w, depth: 1, excluded: []cambium.SchemaNodeRef{parent}, holder: sn})
+			}
+		}
+		sn = parent
+	}
 }
 
 func constraintContextNode(n *xnode, ancestorDepth int) *xnode {
@@ -80,15 +120,18 @@ func dummyConstraintNode(n *xnode) *xnode {
 	return &xnode{name: n.name, ns: n.ns, leaf: n.leaf, schema: n.schema, hasSchema: n.hasSchema, parent: n.parent, order: n.order}
 }
 
-func constraintEvaluator(root, contextNode, current *xnode, source, fallback cambium.Module, excluded []cambium.SchemaNodeRef) *evaluator {
+// constraintEvaluator returns the evaluator for a constraint on a node with the
+// schema sn, which tells whether the constraint sees state data. source is the
+// module that the constraint is written in.
+func constraintEvaluator(view *dataView, contextNode *xnode, sn cambium.SchemaNodeRef, source cambium.Module, excluded []cambium.SchemaNodeRef) *evaluator {
 	if source.Name() == "" {
-		source = fallback
+		source = sn.Module()
 	}
-	var unprefixedNS string
-	if contextNode != nil {
-		unprefixedNS = contextNode.ns
+	ev := &evaluator{dataView: view, module: source, unprefixed: source, excluded: excludedMap(excluded), configOnly: sn.RepresentsConfigurationData(), current: contextNode}
+	if contextNode.hasSchema {
+		ev.unprefixed = contextNode.schema.Module()
 	}
-	return &evaluator{root: root, module: source, unprefixedNS: unprefixedNS, excluded: excludedMap(excluded), current: current}
+	return ev
 }
 
 func excludedMap(roots []cambium.SchemaNodeRef) map[cambium.SchemaNodeRef]bool {

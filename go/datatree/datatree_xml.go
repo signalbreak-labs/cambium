@@ -12,6 +12,7 @@ import (
 	"io"
 	"math/big"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/signalbreak-labs/cambium/go/cambium"
 )
@@ -103,16 +104,16 @@ type xmlQName struct {
 
 const maxXMLNestingDepth = 10000
 
-func parseXML(mods []cambium.Module, data []byte) (*Tree, error) {
+func (s *schemaSet) parseXML(data []byte) (*Tree, error) {
 	roots, err := decodeXMLForest(data)
 	if err != nil {
 		return nil, err
 	}
-	nodes, err := bindXML(flattenTopLevel(mods...), roots)
+	nodes, err := s.bindXML(flattenTopLevel(s.bound...), roots)
 	if err != nil {
 		return nil, err
 	}
-	return &Tree{modules: mods, roots: nodes}, nil
+	return &Tree{schema: s, roots: nodes}, nil
 }
 
 // decodeXMLForest reads the (possibly multi-root) top-level elements; YANG data
@@ -181,7 +182,7 @@ func decodeXMLElem(dec *xml.Decoder, start xml.StartElement, parent *xmlNSScope,
 // bindXML matches parsed elements to schema children by namespace URI and local
 // name (grouping repeats for lists/leaf-lists), in schema declaration order.
 // Elements with no matching schema node are an error.
-func bindXML(children []cambium.SchemaNodeRef, elems []*xmlElem) ([]*node, error) {
+func (s *schemaSet) bindXML(children []cambium.SchemaNodeRef, elems []*xmlElem) ([]*node, error) {
 	byName := make(map[xmlQName][]*xmlElem, len(elems))
 	for _, e := range elems {
 		byName[xmlQName{local: e.local, ns: e.ns}] = append(byName[xmlQName{local: e.local, ns: e.ns}], e)
@@ -196,7 +197,7 @@ func bindXML(children []cambium.SchemaNodeRef, elems []*xmlElem) ([]*node, error
 		for _, e := range group {
 			matched[e] = true
 		}
-		n, err := bindXMLNode(sn, group)
+		n, err := s.bindXMLNode(sn, group)
 		if err != nil {
 			return nil, err
 		}
@@ -214,7 +215,7 @@ func schemaXMLName(sn cambium.SchemaNodeRef) xmlQName {
 	return xmlQName{local: sn.Name(), ns: sn.Namespace()}
 }
 
-func bindXMLNode(sn cambium.SchemaNodeRef, group []*xmlElem) (*node, error) {
+func (s *schemaSet) bindXMLNode(sn cambium.SchemaNodeRef, group []*xmlElem) (*node, error) {
 	n := newNode(sn)
 	switch {
 	case sn.IsLeaf():
@@ -225,35 +226,24 @@ func bindXMLNode(sn cambium.SchemaNodeRef, group []*xmlElem) (*node, error) {
 			return nil, fmt.Errorf("datatree: XML leaf %q contains child elements", sn.Name())
 		}
 		n.kind = kindLeaf
-		ti, _ := sn.LeafType()
-		token, err := jsonTokenFromText(ti, group[0].text, sn.Module(), group[0].scope)
-		if err != nil {
-			return nil, fmt.Errorf("%s: XML value: %w", sn.Path(), err)
-		}
-		n.value, err = canonicalLeafToken(sn, token)
+		value, err := s.readText(sn, group[0].text, group[0].scope)
 		if err != nil {
 			return nil, err
 		}
+		n.value = value
 	case sn.IsLeafList():
 		n.kind = kindLeafList
-		ti, _ := sn.LeafType()
 		for _, e := range group {
 			if len(e.kids) > 0 {
 				return nil, fmt.Errorf("datatree: XML leaf-list %q contains child elements", sn.Name())
 			}
-			token, err := jsonTokenFromText(ti, e.text, sn.Module(), e.scope)
-			if err != nil {
-				return nil, fmt.Errorf("%s: XML value: %w", sn.Path(), err)
-			}
-			token, err = canonicalLeafToken(sn, token)
+			value, err := s.readText(sn, e.text, e.scope)
 			if err != nil {
 				return nil, err
 			}
-			n.values = append(n.values, token)
+			n.values = append(n.values, value)
 		}
-		if err := sortSystemOrdered(sn, n); err != nil {
-			return nil, err
-		}
+		sortSystemOrdered(sn, n)
 	case sn.IsContainer():
 		if err := requireSingleXML(sn, group); err != nil {
 			return nil, err
@@ -262,7 +252,7 @@ func bindXMLNode(sn cambium.SchemaNodeRef, group []*xmlElem) (*node, error) {
 			return nil, fmt.Errorf("datatree: XML container %q contains non-whitespace text", sn.Name())
 		}
 		n.kind = kindContainer
-		kids, err := bindXML(childRefs(sn.DataChildren(true)), group[0].kids)
+		kids, err := s.bindXML(childRefs(sn.DataChildren(true)), group[0].kids)
 		if err != nil {
 			return nil, err
 		}
@@ -273,15 +263,13 @@ func bindXMLNode(sn cambium.SchemaNodeRef, group []*xmlElem) (*node, error) {
 			if strings.TrimSpace(e.text) != "" {
 				return nil, fmt.Errorf("datatree: XML list %q entry contains non-whitespace text", sn.Name())
 			}
-			kids, err := bindXML(childRefs(sn.DataChildren(true)), e.kids)
+			kids, err := s.bindXML(childRefs(sn.DataChildren(true)), e.kids)
 			if err != nil {
 				return nil, err
 			}
 			n.entries = append(n.entries, keysFirst(sn, kids))
 		}
-		if err := sortSystemOrdered(sn, n); err != nil {
-			return nil, err
-		}
+		sortSystemOrdered(sn, n)
 	case sn.IsAnyData(), sn.IsAnyXML():
 		return nil, fmt.Errorf("datatree: anydata/anyxml %q in XML input is not supported "+
 			"(the pure-Go XML reader cannot losslessly capture opaque content; use JSON_IETF "+
@@ -299,130 +287,25 @@ func requireSingleXML(sn cambium.SchemaNodeRef, group []*xmlElem) error {
 	return fmt.Errorf("datatree: duplicate XML element %q in namespace %q", sn.Name(), sn.Namespace())
 }
 
-// jsonTokenFromText converts a lexical value — XML element text or a schema
-// default — to the internal JSON_IETF token for type ti. scope resolves the
-// prefixes inside identityref and instance-identifier values.
-func jsonTokenFromText(ti cambium.TypeInfo, text string, leafModule cambium.Module, scope valueScope) (json.RawMessage, error) {
-	switch r := ti.Resolved().(type) {
-	case cambium.ResolvedBoolean:
-		s := strings.TrimSpace(text)
-		if s == "true" || s == "false" {
-			return json.RawMessage(s), nil
+// tokenFromText converts a lexical value — XML element text, a schema default, or
+// the value of a key in an instance-identifier — to the JSON_IETF token of type ti.
+// The names in it stay as written.
+func tokenFromText(ti cambium.TypeInfo, text string) json.RawMessage {
+	switch ti.Base() {
+	case cambium.BaseTypeBoolean:
+		if s := strings.TrimSpace(text); s == "true" || s == "false" {
+			return json.RawMessage(s)
 		}
-		return jsonStringToken(text), nil
-	case cambium.ResolvedEmpty:
+	case cambium.BaseTypeEmpty:
 		if strings.TrimSpace(text) == "" {
-			return json.RawMessage("[null]"), nil
+			return json.RawMessage("[null]")
 		}
-		return jsonStringToken(text), nil
-	case cambium.ResolvedInt:
-		return jsonTokenFromIntegerText(text, r.Kind), nil
-	case cambium.ResolvedUnion:
-		for _, member := range r.Members() {
-			token, err := jsonTokenFromText(member, text, leafModule, scope)
-			if err != nil {
-				return nil, err
-			}
-			var trial []string
-			if err := validateLeafValue(member, token, "", leafModule.Name(), &trial); err != nil {
-				return nil, err
-			}
-			if len(trial) == 0 {
-				return token, nil
-			}
-		}
-		return jsonStringToken(text), nil
-	case cambium.ResolvedLeafRef:
-		if rt, ok := r.Realtype(); ok && rt != nil {
-			return jsonTokenFromText(*rt, text, leafModule, scope)
-		}
-		return jsonStringToken(text), nil
-	case cambium.ResolvedIdentityRef:
-		if jsonName, ok := identityrefJSONName(text, r, leafModule, scope); ok {
-			return jsonStringToken(jsonName), nil
-		}
-		return jsonStringToken(text), nil
-	case cambium.ResolvedInstanceIdentifier:
-		path, ok, err := instanceIdentifierFromLexical(text, leafModule, scope)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			return jsonStringToken(path), nil
-		}
-		return jsonStringToken(text), nil
 	default:
-		return jsonStringToken(text), nil
-	}
-}
-
-// identityrefJSONName maps a lexical "prefix:name" (or bare "name", in the
-// scope's default namespace) identityref value to its JSON_IETF form: bare for
-// an identity of the leaf's own module, module-qualified otherwise.
-func identityrefJSONName(value string, resolved cambium.ResolvedIdentityRef, leafModule cambium.Module, scope valueScope) (string, bool) {
-	prefix, local, prefixed := strings.Cut(value, ":")
-	if !prefixed {
-		prefix, local = "", value
-	}
-	ns, ok := scope.namespace(prefix)
-	if !ok {
-		return "", false
-	}
-	id, ok := findIdentity(resolved, func(id cambium.Identity) bool {
-		return id.Name() == local && id.Module().Namespace() == ns
-	})
-	if !ok {
-		return "", false
-	}
-	if id.Module().Name() == leafModule.Name() {
-		return id.Name(), true
-	}
-	return id.Module().Name() + ":" + id.Name(), true
-}
-
-// identityFromJSON finds the identity a JSON_IETF identityref value names
-// ("module:name", or a bare name of the leaf's module).
-func identityFromJSON(raw json.RawMessage, resolved cambium.ResolvedIdentityRef, leafModule cambium.Module) (cambium.Identity, bool) {
-	s, ok := jsonStringValue(raw)
-	if !ok {
-		return cambium.Identity{}, false
-	}
-	mod, local, qualified := strings.Cut(s, ":")
-	if !qualified {
-		mod, local = leafModule.Name(), s
-	}
-	return findIdentity(resolved, func(id cambium.Identity) bool {
-		return id.Name() == local && id.Module().Name() == mod
-	})
-}
-
-// findIdentity walks the identityref's bases and everything derived from them,
-// in declaration order, for the first identity matching match.
-func findIdentity(resolved cambium.ResolvedIdentityRef, match func(cambium.Identity) bool) (cambium.Identity, bool) {
-	seen := make(map[string]bool)
-	var visit func(cambium.Identity) (cambium.Identity, bool)
-	visit = func(id cambium.Identity) (cambium.Identity, bool) {
-		key := id.Module().Name() + ":" + id.Name()
-		if seen[key] {
-			return cambium.Identity{}, false
-		}
-		seen[key] = true
-		if match(id) {
-			return id, true
-		}
-		for _, derived := range id.Derived() {
-			if found, ok := visit(derived); ok {
-				return found, true
-			}
-		}
-		return cambium.Identity{}, false
-	}
-	for _, base := range resolved.Bases() {
-		if found, ok := visit(base); ok {
-			return found, true
+		if r, ok := ti.Resolved().(cambium.ResolvedInt); ok {
+			return jsonTokenFromIntegerText(text, r.Kind)
 		}
 	}
-	return cambium.Identity{}, false
+	return jsonStringToken(text)
 }
 
 func jsonTokenFromIntegerText(text string, kind cambium.IntKind) json.RawMessage {
@@ -472,17 +355,11 @@ func (t *Tree) serializeXML() ([]byte, error) {
 func writeXMLNode(b *bytes.Buffer, n *node, parentNS string) error {
 	switch n.kind {
 	case kindLeaf:
-		text, decls, err := xmlLeafText(n, n.value)
-		if err != nil {
-			return err
-		}
+		text, decls := xmlLeafText(n.value, n.schema.Module())
 		writeXMLLeaf(b, n, parentNS, text, decls)
 	case kindLeafList:
 		for _, v := range n.values {
-			text, decls, err := xmlLeafText(n, v)
-			if err != nil {
-				return err
-			}
+			text, decls := xmlLeafText(v, n.schema.Module())
 			writeXMLLeaf(b, n, parentNS, text, decls)
 		}
 	case kindContainer:
@@ -564,56 +441,20 @@ func writeXMLNS(b *bytes.Buffer, n *node, parentNS string) {
 // element.
 type xmlNSDecl struct{ prefix, uri string }
 
-// xmlLeafText renders the value token of leaf or leaf-list n as XML text.
-func xmlLeafText(n *node, raw json.RawMessage) (string, []xmlNSDecl, error) {
-	ti, ok := n.schema.LeafType()
-	if !ok {
-		return xmlTextFromToken(raw), nil, nil
+// xmlLeafText renders a value of a leaf or leaf-list in module leafModule as XML
+// text. Values that name identities or data nodes of another module are written with
+// each such module's own prefix, declared on the value's element, as libyang prints
+// them; an identity of the leaf's own module needs no prefix.
+func xmlLeafText(v leafValue, leafModule cambium.Module) (string, []xmlNSDecl) {
+	if m := v.identity.Module(); v.isIdentity() && m != leafModule {
+		return m.Prefix() + ":" + v.identity.Name(), []xmlNSDecl{{prefix: m.Prefix(), uri: m.Namespace()}}
 	}
-	text, decls, err := xmlValueText(ti, raw, n.schema.Module())
-	if err != nil {
-		return "", nil, fmt.Errorf("%s: XML value: %w", n.schema.Path(), err)
-	}
-	return text, decls, nil
-}
-
-// xmlValueText renders a value token of type ti as XML element text. Values
-// that name identities or data nodes of another module are written with each
-// such module's own prefix, declared on the value's element, as libyang
-// prints them; an identity of the leaf's own module needs no prefix.
-func xmlValueText(ti cambium.TypeInfo, raw json.RawMessage, leafModule cambium.Module) (string, []xmlNSDecl, error) {
-	switch r := ti.Resolved().(type) {
-	case cambium.ResolvedIdentityRef:
-		if id, ok := identityFromJSON(raw, r, leafModule); ok && id.Module().Name() != leafModule.Name() {
-			m := id.Module()
-			return m.Prefix() + ":" + id.Name(), []xmlNSDecl{{prefix: m.Prefix(), uri: m.Namespace()}}, nil
-		}
-	case cambium.ResolvedInstanceIdentifier:
-		if s, ok := jsonStringValue(raw); ok {
-			path, decls, ok, err := instanceIdentifierXML(s, leafModule)
-			if err != nil {
-				return "", nil, err
-			}
-			if ok {
-				return path, decls, nil
-			}
-		}
-	case cambium.ResolvedLeafRef:
-		if rt, ok := r.Realtype(); ok && rt != nil {
-			return xmlValueText(*rt, raw, leafModule)
-		}
-	case cambium.ResolvedUnion:
-		for _, member := range r.Members() {
-			var trial []string
-			if err := validateLeafValue(member, raw, "", leafModule.Name(), &trial); err != nil {
-				return "", nil, err
-			}
-			if len(trial) == 0 {
-				return xmlValueText(member, raw, leafModule) // first matching member wins
-			}
+	if v.path != nil && v.path.nodes != nil {
+		if text, decls, ok := v.path.xmlText(); ok {
+			return text, decls
 		}
 	}
-	return xmlTextFromToken(raw), nil, nil
+	return xmlTextFromToken(v.token), nil
 }
 
 // xmlTextFromToken converts an internal JSON token back to XML element text by
@@ -625,6 +466,9 @@ func xmlTextFromToken(raw json.RawMessage) string {
 		return ""
 	}
 	if s[0] == '"' {
+		if !strings.Contains(s, `\`) && utf8.ValidString(s) {
+			return s[1 : len(s)-1] // the usual case
+		}
 		var str string
 		if err := json.Unmarshal(raw, &str); err == nil {
 			return str

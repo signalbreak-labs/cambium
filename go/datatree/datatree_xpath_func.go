@@ -31,7 +31,7 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		}
 	}
 	for i := range args {
-		if !takesNodeset(x.name, i) {
+		if takesScalar(x.name, i) {
 			v, err := ev.scalar(args[i])
 			if err != nil {
 				return xval{}, err
@@ -176,11 +176,7 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		}
 		// The first node must be of type bits (RFC 7950 section 10.6.1).
 		n := args[0].ns[0]
-		resolved, err := n.valueType()
-		if err != nil {
-			return xval{}, err
-		}
-		_, isBits := resolved.(cambium.ResolvedBits)
+		_, isBits := n.valueType().(cambium.ResolvedBits)
 		return boolVal(isBits && slices.Contains(strings.Fields(n.value), args[1].toStr())), nil
 	case "derived-from":
 		if err := arity(2); err != nil {
@@ -197,14 +193,14 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 	}
 }
 
-// takesNodeset reports whether argument i of a function can be a node-set that
-// is not converted to its string-value.
-func takesNodeset(function string, i int) bool {
+// takesScalar reports whether a node-set that is argument i of a function is
+// converted to its string-value.
+func takesScalar(function string, i int) bool {
 	switch function {
-	case "not", "boolean", "count", "sum", "local-name":
+	case "string", "number", "contains", "starts-with", "string-length", "concat", "substring", "floor", "ceiling", "round", "re-match":
 		return true
 	case "bit-is-set", "derived-from", "derived-from-or-self":
-		return i == 0
+		return i == 1
 	}
 	return false
 }
@@ -221,14 +217,7 @@ func (ev *evaluator) evalDerivedFrom(value xval, targetQName string, orSelf bool
 		return boolVal(false), nil
 	}
 	for _, n := range value.ns {
-		if !n.hasSchema || !n.leaf {
-			continue
-		}
-		actual, ok, err := identityValue(n.schema, n.raw)
-		if err != nil {
-			return xval{}, err
-		}
-		if ok && identityDerivedFrom(actual, target, orSelf) {
+		if n.isIdentity() && (orSelf && n.identity == target || derivedFrom(n.identity, target)) {
 			return boolVal(true), nil
 		}
 	}
@@ -244,16 +233,12 @@ func (ev *evaluator) identityForQName(qname string) (cambium.Identity, bool, err
 	return id, ok, nil
 }
 
-func identityDerivedFrom(actual, target cambium.Identity, orSelf bool) bool {
-	if identityQName(actual) == identityQName(target) {
-		return orSelf
-	}
-	for _, derived := range target.Derived() {
-		if identityQName(actual) == identityQName(derived) || identityDerivedFrom(actual, derived, true) {
-			return true
-		}
-	}
-	return false
+// derivedFrom goes from the identity to its bases, which are few. An identity can
+// have many that are derived from it.
+func derivedFrom(id, target cambium.Identity) bool {
+	return slices.ContainsFunc(id.Bases(), func(base cambium.Identity) bool {
+		return base == target || derivedFrom(base, target)
+	})
 }
 
 func identityQName(id cambium.Identity) string {

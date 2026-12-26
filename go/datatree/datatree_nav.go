@@ -68,7 +68,7 @@ func (nd Node) LeafValue() (string, bool) {
 	if nd.n.kind != kindLeaf {
 		return "", false
 	}
-	return string(nd.n.value), true
+	return string(nd.n.value.token), true
 }
 
 // LeafListValues returns a leaf-list's values in order (canonical value order
@@ -81,7 +81,7 @@ func (nd Node) LeafListValues() []string {
 	}
 	out := make([]string, len(nd.n.values))
 	for i, v := range nd.n.values {
-		out[i] = string(v)
+		out[i] = string(v.token)
 	}
 	return out
 }

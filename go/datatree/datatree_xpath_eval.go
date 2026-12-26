@@ -9,7 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"iter"
 	"math"
 	"slices"
 	"strconv"
@@ -30,7 +30,8 @@ import (
 // xnode is an XML-data-model view of a data node, with parent links for the
 // parent/ancestor axes.
 type xnode struct {
-	raw       json.RawMessage // canonical token of a leaf or leaf-list instance, or content of anydata
+	leafValue // of a leaf or leaf-list instance; token is also the content of anydata
+
 	name      string
 	ns        string // namespace URI
 	value     string // leaf lexical value; "" for non-leaf
@@ -40,19 +41,22 @@ type xnode struct {
 	schema    cambium.SchemaNodeRef
 	parent    *xnode
 	kids      []*xnode
-	level     []cambium.SchemaNodeRef // schema of kids, in their order
-	order     int64                   // place in document order (see setOrder)
-	text      *xnode                  // text node of this leaf, once a step has selected it
-	operand   *operand                // this leaf in comparisons, once it has been compared
+	level     *schemaLevel        // schema of kids
+	at        int                 // place of schema in the level of the parent
+	order     int64               // place in document order (see setOrder)
+	textNode  *xnode              // of this leaf, once a step has selected it
+	operand   *operand            // this leaf in comparisons, once it has been compared
+	members   map[string][]string // of the content of anydata, once a step has needed them
 }
 
 // orderGap is the distance between two nodes of a tree in document order. It
 // leaves numbers after each node for its text node, and then for an absent node
-// and any absent nodes below that one (see absentOrder).
+// and any absent nodes below that one (see place).
 const orderGap = 1 << 16
 
 // setOrder numbers n and everything below it in document order, starting with
-// next, and returns the number of the node that follows.
+// next, and returns the number of the node that follows. An absent node has the
+// number zero until place finds its place.
 func (n *xnode) setOrder(next int64) int64 {
 	n.order = next
 	next += orderGap
@@ -62,88 +66,137 @@ func (n *xnode) setOrder(next int64) int64 {
 	return next
 }
 
-// absentOrder returns the place in document order of a child of n that is not
-// in the tree: the one that the schema gives sn.
-func (n *xnode) absentOrder(sn cambium.SchemaNodeRef) int64 {
-	last, kids := n, n.kids
-	for _, s := range n.level {
-		if s == sn {
-			break
-		}
-		for len(kids) > 0 && kids[0].schema == s {
-			last, kids = kids[0], kids[1:]
+// place returns the place of n in document order. For a node that is not in the
+// tree that is the one that the schema gives it among the children of its parent.
+func (n *xnode) place() int64 {
+	if n.order != 0 || n.parent == nil {
+		return n.order
+	}
+	last, kids := n.parent, n.parent.kids
+	if len(kids) > 0 {
+		at := n.parent.level.find(n.schema)
+		i, _ := slices.BinarySearchFunc(kids, at, func(k *xnode, at int) int { return cmp.Compare(k.at, at) })
+		if i > 0 {
+			last = kids[i-1]
 		}
 	}
-	for last != n && len(last.kids) > 0 {
+	for last != n.parent && len(last.kids) > 0 {
 		last = last.kids[len(last.kids)-1]
 	}
-	return last.order + 2 // after the text node
+	n.order = last.place() + 2 // after the text node
+	return n.order
 }
 
 func sortNodes(nodes []*xnode) {
-	slices.SortFunc(nodes, func(a, b *xnode) int { return cmp.Compare(a.order, b.order) })
+	slices.SortFunc(nodes, func(a, b *xnode) int { return cmp.Compare(a.place(), b.place()) })
 }
 
-// textNode returns the text node of a leaf, or nil if n has no characters of
+// ownText returns the text node of a leaf, or nil if n has no characters of
 // its own (XPath 1.0 §5.7).
-func (n *xnode) textNode() *xnode {
+func (n *xnode) ownText() *xnode {
 	if !n.leaf || n.isText || n.value == "" {
 		return nil
 	}
-	if n.text == nil {
-		n.text = &xnode{value: n.value, leaf: true, isText: true, parent: n, order: n.order + 1}
+	if n.textNode == nil {
+		n.textNode = &xnode{value: n.value, leaf: true, isText: true, parent: n, order: n.order + 1}
 	}
-	return n.text
+	return n.textNode
 }
 
-// valueType returns the type of the value of a leaf or leaf-list instance (see
-// valueType), or nil for any other node.
-func (n *xnode) valueType() (cambium.ResolvedType, error) {
+// valueType returns the type of the value of a leaf or leaf-list instance: that
+// of the node that a leafref refers to, and for a union the member that the
+// value belongs to. It returns nil for any other node.
+func (n *xnode) valueType() cambium.ResolvedType {
 	if !n.leaf || !n.hasSchema {
-		return nil, nil
+		return nil
 	}
-	ti, ok := n.schema.LeafType()
-	if !ok {
-		return nil, nil
+	if n.member != nil {
+		return n.member.Resolved()
 	}
-	return valueType(ti, n.raw, n.schema.Module().Name())
+	ti, _ := n.schema.LeafType()
+	return realType(ti).Resolved()
+}
+
+// entrySchema returns the children of a list or container in the order that they
+// have in the data: the keys of a list come first (see keysFirst).
+func entrySchema(sn cambium.SchemaNodeRef) []cambium.SchemaNodeRef {
+	children := childRefs(sn.DataChildren(true))
+	keys := childRefs(sn.ListKeys())
+	if len(keys) == 0 {
+		return children
+	}
+	return append(keys, slices.DeleteFunc(children, func(c cambium.SchemaNodeRef) bool { return slices.Contains(keys, c) })...)
+}
+
+// schemaLevel is the schema of the children of a node, in the order that they have
+// in the data. All entries of a list share one.
+type schemaLevel struct {
+	nodes  []cambium.SchemaNodeRef
+	places map[cambium.SchemaNodeRef]int // lookup cache, see find
+}
+
+// find returns the place of a schema node in the level.
+func (l *schemaLevel) find(sn cambium.SchemaNodeRef) int {
+	if l.places == nil {
+		l.places = make(map[cambium.SchemaNodeRef]int, len(l.nodes))
+		for i, n := range l.nodes {
+			l.places[n] = i
+		}
+	}
+	return l.places[sn]
+}
+
+// dataView is the view of a tree that its constraints have. paths has the paths
+// that they are written with, as many evaluations need the same ones.
+type dataView struct {
+	root   *xnode
+	schema *schemaSet
+	paths  map[writtenPath]*operandText
+}
+
+func (t *Tree) view() *dataView {
+	root := &xnode{}
+	root.kids = buildXNodes(&schemaLevel{nodes: flattenTopLevel(t.schema.bound...)}, t.roots, root)
+	root.setOrder(orderGap)
+	return &dataView{root: root, schema: t.schema, paths: make(map[writtenPath]*operandText)}
 }
 
 // buildXNodes builds the xnode children for a level, parallel to the schema, so
 // names carry their namespace.
-func buildXNodes(schema []cambium.SchemaNodeRef, data []*node, parent *xnode) []*xnode {
+func buildXNodes(level *schemaLevel, data []*node, parent *xnode) []*xnode {
 	present := make(map[nodeKey]*node, len(data))
 	for _, d := range data {
 		present[dataNodeKey(d)] = d
 	}
-	parent.level = schema
+	parent.level = level
 	var out []*xnode
-	for _, sn := range schema {
+	for i, sn := range level.nodes {
 		dn := present[schemaNodeKey(sn)]
 		if dn == nil {
 			continue
 		}
 		switch {
 		case sn.IsLeaf():
-			out = append(out, &xnode{name: sn.Name(), ns: sn.Namespace(), value: xmlTextFromToken(dn.value), raw: dn.value, leaf: true, schema: sn, hasSchema: true, parent: parent})
+			out = append(out, &xnode{leafValue: dn.value, name: sn.Name(), ns: sn.Namespace(), value: xmlTextFromToken(dn.value.token), leaf: true, schema: sn, hasSchema: true, parent: parent, at: i})
 		case sn.IsLeafList():
 			for _, v := range dn.values {
-				out = append(out, &xnode{name: sn.Name(), ns: sn.Namespace(), value: xmlTextFromToken(v), raw: v, leaf: true, schema: sn, hasSchema: true, parent: parent})
+				out = append(out, &xnode{leafValue: v, name: sn.Name(), ns: sn.Namespace(), value: xmlTextFromToken(v.token), leaf: true, schema: sn, hasSchema: true, parent: parent, at: i})
 			}
 		case sn.IsContainer():
-			xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent}
-			xn.kids = buildXNodes(childRefs(sn.DataChildren(true)), dn.children, xn)
+			xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i}
+			xn.kids = buildXNodes(&schemaLevel{nodes: entrySchema(sn)}, dn.children, xn)
 			out = append(out, xn)
 		case sn.IsList():
+			children := &schemaLevel{nodes: entrySchema(sn)}
 			for _, entry := range dn.entries {
-				xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent}
-				xn.kids = buildXNodes(childRefs(sn.DataChildren(true)), entry, xn)
+				xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i}
+				xn.kids = buildXNodes(children, entry, xn)
 				out = append(out, xn)
 			}
 		case sn.IsAnyData(), sn.IsAnyXML():
 			// Opaque: visible to XPath for existence and for when/must on the node
 			// itself. An expression that needs the content fails.
-			out = append(out, &xnode{name: sn.Name(), ns: sn.Namespace(), raw: dn.anyRaw, schema: sn, hasSchema: true, parent: parent})
+			out = append(out, &xnode{leafValue: leafValue{token: dn.anyRaw}, name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i})
 		}
 	}
 	return out
@@ -153,33 +206,7 @@ var errOpaqueContent = errors.New("unsupported: content of an anydata or anyxml 
 
 // hasContent reports whether n is an anydata or anyxml node that is not empty.
 func (n *xnode) hasContent() bool {
-	return !n.leaf && len(n.raw) > 0 && string(n.raw) != "{}"
-}
-
-// mayHold reports whether the content of an anydata or anyxml node can have an
-// element that a step with this test selects.
-func (n *xnode) mayHold(test string) bool {
-	if !n.hasContent() {
-		return false
-	}
-	if test == "*" || test == "node()" {
-		return true
-	}
-	name := test[strings.IndexByte(test, ':')+1:]
-	if !bytes.Contains(n.raw, []byte(name)) && !bytes.Contains(n.raw, []byte(`\u`)) {
-		return false
-	}
-	dec := json.NewDecoder(bytes.NewReader(n.raw))
-	dec.UseNumber()
-	for {
-		token, err := dec.Token()
-		if err != nil {
-			return !errors.Is(err, io.EOF)
-		}
-		if s, ok := token.(string); ok && s[strings.IndexByte(s, ':')+1:] == name {
-			return true
-		}
-	}
+	return !n.leaf && len(n.token) > 0 && string(n.token) != "{}"
 }
 
 // --- values ------------------------------------------------------------------
@@ -261,6 +288,9 @@ func formatXPathNumber(n float64) string {
 	if n == 0 {
 		return "0" // also for negative zero
 	}
+	if n == math.Trunc(n) {
+		return strconv.FormatFloat(n, 'f', 0, 64) // an integer with all its digits
+	}
 	return strconv.FormatFloat(n, 'f', -1, 64)
 }
 
@@ -282,17 +312,15 @@ func parseXPathNumber(s string) float64 {
 // --- evaluator ---------------------------------------------------------------
 
 type evaluator struct {
-	leafRefKeys  bool // compare list-key predicates with canonical identityref names
-	root         *xnode
-	module       cambium.Module
-	unprefixedNS string
-	excluded     map[cambium.SchemaNodeRef]bool
-	current      *xnode
-	dummy        *xnode                 // stands for all instances of its schema node (see kids)
-	siblings     []*xnode               // children of the parent of dummy, once needed
-	prefixNS     map[string]string      // explicit prefix bindings, consulted before module's
-	dataNames    bool                   // names in literals are module names, as in the data
-	paths        map[string]operandText // results of resolveInstancePath
+	*dataView
+	leafRefKeys bool // compare list-key predicates with canonical identityref names
+	module      cambium.Module
+	unprefixed  cambium.Module // module of a name without a prefix
+	excluded    map[cambium.SchemaNodeRef]bool
+	configOnly  bool // the expression does not see state data (RFC 7950 §6.4.1)
+	current     *xnode
+	dummy       *xnode            // stands for all instances of its schema node (see kids)
+	prefixNS    map[string]string // explicit prefix bindings, consulted before module's
 }
 
 type ectx struct {
@@ -314,34 +342,134 @@ func (ev *evaluator) resolveName(qname string) (ns, local string, err error) {
 		}
 		return mod.Namespace(), local, nil
 	}
-	if ev.unprefixedNS != "" {
-		return ev.unprefixedNS, qname, nil
-	}
-	return ev.module.Namespace(), qname, nil // fallback for callers without a bound context node
+	return ev.unprefixed.Namespace(), qname, nil
 }
 
-// kids returns the children of n. For the condition of a data node, a dummy
-// node replaces all instances of that node, or takes the place of the absent
-// one (RFC 7950 §7.21.5).
-func (ev *evaluator) kids(n *xnode) []*xnode {
-	d := ev.dummy
-	if d == nil || n != d.parent {
-		return n.kids
-	}
-	if ev.siblings == nil {
-		at := 0
+// kids yields the children of n that the expression sees, in document order. For
+// the condition of a data node, a dummy node replaces all instances of that
+// node, or takes the place of the absent one (RFC 7950 §7.21.5).
+func (ev *evaluator) kids(n *xnode) iter.Seq[*xnode] {
+	return func(yield func(*xnode) bool) {
+		dummy := ev.dummy
+		if dummy != nil && dummy.parent != n {
+			dummy = nil
+		}
 		for _, k := range n.kids {
-			if k.schema == d.schema {
-				continue
+			if dummy != nil && dummy.place() < k.order {
+				if !yield(dummy) {
+					return
+				}
+				dummy = nil
 			}
-			ev.siblings = append(ev.siblings, k)
-			if k.order < d.order {
-				at = len(ev.siblings)
+			if !ev.hides(k) && !yield(k) {
+				return
 			}
 		}
-		ev.siblings = slices.Insert(ev.siblings, at, d)
+		if dummy != nil {
+			yield(dummy)
+		}
 	}
-	return ev.siblings
+}
+
+// hides reports whether the expression does not see a node of the tree, nor what
+// is below it.
+func (ev *evaluator) hides(n *xnode) bool {
+	return ev.configOnly && n.schema.ReadOnly() ||
+		ev.dummy != nil && ev.dummy.schema == n.schema ||
+		len(ev.excluded) > 0 && ev.isExcluded(n.schema)
+}
+
+// isExcluded reports whether sn, or a choice or case that it is in, is one of the
+// excluded nodes.
+func (ev *evaluator) isExcluded(sn cambium.SchemaNodeRef) bool {
+	for {
+		if ev.excluded[sn] {
+			return true
+		}
+		parent, ok := sn.Parent()
+		if !ok || !parent.IsChoice() && !parent.IsCase() {
+			return false
+		}
+		sn = parent
+	}
+}
+
+// mayHold reports whether the content of an anydata or anyxml node can have an
+// element that a step with this test selects.
+func (ev *evaluator) mayHold(n *xnode, test string) bool {
+	if !n.hasContent() {
+		return false
+	}
+	if test == "*" || test == "node()" {
+		return true
+	}
+	prefix, name, qualified := strings.Cut(test, ":")
+	if !qualified {
+		name = test
+	}
+	if n.members == nil {
+		var err error
+		if n.members, err = contentMembers(n); err != nil {
+			return true
+		}
+	}
+	modules, found := n.members[name]
+	if !found {
+		return false // the usual case
+	}
+	mod := ev.unprefixed
+	if qualified {
+		var ok bool
+		if mod, ok = ev.module.ResolvePrefix(prefix); !ok {
+			return true
+		}
+	}
+	return slices.Contains(modules, mod.Name()) || slices.Contains(modules, "")
+}
+
+// contentMembers returns the names of all members in the content of an anydata or
+// anyxml node, at any depth, each with the modules that it belongs to. The name of
+// a module is empty if it is not known.
+func contentMembers(n *xnode) (map[string][]string, error) {
+	parent := ""
+	if n.schema.IsAnyData() {
+		parent = n.schema.Module().Name()
+	}
+	dec := json.NewDecoder(bytes.NewReader(n.token))
+	dec.UseNumber() // a number can be too large for a float64
+	members := make(map[string][]string)
+	return members, addMembers(members, dec, parent)
+}
+
+// addMembers adds the names of the members in the next JSON value. A member without
+// a module name belongs to the module of the object it is in, parent (RFC 7951
+// section 4).
+func addMembers(members map[string][]string, dec *json.Decoder, parent string) error {
+	open, err := dec.Token()
+	if err != nil || open != json.Delim('{') && open != json.Delim('[') {
+		return err
+	}
+	for dec.More() {
+		module := parent
+		if open == json.Delim('{') {
+			key, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			name, _ := key.(string)
+			if mod, local, qualified := strings.Cut(name, ":"); qualified {
+				module, name = mod, local
+			}
+			if !slices.Contains(members[name], module) {
+				members[name] = append(members[name], module)
+			}
+		}
+		if err := addMembers(members, dec, module); err != nil {
+			return err
+		}
+	}
+	_, err = dec.Token() // the closing delimiter
+	return err
 }
 
 // stringValue returns the string-value of n (XPath 1.0 §5).
@@ -353,10 +481,7 @@ func (ev *evaluator) stringValue(n *xnode) (string, error) {
 		return "", errOpaqueContent
 	}
 	var b strings.Builder
-	for _, k := range ev.kids(n) {
-		if ev.isExcluded(k) {
-			continue
-		}
+	for k := range ev.kids(n) {
 		s, err := ev.stringValue(k)
 		if err != nil {
 			return "", err
@@ -476,8 +601,7 @@ func (ev *evaluator) evalBinary(x *xBinary, c ectx) (xval, error) {
 			return xval{}, err
 		}
 		if ev.leafRefKeys && x.op == "=" && l.kind == kNodeset && r.kind == kNodeset {
-			equal, err := leafRefKeysEqual(l.ns, r.ns)
-			return boolVal(equal), err
+			return boolVal(leafRefKeysEqual(l.ns, r.ns)), nil
 		}
 		result, err := ev.compareValues(x.op, l, r)
 		return boolVal(result), err
@@ -550,7 +674,7 @@ type nameKind uint8
 const (
 	noNames      nameKind = iota
 	identityName          // "module:identity"
-	instancePath          // an instance-identifier in canonical JSON_IETF form
+	pathName              // an instance-identifier
 	nameKinds
 )
 
@@ -558,44 +682,18 @@ const (
 // node of a node-set as its string-value.
 type operand struct {
 	operandText
-	num    float64
-	isNum  bool
 	kind   nameKind
+	isNum  bool // a number, not a text
+	num    float64
+	hasNum bool // num is the number that the text means
 	opaque bool // the string-value is not known (see errOpaqueContent)
 }
 
-// operandText is the text of an operand, as it is or for a comparison with a
-// value of some nameKind.
-type operandText struct {
-	text  string
-	names *names // set if the text has names that may not be resolved
-}
-
-type names struct {
-	// guess is the text if a prefix that does not resolve is that of the
-	// belongs-to statement of a submodule, or else empty.
-	guess string
-	steps []iidStep // of an instance-identifier, as written
-	// asWritten is set for the instance-identifier in a leaf whose schema does
-	// not tell what it names, so that its prefixes are not known.
-	asWritten bool
-}
-
-// mayEqual reports whether two different texts can be equal once the prefixes
-// in them are known.
-func (t *operandText) mayEqual(u *operandText) bool {
-	a, b := t.names, u.names
-	if a != nil && a.guess != "" && a.guess == u.text || b != nil && b.guess != "" && b.guess == t.text {
-		return true
-	}
-	return a != nil && b != nil && (a.asWritten || b.asWritten) && mayBeSamePath(a.steps, b.steps)
-}
-
 func (o *operand) toNum() float64 {
-	if o.isNum {
-		return o.num
+	if !o.isNum && !o.hasNum {
+		o.num, o.hasNum = parseXPathNumber(o.text), true
 	}
-	return parseXPathNumber(o.text)
+	return o.num
 }
 
 // operands are the operands on one side of a comparison. They are prepared when
@@ -622,28 +720,22 @@ func (ev *evaluator) operands(v xval) operands {
 	return s
 }
 
-func (s *operands) at(i int) (*operand, error) {
+func (s *operands) at(i int) *operand {
 	if s.nodes == nil {
-		return &s.scalar, nil
+		return &s.scalar
 	}
 	if i < len(s.ready) && s.ready[i] != nil {
-		return s.ready[i], nil
+		return s.ready[i]
 	}
 	n := s.nodes[i]
 	if n.isText {
 		n = n.parent
 	}
-	if n.operand != nil && !s.ev.dataNames {
-		return n.operand, nil
-	}
-	return s.prepare(i, n)
-}
-
-func (s *operands) prepare(i int, n *xnode) (*operand, error) {
-	if n.leaf && !s.ev.dataNames {
-		var err error
-		n.operand, err = leafOperand(n)
-		return n.operand, err
+	if n.leaf {
+		if n.operand == nil {
+			n.operand = leafOperand(n)
+		}
+		return n.operand
 	}
 	// The string-value of any other node depends on the evaluator.
 	text, err := s.ev.stringValue(n)
@@ -652,17 +744,17 @@ func (s *operands) prepare(i int, n *xnode) (*operand, error) {
 		s.ready = make([]*operand, s.count)
 	}
 	s.ready[i] = o
-	return o, nil
+	return o
 }
 
 // textAs returns the text of operand i, which is o, for a comparison with a
-// value of the given kind. The names in the value of an identityref or
-// instance-identifier are module names, as in JSON_IETF, but those in an
-// expression are prefixes of the module that it is written in (RFC 7950 §6.4.1,
-// §9.10.3). Text is therefore resolved for such a comparison. A name that does
-// not resolve stays as written.
+// value of the given kind (see resolveNames).
 func (s *operands) textAs(i int, o *operand, kind nameKind) (*operandText, error) {
 	if o.kind != noNames || kind == noNames {
+		return &o.operandText, nil
+	}
+	if kind == identityName && s.nodes != nil && !strings.Contains(o.text, ":") {
+		// A value of a string leaf, for example, is no name in the expression.
 		return &o.operandText, nil
 	}
 	if s.texts[kind] == nil {
@@ -673,40 +765,22 @@ func (s *operands) textAs(i int, o *operand, kind nameKind) (*operandText, error
 		if err != nil {
 			return nil, err
 		}
-		s.texts[kind][i] = &t
+		s.texts[kind][i] = t
 	}
 	return s.texts[kind][i], nil
 }
 
-func (ev *evaluator) resolveNames(text string, kind nameKind) (operandText, error) {
-	if kind == instancePath {
-		return ev.resolveInstancePath(text)
-	}
-	mod, local, ok := ev.resolveIdentityName(text)
-	switch {
-	case ok:
-		return operandText{text: mod.Name() + ":" + local}, nil
-	case ev.hasSubmodules():
-		return operandText{text: text, names: &names{guess: ev.module.Name() + ":" + local}}, nil
-	default:
-		return operandText{text: text}, nil
-	}
-}
-
 func (ev *evaluator) compareNodeset(op string, a, b xval) (bool, error) {
 	left, right := ev.operands(a), ev.operands(b)
+	if left.count == 0 || right.count == 0 {
+		return false, nil // before the work to prepare the other side
+	}
 	wantEqual, numbers := op == "=", op != "=" && op != "!="
 	var unknown error
 	for i := range left.count {
-		l, err := left.at(i)
-		if err != nil {
-			return false, err
-		}
+		l := left.at(i)
 		for j := range right.count {
-			r, err := right.at(j)
-			if err != nil {
-				return false, err
-			}
+			r := right.at(j)
 			if l.opaque || r.opaque {
 				unknown = errOpaqueContent
 				continue
@@ -717,18 +791,20 @@ func (ev *evaluator) compareNodeset(op string, a, b xval) (bool, error) {
 				}
 				continue
 			}
-			lt, rt := &l.operandText, &r.operandText
-			if l.kind != r.kind {
-				if lt, err = left.textAs(i, l, r.kind); err != nil {
-					return false, err
-				}
-				if rt, err = right.textAs(j, r, l.kind); err != nil {
-					return false, err
-				}
+			lt, err := left.textAs(i, l, r.kind)
+			if err != nil {
+				return false, err
 			}
-			equal := lt.text == rt.text
-			if !equal && (lt.names != nil || rt.names != nil) && lt.mayEqual(rt) {
-				unknown = errUnknownPrefix
+			rt, err := right.textAs(j, r, l.kind)
+			if err != nil {
+				return false, err
+			}
+			equal, known, err := lt.equals(rt)
+			if err != nil {
+				return false, err
+			}
+			if !known {
+				unknown = errUnknownNames
 				continue
 			}
 			if equal == wantEqual {
@@ -737,152 +813,6 @@ func (ev *evaluator) compareNodeset(op string, a, b xval) (bool, error) {
 		}
 	}
 	return false, unknown
-}
-
-var errUnknownPrefix = errors.New("unsupported: comparison that depends on an unknown prefix")
-
-func leafOperand(n *xnode) (*operand, error) {
-	o := &operand{operandText: operandText{text: n.value}}
-	if ti, ok := n.schema.LeafType(); !ok || n.value == "" || !holdsNames(ti) {
-		return o, nil
-	}
-	resolved, err := n.valueType()
-	if err != nil {
-		return nil, err
-	}
-	switch resolved.(type) {
-	case cambium.ResolvedIdentityRef:
-		o.kind = identityName
-		if !strings.Contains(o.text, ":") {
-			o.text = n.schema.Module().Name() + ":" + o.text
-		}
-	case cambium.ResolvedInstanceIdentifier:
-		o.kind = instancePath
-		_, resolves, err := resolveJSONInstanceIdentifier(n.value, n.schema.Module())
-		if err != nil {
-			return nil, err
-		}
-		steps, _ := parseInstanceIdentifier(n.value)
-		o.names = &names{steps: steps, asWritten: !resolves}
-	}
-	return o, nil
-}
-
-// holdsNames reports whether a value of type ti can be that of an identityref
-// or instance-identifier, which only the value itself tells for a union.
-func holdsNames(ti cambium.TypeInfo) bool {
-	switch ti.Base() {
-	case cambium.BaseTypeIdentityRef, cambium.BaseTypeInstanceIdentifier:
-		return true
-	case cambium.BaseTypeLeafRef, cambium.BaseTypeUnion:
-		switch r := ti.Resolved().(type) {
-		case cambium.ResolvedLeafRef:
-			rt, ok := r.Realtype()
-			return ok && rt != nil && holdsNames(*rt)
-		case cambium.ResolvedUnion:
-			return slices.ContainsFunc(r.Members(), holdsNames)
-		}
-	}
-	return false
-}
-
-// mayBeSamePath reports whether two instance-identifiers can be equal, given
-// that the prefixes in them, and the types of the keys, are not known.
-func mayBeSamePath(a, b []iidStep) bool {
-	return len(a) > 0 && slices.EqualFunc(a, b, func(a, b iidStep) bool {
-		return a.name == b.name && slices.EqualFunc(a.preds, b.preds, func(a, b iidPred) bool {
-			return a.kind == b.kind && a.name == b.name && mayBeSameValue(a.value, b.value)
-		})
-	})
-}
-
-func mayBeSameValue(a, b string) bool {
-	x, isPath := parseInstanceIdentifier(a)
-	if y, ok := parseInstanceIdentifier(b); isPath && ok {
-		return mayBeSamePath(x, y)
-	}
-	if a[strings.IndexByte(a, ':')+1:] == b[strings.IndexByte(b, ':')+1:] {
-		return true // maybe one identity
-	}
-	if slices.Equal(slices.Sorted(strings.FieldsSeq(a)), slices.Sorted(strings.FieldsSeq(b))) {
-		return true // maybe the same bits
-	}
-	n, errN := strconv.ParseFloat(a, 64)
-	m, errM := strconv.ParseFloat(b, 64)
-	return errN == nil && errM == nil && n == m
-}
-
-// resolveIdentityName resolves the name of an identity in an expression. A name
-// without a prefix belongs to the module that the expression is written in.
-func (ev *evaluator) resolveIdentityName(qname string) (mod cambium.Module, local string, ok bool) {
-	prefix, local, qualified := strings.Cut(qname, ":")
-	if !qualified {
-		prefix, local = "", qname
-	}
-	mod, ok = ev.module.ResolvePrefix(prefix)
-	return mod, local, ok
-}
-
-// hasSubmodules reports whether the expression may be written in a submodule,
-// whose belongs-to prefix cambium.Module does not resolve.
-func (ev *evaluator) hasSubmodules() bool { return len(ev.module.Includes()) > 0 }
-
-// submoduleScope resolves prefixes as schemaScope does, and any other as the
-// belongs-to prefix of a submodule.
-type submoduleScope struct{ schemaScope }
-
-func (s submoduleScope) namespace(prefix string) (string, bool) {
-	if ns, ok := s.schemaScope.namespace(prefix); ok {
-		return ns, true
-	}
-	return s.module.Namespace(), true
-}
-
-// resolveInstancePath converts an instance-identifier in an expression to the
-// canonical form of the data. Any other text is returned as it is, also a path
-// in which a name has no prefix (RFC 7950 §9.13.2).
-func (ev *evaluator) resolveInstancePath(text string) (operandText, error) {
-	if t, ok := ev.paths[text]; ok {
-		return t, nil
-	}
-	t := operandText{text: text}
-	if steps, ok := parseInstanceIdentifier(text); ok {
-		t.names = &names{steps: steps}
-	}
-	if t.names != nil && fullyQualified(t.names.steps) {
-		scope := schemaScope{module: ev.module}
-		path, ok, err := instanceIdentifierFromLexical(text, ev.module, scope)
-		if err != nil {
-			return operandText{}, err
-		}
-		if ok {
-			t.text = path
-		}
-		if ev.hasSubmodules() {
-			if t.names.guess, _, err = instanceIdentifierFromLexical(text, ev.module, submoduleScope{scope}); err != nil {
-				return operandText{}, err
-			}
-		}
-	}
-	if ev.paths == nil {
-		ev.paths = make(map[string]operandText)
-	}
-	ev.paths[text] = t
-	return t, nil
-}
-
-func fullyQualified(steps []iidStep) bool {
-	for _, s := range steps {
-		if s.qual == "" {
-			return false
-		}
-		for _, p := range s.preds {
-			if p.kind == iidPredKey && p.qual == "" {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 func applyNumOp(op string, a, b float64) bool {
@@ -947,9 +877,12 @@ func (ev *evaluator) evalPath(loc *xLocation, c ectx) ([]*xnode, error) {
 // to the caller.
 func (ev *evaluator) evalStep(step *xStep, cur []*xnode, texts bool) ([]*xnode, error) {
 	var out, cand []*xnode
-	seen := make(map[*xnode]bool)
+	var seen map[*xnode]bool // only these axes can select a node from two others
+	if len(cur) > 1 && (step.axis == "parent" || step.axis == "descendant-or-self") {
+		seen = make(map[*xnode]bool)
+	}
 	add := func(n *xnode) error {
-		if n == nil || ev.isExcluded(n) {
+		if n == nil {
 			return nil
 		}
 		ok, err := ev.matchTest(n, step.test)
@@ -970,16 +903,16 @@ func (ev *evaluator) evalStep(step *xStep, cur []*xnode, texts bool) ([]*xnode, 
 				return nil, err
 			}
 		case "child":
-			if ctxn.mayHold(step.test) {
+			if ev.mayHold(ctxn, step.test) {
 				return nil, errOpaqueContent
 			}
-			for _, k := range ev.kids(ctxn) {
+			for k := range ev.kids(ctxn) {
 				if err := add(k); err != nil {
 					return nil, err
 				}
 			}
 			if step.test == "node()" {
-				if err := add(ctxn.textNode()); err != nil {
+				if err := add(ctxn.ownText()); err != nil {
 					return nil, err
 				}
 			}
@@ -993,14 +926,14 @@ func (ev *evaluator) evalStep(step *xStep, cur []*xnode, texts bool) ([]*xnode, 
 					return err
 				}
 				if texts {
-					if n.hasContent() && !ev.isExcluded(n) {
+					if n.hasContent() {
 						return errOpaqueContent
 					}
-					if err := add(n.textNode()); err != nil {
+					if err := add(n.ownText()); err != nil {
 						return err
 					}
 				}
-				for _, k := range ev.kids(n) {
+				for k := range ev.kids(n) {
 					if err := walk(k); err != nil {
 						return err
 					}
@@ -1019,37 +952,19 @@ func (ev *evaluator) evalStep(step *xStep, cur []*xnode, texts bool) ([]*xnode, 
 			return nil, err
 		}
 		for _, n := range kept {
-			if !seen[n] {
-				seen[n] = true
-				out = append(out, n)
+			if seen[n] {
+				continue
 			}
+			if seen != nil {
+				seen[n] = true
+			}
+			out = append(out, n)
 		}
 	}
 	if len(cur) > 1 {
 		sortNodes(out) // nodes at different depths can be out of order
 	}
 	return out, nil
-}
-
-func (ev *evaluator) isExcluded(n *xnode) bool {
-	if ev == nil || len(ev.excluded) == 0 || n == nil {
-		return false
-	}
-	if n.isText {
-		n = n.parent
-	}
-	if !n.hasSchema {
-		return false
-	}
-	if ev.excluded[n.schema] {
-		return true
-	}
-	for _, ancestor := range n.schema.Ancestors() {
-		if ev.excluded[ancestor] {
-			return true
-		}
-	}
-	return false
 }
 
 func (ev *evaluator) applyPredicates(nodes []*xnode, preds []xExpr) ([]*xnode, error) {

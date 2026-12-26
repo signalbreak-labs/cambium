@@ -58,8 +58,8 @@ const (
 // and are not concurrency-safe; give each goroutine its own parsed tree or guard
 // access externally.
 type Tree struct {
-	modules []cambium.Module // bound modules, in top-level order (see ParseModules)
-	roots   []*node
+	schema *schemaSet
+	roots  []*node
 }
 
 type nodeKind int
@@ -82,10 +82,10 @@ type node struct {
 	kind      nodeKind
 	schema    cambium.SchemaNodeRef // the schema node this data node instantiates
 
-	value    json.RawMessage   // kindLeaf: the scalar, normalized to compact JSON
-	values   []json.RawMessage // kindLeafList: ordered values
-	children []*node           // kindContainer: ordered children
-	entries  [][]*node         // kindList: each entry is its ordered child nodes
+	value    leafValue   // kindLeaf: the scalar
+	values   []leafValue // kindLeafList: ordered values
+	children []*node     // kindContainer: ordered children
+	entries  [][]*node   // kindList: each entry is its ordered child nodes
 
 	// anydata/anyxml opaque payload: the inner content captured in the format it
 	// was parsed (compact JSON value bytes for FormatJSONIETF). The
@@ -93,6 +93,21 @@ type node struct {
 	// to a different format is unsupported and returns an error.
 	anyRaw    []byte
 	anyFormat Format
+}
+
+// leafValue is a leaf or leaf-list value: its canonical token, and what that
+// token does not tell about the value as it was written (see valueReader).
+type leafValue struct {
+	token json.RawMessage // normalized to compact JSON (see canonicalToken)
+
+	// member is the type in a union that the value belongs to, or nil, and index
+	// its place among the members, from 1. The canonical form can also be valid
+	// for a member that comes earlier.
+	member *leafType
+	index  int
+
+	identity cambium.Identity // that the value names, or the zero Identity
+	path     *instancePath    // of an instance-identifier, or nil
 }
 
 type nodeKey struct {
@@ -121,19 +136,20 @@ func Parse(m cambium.Module, f Format, data []byte) (*Tree, error) {
 // parseTree decodes data into a Tree bound to mods, which are in top-level
 // order.
 func parseTree(mods []cambium.Module, f Format, data []byte) (*Tree, error) {
+	s := newSchemaSet(mods)
 	switch f {
 	case FormatJSONIETF:
 		raw, err := decodeJSONObject("root", data)
 		if err != nil {
 			return nil, err
 		}
-		roots, err := parseChildren(flattenTopLevel(mods...), raw, "")
+		roots, err := s.parseChildren(flattenTopLevel(mods...), raw, "")
 		if err != nil {
 			return nil, err
 		}
-		return &Tree{modules: mods, roots: roots}, nil
+		return &Tree{schema: s, roots: roots}, nil
 	case FormatXML:
-		return parseXML(mods, data)
+		return s.parseXML(data)
 	default:
 		return nil, fmt.Errorf("datatree: unsupported format %d", f)
 	}
@@ -143,7 +159,7 @@ func parseTree(mods []cambium.Module, f Format, data []byte) (*Tree, error) {
 // declaration order. Unknown members (not matching any schema child) are an
 // error, so no data is silently dropped; the first one in document order is
 // reported.
-func parseChildren(children []cambium.SchemaNodeRef, raw jsonObject, parentModule string) ([]*node, error) {
+func (s *schemaSet) parseChildren(children []cambium.SchemaNodeRef, raw jsonObject, parentModule string) ([]*node, error) {
 	consumed := make(map[string]bool, len(raw.members))
 	var out []*node
 	for _, sn := range children {
@@ -152,7 +168,7 @@ func parseChildren(children []cambium.SchemaNodeRef, raw jsonObject, parentModul
 			continue
 		}
 		consumed[member] = true
-		n, err := parseNode(sn, val)
+		n, err := s.parseNode(sn, val)
 		if err != nil {
 			return nil, err
 		}
@@ -220,7 +236,7 @@ func childRefs(children cambium.SchemaChildren) []cambium.SchemaNodeRef {
 	return out
 }
 
-func parseNode(sn cambium.SchemaNodeRef, raw json.RawMessage) (*node, error) {
+func (s *schemaSet) parseNode(sn cambium.SchemaNodeRef, raw json.RawMessage) (*node, error) {
 	n := newNode(sn)
 	switch {
 	case sn.IsLeaf():
@@ -229,8 +245,7 @@ func parseNode(sn cambium.SchemaNodeRef, raw json.RawMessage) (*node, error) {
 		if err != nil {
 			return nil, fmt.Errorf("datatree: leaf %q: %w", sn.Name(), err)
 		}
-		n.value, err = canonicalLeafToken(sn, v)
-		if err != nil {
+		if n.value, err = s.readToken(sn, v); err != nil {
 			return nil, err
 		}
 	case sn.IsLeafList():
@@ -244,22 +259,20 @@ func parseNode(sn cambium.SchemaNodeRef, raw json.RawMessage) (*node, error) {
 			if err != nil {
 				return nil, fmt.Errorf("datatree: leaf-list %q element: %w", sn.Name(), err)
 			}
-			token, err := canonicalLeafToken(sn, v)
+			value, err := s.readToken(sn, v)
 			if err != nil {
 				return nil, err
 			}
-			n.values = append(n.values, token)
+			n.values = append(n.values, value)
 		}
-		if err := sortSystemOrdered(sn, n); err != nil {
-			return nil, err
-		}
+		sortSystemOrdered(sn, n)
 	case sn.IsContainer():
 		n.kind = kindContainer
 		obj, err := decodeJSONObject(fmt.Sprintf("container %q", sn.Name()), raw)
 		if err != nil {
 			return nil, err
 		}
-		kids, err := parseChildren(childRefs(sn.DataChildren(true)), obj, sn.Module().Name())
+		kids, err := s.parseChildren(childRefs(sn.DataChildren(true)), obj, sn.Module().Name())
 		if err != nil {
 			return nil, err
 		}
@@ -275,15 +288,13 @@ func parseNode(sn cambium.SchemaNodeRef, raw json.RawMessage) (*node, error) {
 			if err != nil {
 				return nil, err
 			}
-			kids, err := parseChildren(childRefs(sn.DataChildren(true)), obj, sn.Module().Name())
+			kids, err := s.parseChildren(childRefs(sn.DataChildren(true)), obj, sn.Module().Name())
 			if err != nil {
 				return nil, err
 			}
 			n.entries = append(n.entries, keysFirst(sn, kids))
 		}
-		if err := sortSystemOrdered(sn, n); err != nil {
-			return nil, err
-		}
+		sortSystemOrdered(sn, n)
 	case sn.IsAnyData():
 		n.kind = kindAnyData
 		v, err := compactJSON(raw)
@@ -387,14 +398,14 @@ func writeMemberName(b *bytes.Buffer, n *node, parentModule string) {
 func writeValue(b *bytes.Buffer, n *node) error {
 	switch n.kind {
 	case kindLeaf:
-		b.Write(n.value)
+		b.Write(n.value.token)
 	case kindLeafList:
 		b.WriteByte('[')
 		for i, v := range n.values {
 			if i > 0 {
 				b.WriteByte(',')
 			}
-			b.Write(v)
+			b.Write(v.token)
 		}
 		b.WriteByte(']')
 	case kindContainer:

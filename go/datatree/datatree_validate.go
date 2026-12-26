@@ -4,7 +4,6 @@
 package datatree
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -65,11 +64,10 @@ func (t *Tree) Validate() error {
 // Earlier ordinary violations are joined to the evaluation error.
 func (t *Tree) ValidateWithOptions(opts ValidationOptions) error {
 	var violations []string
-	root := t.xroot()
-	v := validator{root: root, out: &violations, opts: opts}
-	err := v.level(root, topLevelSchema(t.modules...), [][]*node{t.roots}, "")
+	v := validator{schema: t.schema, view: t.view(), out: &violations, opts: opts}
+	err := v.level(v.view.root, topLevelSchema(t.schema.bound...), [][]*node{t.roots}, "")
 	if err == nil {
-		err = t.checkMustWhen(&violations)
+		err = walkMustWhen(v.view, v.view.root, &violations)
 	}
 	if len(violations) == 0 {
 		return err
@@ -87,7 +85,8 @@ func (t *Tree) ValidateWithOptions(opts ValidationOptions) error {
 type validator struct {
 	leafRefPaths map[cambium.SchemaNodeRef]*predicatedLeafRefPath
 	opts         ValidationOptions
-	root         *xnode
+	schema       *schemaSet
+	view         *dataView
 	out          *[]string
 }
 
@@ -113,7 +112,7 @@ func (v *validator) nodes(parent *xnode, schema []cambium.SchemaNodeRef, present
 		}
 		childPath := path + "/" + sn.Name()
 		dn := present.node(sn)
-		if dn == nil {
+		if dn == nil || !instantiated(dn) {
 			if err := v.missing(parent, sn, ancestors, childPath); err != nil {
 				return err
 			}
@@ -169,7 +168,7 @@ func (v *validator) leafValues(parent *xnode, sn cambium.SchemaNodeRef, dn *node
 	predicated := v.opts.LeafRefPredicates && lr.RequireInstance() && strings.Contains(expr, "[")
 	values := dn.values
 	if sn.IsLeaf() {
-		values = []json.RawMessage{dn.value}
+		values = []leafValue{dn.value}
 	}
 	if predicated {
 		referring = matchingChildXNodes(parent, sn)
@@ -182,7 +181,7 @@ func (v *validator) leafValues(parent *xnode, sn cambium.SchemaNodeRef, dn *node
 		if sn.IsLeafList() {
 			valuePath = fmt.Sprintf("%s[%d]", path, i)
 		}
-		if err := validateLeafValue(ti, value, valuePath, sn.Module().Name(), v.out); err != nil {
+		if err := validateValue(v.schema.leafType(sn), value, valuePath, v.out); err != nil {
 			return err
 		}
 		if !lr.RequireInstance() || expr == "" {
@@ -203,7 +202,7 @@ func (v *validator) leafValues(parent *xnode, sn cambium.SchemaNodeRef, dn *node
 // not be mandatory or require elements, and an absent non-presence container
 // is validated as an empty one.
 func (v *validator) missing(parent *xnode, sn cambium.SchemaNodeRef, ancestors [][]*node, path string) error {
-	active, err := schemaNodeActiveForMissing(v.root, parent, sn)
+	active, err := schemaNodeActiveForMissing(v.view, parent, sn)
 	if err != nil {
 		return err
 	}
@@ -241,7 +240,7 @@ func (v *validator) choice(parent *xnode, choice cambium.SchemaNodeRef, present 
 	selected, ok := dataCase(choice, present)
 	if !ok {
 		if choice.IsMandatory() {
-			active, err := choiceActive(v.root, parent, choice)
+			active, err := choiceActive(v.view, parent, choice)
 			if err != nil {
 				return err
 			}
@@ -261,26 +260,19 @@ func displayPath(path string) string {
 	return path
 }
 
-func (t *Tree) xroot() *xnode {
-	root := &xnode{}
-	root.kids = buildXNodes(flattenTopLevel(t.modules...), t.roots, root)
-	root.setOrder(0)
-	return root
-}
-
-func schemaNodeActiveForMissing(root, parent *xnode, sn cambium.SchemaNodeRef) (bool, error) {
-	whens := sn.Whens()
+func schemaNodeActiveForMissing(view *dataView, parent *xnode, sn cambium.SchemaNodeRef) (bool, error) {
+	whens := conditions(sn)
 	if len(whens) == 0 {
 		return true, nil
 	}
 	dummy := dummyMissingNode(parent, sn)
 	for _, w := range whens {
-		contextNode := missingConstraintContext(parent, dummy, w.ContextAncestorDepth())
+		contextNode := missingConstraintContext(parent, dummy, w.depth)
 		if contextNode == nil {
 			return false, nil
 		}
-		ev := constraintEvaluator(root, contextNode, contextNode, w.SourceModule(), sn.Module(), w.ExcludedSubtreeRoots())
-		if w.ContextAncestorDepth() == 0 {
+		ev := constraintEvaluator(view, contextNode, w.holder, w.SourceModule(), w.excluded)
+		if w.depth == 0 {
 			ev.dummy = dummy
 		}
 		disposition, err := constraintDisposition(ev, w.Expression(), ectx{node: contextNode, pos: 1, size: 1})
@@ -297,11 +289,7 @@ func schemaNodeActiveForMissing(root, parent *xnode, sn cambium.SchemaNodeRef) (
 // dummyMissingNode stands for an absent node that a condition is about. It is
 // not among the children of its parent (see evaluator.kids).
 func dummyMissingNode(parent *xnode, sn cambium.SchemaNodeRef) *xnode {
-	n := &xnode{name: sn.Name(), ns: sn.Namespace(), leaf: sn.IsLeaf() || sn.IsLeafList(), schema: sn, hasSchema: true, parent: parent}
-	if parent != nil {
-		n.order = parent.absentOrder(sn)
-	}
-	return n
+	return &xnode{name: sn.Name(), ns: sn.Namespace(), leaf: sn.IsLeaf() || sn.IsLeafList(), schema: sn, hasSchema: true, parent: parent}
 }
 
 func missingConstraintContext(parent, dummy *xnode, ancestorDepth int) *xnode {
@@ -371,6 +359,7 @@ func checkListKeys(sn cambium.SchemaNodeRef, dn *node, path string, out *[]strin
 			byKey[dataNodeKey(e)] = e
 		}
 		tuple := make([]string, 0, len(keys))
+		var joined strings.Builder
 		complete := true
 		for _, k := range keys {
 			kn := byKey[schemaNodeKey(k)]
@@ -379,23 +368,23 @@ func checkListKeys(sn cambium.SchemaNodeRef, dn *node, path string, out *[]strin
 				complete = false
 				continue
 			}
-			tuple = append(tuple, string(kn.value))
+			tuple = append(tuple, string(kn.value.token))
+			joined.WriteString(kn.value.key() + "\x00")
 		}
 		if !complete {
 			continue
 		}
-		joined := strings.Join(tuple, "\x00")
-		if seen[joined] {
+		if seen[joined.String()] {
 			*out = append(*out, fmt.Sprintf("%s has a duplicate key %v", path, tuple))
 		}
-		seen[joined] = true
+		seen[joined.String()] = true
 	}
 }
 
 func checkLeafListUnique(dn *node, path string, out *[]string) {
 	seen := make(map[string]bool, len(dn.values))
 	for i, v := range dn.values {
-		value := string(v)
+		value := v.key()
 		if seen[value] {
 			*out = append(*out, fmt.Sprintf("%s[%d] has a duplicate leaf-list value", path, i))
 			continue

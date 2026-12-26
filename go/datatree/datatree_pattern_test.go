@@ -235,71 +235,76 @@ func TestDatatreePatternPredicateControls(t *testing.T) {
 }
 
 // Canonicalization removes an own-module identity qualifier. That changes an
-// easily disproven pattern candidate into the pinned resource witness, making
-// these downstream boundaries reachable without private mutation or hooks.
+// easily disproven pattern candidate into the pinned resource witness. The value
+// belongs to the identityref since it was read, so nothing matches it again.
 func TestDatatreePatternCanonicalIdentityBoundaries(t *testing.T) {
 	value := patternWitness()
 	for _, count := range []int{1000, 1001} {
 		union := fmt.Sprintf(`type union {type string {pattern '[ab]*a[ab]{%d}';} type identityref {base root;}}`, count)
 		identity := `identity root;identity ` + value + ` {base root;} `
 		for _, multi := range []bool{false, true} {
-			parse := func(t *testing.T, mod cambium.Module, format datatree.Format, input string) (*datatree.Tree, error) {
+			parse := func(t *testing.T, mod cambium.Module, format datatree.Format, input string) *datatree.Tree {
 				t.Helper()
+				mods := []cambium.Module{mod}
 				if multi {
-					return datatree.ParseModules([]cambium.Module{mod}, format, []byte(input))
+					return parseModules(t, mods, format, input)
 				}
-				return datatree.Parse(mod, format, []byte(input))
+				tree, err := datatree.Parse(mod, format, []byte(input))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return tree
+			}
+			check := func(t *testing.T, tree *datatree.Tree, format datatree.Format, want string) {
+				t.Helper()
+				out, err := tree.Serialize(format)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(out) != want {
+					t.Error("wrong output")
+				}
 			}
 			t.Run(fmt.Sprintf("serialize/%d/multi=%v", count, multi), func(t *testing.T) {
 				mod := patternModule(t, identity+`leaf value {`+union+`}`)
-				tree, err := parse(t, mod, datatree.FormatJSONIETF, `{"pm:value":"pm:`+value+`"}`)
-				if err != nil {
-					t.Fatal(err)
+				for format, input := range map[datatree.Format]string{
+					datatree.FormatJSONIETF: `{"pm:value":"pm:` + value + `"}`,
+					datatree.FormatXML:      `<value xmlns="urn:pm" xmlns:p="urn:pm">p:` + value + `</value>`,
+				} {
+					tree := parse(t, mod, format, input)
+					check(t, tree, datatree.FormatXML, `<value xmlns="urn:pm">`+value+`</value>`)
+					check(t, tree, datatree.FormatJSONIETF, `{"pm:value":"`+value+`"}`)
+					if err := tree.Validate(); err != nil {
+						t.Error("the identity is not valid")
+					}
 				}
-				out, err := tree.Serialize(datatree.FormatXML)
-				requirePatternCause(t, err, true, "value")
-				if out != nil {
-					t.Fatal("partial XML returned")
-				}
-				requirePatternCause(t, tree.Validate(), true, "value")
 			})
-			for _, tc := range []struct{ name, body, input string }{
-				{"leafListSort", `leaf-list value {` + union + `}`, `{"pm:value":["pm:` + value + `","a"]}`},
-				{"listSort", `list item {key id;leaf other {type string;}leaf id {` + union + `}}`, `{"pm:item":[{"other":"first","id":"pm:` + value + `"},{"other":"second","id":"a"}]}`},
+			for _, tc := range []struct{ name, body, input, want string }{
+				{"leafListSort", `leaf-list value {` + union + `}`, `{"pm:value":["a","pm:` + value + `"]}`, `{"pm:value":["` + value + `","a"]}`},
+				{
+					"listSort", `list item {key id;leaf other {type string;}leaf id {` + union + `}}`,
+					`{"pm:item":[{"other":"second","id":"a"},{"other":"first","id":"pm:` + value + `"}]}`,
+					`{"pm:item":[{"id":"` + value + `","other":"first"},{"id":"a","other":"second"}]}`,
+				},
 			} {
 				t.Run(fmt.Sprintf("%s/%d/multi=%v", tc.name, count, multi), func(t *testing.T) {
-					mod := patternModule(t, identity+tc.body)
-					tree, err := parse(t, mod, datatree.FormatJSONIETF, tc.input)
-					requirePatternCause(t, err, true, "sort key")
-					if tree != nil {
-						t.Fatal("partial tree returned")
-					}
+					check(t, parse(t, patternModule(t, identity+tc.body), datatree.FormatJSONIETF, tc.input), datatree.FormatJSONIETF, tc.want)
 				})
 			}
-			t.Run(fmt.Sprintf("xmlSelection/%d/multi=%v", count, multi), func(t *testing.T) {
-				mod := patternModule(t, identity+`leaf value {`+union+`}`)
-				tree, err := parse(t, mod, datatree.FormatXML, `<value xmlns="urn:pm" xmlns:p="urn:pm">p:`+value+`</value>`)
-				requirePatternCause(t, err, true, "value")
-				if tree != nil {
-					t.Fatal("partial tree returned")
-				}
-			})
 		}
-		for _, kind := range []string{"leaf", "leaf-list"} {
+		for kind, want := range map[string]string{"leaf": `"` + value + `"`, "leaf-list": `["` + value + `"]`} {
 			t.Run(fmt.Sprintf("default/%s/%d", kind, count), func(t *testing.T) {
-				mod := patternModule(t, identity+`leaf early {type string;default changed;} `+kind+` value {`+union+`default 'p:`+value+`';}`)
+				mod := patternModule(t, identity+kind+` value {`+union+`default 'p:`+value+`';}`)
 				tree := patternTree(t, mod, `{}`)
-				before, err := tree.Serialize(datatree.FormatJSONIETF)
+				if err := tree.ApplyDefaults(); err != nil {
+					t.Fatal(err)
+				}
+				out, err := tree.Serialize(datatree.FormatJSONIETF)
 				if err != nil {
 					t.Fatal(err)
 				}
-				requirePatternCause(t, tree.ApplyDefaults(), true, "value")
-				after, err := tree.Serialize(datatree.FormatJSONIETF)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !bytes.Equal(before, after) {
-					t.Fatal("default canonicalization failure mutated tree")
+				if string(out) != `{"pm:value":`+want+`}` {
+					t.Error("wrong default")
 				}
 			})
 		}
@@ -422,7 +427,14 @@ func TestDatatreePatternUniqueCanonicalValue(t *testing.T) {
 	value := patternWitness()
 	mod := patternModule(t, `identity root;identity `+value+` {base root;} list item {key id;unique value;ordered-by user;leaf id {type string;} leaf value {type union {type string {pattern '[ab]*a[ab]{1001}';}type identityref {base root;}}}}`)
 	tree := patternTree(t, mod, `{"pm:item":[{"id":"first","value":"pm:`+value+`"},{"id":"second","value":"pm:`+value+`"}]}`)
-	requirePatternCause(t, tree.Validate(), true, "comparison key")
+	requireViolation(t, tree.Validate(), "unique constraint")
+}
+
+func requireViolation(t *testing.T, err error, want string) {
+	t.Helper()
+	if v, ok := errors.AsType[*datatree.ValidationError](err); !ok || len(v.Violations) != 1 || !strings.Contains(v.Violations[0], want) {
+		t.Fatalf("want one violation with %q, got %v", want, err)
+	}
 }
 
 func TestDatatreePatternJoinedViolations(t *testing.T) {
@@ -472,9 +484,8 @@ func TestDatatreePatternUniqueImplicitDefaultGuard(t *testing.T) {
 	}
 }
 
-// Neither list entry supplies value. Schema Build accepts the qualified
-// identity default, but unique's implicit-default token conversion strips its
-// qualifier and must surface the resulting matcher resource failure.
+// Neither list entry supplies value, so both have the default. Its conversion for
+// unique strips the qualifier, but the result is not matched with the pattern.
 func TestDatatreePatternUniqueImplicitDefaultToken(t *testing.T) {
 	value := patternWitness()
 	for _, count := range []int{1000, 1001} {
@@ -495,7 +506,7 @@ func TestDatatreePatternUniqueImplicitDefaultToken(t *testing.T) {
      }
     }`)
 			tree := patternTree(t, mod, `{"pm:item":[{"id":"first"},{"id":"second"}]}`)
-			requirePatternCause(t, tree.Validate(), true, "/item/value")
+			requireViolation(t, tree.Validate(), "unique constraint")
 		})
 	}
 }

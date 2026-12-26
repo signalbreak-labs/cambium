@@ -78,8 +78,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     `derived-from()` accepts an identity in a union, and `bit-is-set()` is false
     for a leaf that is not of type `bits`.
   - The `when` of a node sees one node without a value in place of all its
-    instances, also if there is none. `ApplyDefaults` no longer adds a default
-    that makes its own condition false.
+    instances, also of those below other parents and if there is none.
+    `ApplyDefaults` no longer adds a default that makes its own condition false.
+  - A `must` or `when` on configuration data does not see state data.
+  - The keys of a list come before its other nodes in document order.
+  - A value in a union belongs to the first type that accepts it as it is
+    written, not to the first one that accepts its canonical form. This holds for
+    XPath, `Validate` (duplicates, list keys, `unique`, `require-instance`), the
+    canonical order, and the prefixes in XML output.
+  - Text such as `/var/log` in a union is an `instance-identifier` only if its
+    names have the qualifiers that the encoding demands and the schema can have
+    the node. This changes the order of an `ordered-by system` leaf-list or list
+    that has such values, to the order of libyang.
+  - The `require-instance` check takes the names in a JSON value for module names,
+    never for prefixes. It now also checks a value from XML that names a missing
+    node of a known module, or that has another path in a key.
+  - A prefix in an XML `identityref` value that is not declared, or that belongs to
+    another module, is an error, also if a module has that name.
+  - The `when` of a top-level `choice` or `case`, and of a `case` that an augment
+    adds, is no longer ignored. A `when` on several nodes, such as that of a
+    `uses`, gives one answer for configuration data and state data below it.
+  - An empty JSON array is the same as no array, also for a `when` and for the
+    defaults of a leaf-list.
   - An expression that needs the content of an `anydata` or `anyxml` node is
     skipped. Before, the content was read as empty.
 

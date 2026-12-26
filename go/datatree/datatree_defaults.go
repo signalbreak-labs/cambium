@@ -5,7 +5,6 @@ package datatree
 
 import (
 	"encoding/json"
-	"fmt"
 	"slices"
 
 	"github.com/signalbreak-labs/cambium/go/cambium"
@@ -36,8 +35,8 @@ import (
 func (t *Tree) ApplyDefaults() error {
 	candidate := *t
 	candidate.roots = cloneNodes(t.roots)
-	root := candidate.xroot()
-	roots, err := applyDefaultsLevel(root, root, topLevelSchema(t.modules...), candidate.roots)
+	d := defaulter{schema: t.schema, view: candidate.view()}
+	roots, err := d.level(d.view.root, topLevelSchema(t.schema.bound...), candidate.roots)
 	if err != nil {
 		return err
 	}
@@ -62,21 +61,27 @@ func cloneNodes(nodes []*node) []*node {
 	return out
 }
 
-func applyDefaultsLevel(root, parent *xnode, schema []cambium.SchemaNodeRef, data []*node) ([]*node, error) {
-	return appendDefaults(nil, root, parent, schema, indexLevel(data))
+// defaulter fills the defaults of a tree. view is the tree as it was before.
+type defaulter struct {
+	schema *schemaSet
+	view   *dataView
+}
+
+func (d *defaulter) level(parent *xnode, schema []cambium.SchemaNodeRef, data []*node) ([]*node, error) {
+	return d.appendDefaults(nil, parent, schema, indexLevel(data))
 }
 
 // appendDefaults appends to out, in schema declaration order, the data present
 // at this level with defaults filled below it, plus the absent leaves and
 // leaf-lists whose defaults are in use.
-func appendDefaults(out []*node, root, parent *xnode, schema []cambium.SchemaNodeRef, present levelIndex) ([]*node, error) {
+func (d *defaulter) appendDefaults(out []*node, parent *xnode, schema []cambium.SchemaNodeRef, present levelIndex) ([]*node, error) {
 	for _, sn := range schema {
 		if sn.IsChoice() {
 			effective, ok := effectiveCase(sn, present)
 			for _, c := range choiceCases(sn) {
 				if ok && c == effective {
 					var err error
-					out, err = appendDefaults(out, root, parent, caseSchema(c), present)
+					out, err = d.appendDefaults(out, parent, caseSchema(c), present)
 					if err != nil {
 						return nil, err
 					}
@@ -86,8 +91,9 @@ func appendDefaults(out []*node, root, parent *xnode, schema []cambium.SchemaNod
 			}
 			continue
 		}
-		if dn := present.node(sn); dn != nil {
-			if err := applyDefaultsBelow(root, parent, sn, dn); err != nil {
+		dn := present.node(sn)
+		if dn != nil && instantiated(dn) {
+			if err := d.below(parent, sn, dn); err != nil {
 				return nil, err
 			}
 			out = append(out, dn)
@@ -97,12 +103,12 @@ func appendDefaults(out []*node, root, parent *xnode, schema []cambium.SchemaNod
 		switch {
 		case sn.IsLeaf():
 			if def, ok := sn.DefaultEntry(); ok {
-				active, err := schemaNodeActiveForMissing(root, parent, sn)
+				active, err := schemaNodeActiveForMissing(d.view, parent, sn)
 				if err != nil {
 					return nil, err
 				}
 				if active {
-					added, err = defaultLeafNode(sn, def)
+					added, err = d.leafNode(sn, def)
 					if err != nil {
 						return nil, err
 					}
@@ -110,17 +116,20 @@ func appendDefaults(out []*node, root, parent *xnode, schema []cambium.SchemaNod
 			}
 		case sn.IsLeafList():
 			if defs := sn.DefaultEntries(); len(defs) > 0 {
-				active, err := schemaNodeActiveForMissing(root, parent, sn)
+				active, err := schemaNodeActiveForMissing(d.view, parent, sn)
 				if err != nil {
 					return nil, err
 				}
 				if active {
-					added, err = defaultLeafListNode(sn, defs)
+					added, err = d.leafListNode(sn, defs)
 					if err != nil {
 						return nil, err
 					}
 				}
 			}
+		}
+		if added == nil {
+			added = dn // an empty array, or nil
 		}
 		if added != nil {
 			out = append(out, added)
@@ -141,12 +150,12 @@ func appendCaseData(out []*node, c cambium.SchemaNodeRef, present levelIndex, dr
 	return out
 }
 
-// applyDefaultsBelow fills defaults inside a present container or in each
+// below fills defaults inside a present container or in each
 // entry of a present list.
-func applyDefaultsBelow(root, parent *xnode, sn cambium.SchemaNodeRef, dn *node) error {
+func (d *defaulter) below(parent *xnode, sn cambium.SchemaNodeRef, dn *node) error {
 	switch {
 	case sn.IsContainer():
-		children, err := applyDefaultsLevel(root, firstMatchingChildXNode(parent, sn), levelSchema(sn), dn.children)
+		children, err := d.level(firstMatchingChildXNode(parent, sn), levelSchema(sn), dn.children)
 		if err != nil {
 			return err
 		}
@@ -158,7 +167,7 @@ func applyDefaultsBelow(root, parent *xnode, sn cambium.SchemaNodeRef, dn *node)
 			if i < len(listNodes) {
 				listParent = listNodes[i]
 			}
-			filled, err := applyDefaultsLevel(root, listParent, levelSchema(sn), dn.entries[i])
+			filled, err := d.level(listParent, levelSchema(sn), dn.entries[i])
 			if err != nil {
 				return err
 			}
@@ -168,10 +177,10 @@ func applyDefaultsBelow(root, parent *xnode, sn cambium.SchemaNodeRef, dn *node)
 	return nil
 }
 
-func defaultLeafNode(sn cambium.SchemaNodeRef, def cambium.DefaultValue) (*node, error) {
+func (d *defaulter) leafNode(sn cambium.SchemaNodeRef, def cambium.DefaultValue) (*node, error) {
 	n := newNode(sn)
 	n.kind = kindLeaf
-	value, err := defaultToken(sn, def)
+	value, err := d.schema.defaultValue(sn, def)
 	if err != nil {
 		return nil, err
 	}
@@ -179,66 +188,34 @@ func defaultLeafNode(sn cambium.SchemaNodeRef, def cambium.DefaultValue) (*node,
 	return n, nil
 }
 
-func defaultLeafListNode(sn cambium.SchemaNodeRef, defs []cambium.DefaultValue) (*node, error) {
+func (d *defaulter) leafListNode(sn cambium.SchemaNodeRef, defs []cambium.DefaultValue) (*node, error) {
 	n := newNode(sn)
 	n.kind = kindLeafList
 	for _, def := range defs {
-		value, err := defaultToken(sn, def)
+		value, err := d.schema.defaultValue(sn, def)
 		if err != nil {
 			return nil, err
 		}
 		n.values = append(n.values, value)
 	}
-	if err := sortSystemOrdered(sn, n); err != nil {
-		return nil, err
-	}
+	sortSystemOrdered(sn, n)
 	return n, nil
 }
 
-// defaultToken returns the canonical token of a leaf or leaf-list default,
-// resolving its prefixes in the module that declared it.
-func defaultToken(sn cambium.SchemaNodeRef, def cambium.DefaultValue) (json.RawMessage, error) {
-	ti, _ := sn.LeafType()
+// defaultValue returns the canonical value of a leaf or leaf-list default,
+// resolving its prefixes in the module that declared it. Unlike an XML value, a
+// default may use hexadecimal or octal notation (RFC 7950 §9.2.1).
+func (s *schemaSet) defaultValue(sn cambium.SchemaNodeRef, def cambium.DefaultValue) (leafValue, error) {
 	source := def.SourceModule()
 	if source.Name() == "" {
 		source = sn.Module()
 	}
-	token, err := defaultValueToken(ti, def.Value(), sn.Module(), schemaScope{module: source})
-	if err != nil {
-		return nil, fmt.Errorf("%s: default: %w", sn.Path(), err)
-	}
-	return canonicalLeafToken(sn, token)
-}
-
-// defaultValueToken converts a schema default value to its instance-data JSON
-// token. It differs from jsonTokenFromText, the XML data-value conversion, only
-// in integer notation: a default written in a module may use RFC 7950 section
-// 9.2.1 hexadecimal or octal notation, which instance data may not, and is
-// instantiated as its canonical decimal value.
-func defaultValueToken(ti cambium.TypeInfo, text string, leafModule cambium.Module, scope valueScope) (json.RawMessage, error) {
-	switch r := ti.Resolved().(type) {
-	case cambium.ResolvedInt:
-		if canonical, ok := cambium.CanonicalIntegerDefault(text, r.Kind); ok {
-			return jsonTokenFromIntegerText(canonical, r.Kind), nil
-		}
-	case cambium.ResolvedUnion:
-		for _, member := range r.Members() {
-			token, err := defaultValueToken(member, text, leafModule, scope)
-			if err != nil {
-				return nil, err
-			}
-			var trial []string
-			if err := validateLeafValue(member, token, "", leafModule.Name(), &trial); err != nil {
-				return nil, err
-			}
-			if len(trial) == 0 {
-				return token, nil
+	return s.readLeaf(sn, schemaScope{module: source}, func(ti cambium.TypeInfo) json.RawMessage {
+		if r, ok := ti.Resolved().(cambium.ResolvedInt); ok {
+			if canonical, ok := cambium.CanonicalIntegerDefault(def.Value(), r.Kind); ok {
+				return jsonTokenFromIntegerText(canonical, r.Kind)
 			}
 		}
-	case cambium.ResolvedLeafRef:
-		if rt, ok := r.Realtype(); ok && rt != nil {
-			return defaultValueToken(*rt, text, leafModule, scope)
-		}
-	}
-	return jsonTokenFromText(ti, text, leafModule, scope)
+		return tokenFromText(ti, def.Value())
+	})
 }
