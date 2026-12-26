@@ -81,6 +81,29 @@ replace_once("                node->flags |= LYD_WHEN_TRUE;"
 replace_once("node_when, val_opts, when_xp_opts, node_types, diff);"
              "node_when, val_opts, when_xp_opts, node_types, meta_types, diff);")
 
+# In MultiError mode a default may depend on a failed condition from a
+# previous module. Carry that result into the next pass so it can still check
+# types and independent constraints. Keep other callers' entry point intact.
+set(unres_args [=[struct lyd_node **tree, const struct lys_module *mod, enum lyd_type data_type,
+        struct ly_set *node_when, uint32_t when_xp_opts, struct ly_set *node_types, struct ly_set *meta_types,
+        struct ly_set *ext_val, uint32_t val_opts, struct lyd_node **diff]=])
+replace_once("LY_ERR
+lyd_validate_unres(${unres_args})
+{
+    LY_ERR r, rc = LY_SUCCESS;" "static LY_ERR cam_validate_unres(LY_ERR rc, ${unres_args});
+
+LY_ERR
+lyd_validate_unres(${unres_args})
+{
+    return cam_validate_unres(LY_SUCCESS, tree, mod, data_type, node_when, when_xp_opts, node_types, meta_types,
+            ext_val, val_opts, diff);
+}
+
+static LY_ERR
+cam_validate_unres(LY_ERR rc, ${unres_args})
+{
+    LY_ERR r;")
+
 # Parse-time queues can also stop making progress. A cycle through a
 # descendant selector need not have been caught by the schema compiler.
 replace_once([=[
@@ -118,8 +141,8 @@ replace_once([=[
                 next = *tree;
             }
         } else {
-            r = lyd_validate_unres(first2, mod, LYD_TYPE_DATA_YANG, node_when_p, 0, node_types_p, meta_types_p,
-                    ext_val_p, val_opts, diff);
+            r = cam_validate_unres(rc, first2, mod, LYD_TYPE_DATA_YANG, node_when_p, 0, node_types_p,
+                    meta_types_p, ext_val_p, val_opts, diff);
         }
         LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
     }
@@ -201,7 +224,7 @@ replace_once([=[
             LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
 ]=] [=[
             r = lyd_validate_final_r(first, NULL, NULL, mod, NULL, val_opts, 0, 0, getnext_ht);
-            if (whole && (rc == LY_EVALID) && (r == LY_EINCOMPLETE)) {
+            if ((rc == LY_EVALID) && (r == LY_EINCOMPLETE)) {
                 continue;
             }
             LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);

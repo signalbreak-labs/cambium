@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	b "github.com/signalbreak-labs/cambium/go/libyangbackend"
@@ -373,18 +374,30 @@ func TestValidateConditionalMandatoryMultiError(t *testing.T) {
  leaf req {type string; mandatory true; when "/p:gate = 'open'";}
  }`)
 	doc := []byte(`{"pending:enabled":false,"pending:gate":"open"}`)
+	check := func(err error, code b.RuleCode) {
+		t.Helper()
+		var ve *b.ValidationErrors
+		if !errors.As(err, &ve) {
+			t.Fatalf("expected structured %s diagnostics: %v", code, err)
+		}
+		if d, ok := ve.Primary(); !ok || d.Code != code || d.DataPath != "/pending:gate" || d.ValidationCode != b.ValidationWhen {
+			t.Fatalf("missing when diagnostic: %+v", ve.Diagnostics())
+		}
+	}
+	mode := b.ValidateMode{MultiError: true}
+	parsed, err := ctx.ParseWithValidation(b.FormatJSONIETF, b.ParseMode{Strict: true}, mode, doc)
+	if parsed != nil {
+		parsed.Close()
+		t.Fatal("invalid data returned a tree")
+	}
+	check(err, b.RuleCodeParse)
+
 	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, doc)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tree.Close()
-	var ve *b.ValidationErrors
-	if err := tree.Validate(b.ValidateMode{MultiError: true}); !errors.As(err, &ve) {
-		t.Fatalf("expected validation diagnostics: %v", err)
-	}
-	if d, ok := ve.Primary(); !ok || d.DataPath != "/pending:gate" || d.ValidationCode != b.ValidationWhen {
-		t.Fatalf("missing when diagnostic: %+v", ve.Diagnostics())
-	}
+	check(tree.Validate(mode), b.RuleCodeValidate)
 }
 
 func TestValidateDescendantDefaults(t *testing.T) {
@@ -504,7 +517,44 @@ func TestParseDescendantConditions(t *testing.T) {
 				if (err == nil) != tc.valid || (tree != nil) != tc.valid {
 					t.Errorf("multi=%t: tree returned=%t, err=%v", multi, tree != nil, err)
 				}
+				if tc.name == "cycle" && err != nil && !strings.Contains(err.Error(), "Unresolved when condition") {
+					t.Errorf("multi=%t: expected unresolved condition, got %v", multi, err)
+				}
 			}
 		})
+	}
+}
+
+// A default added in a later module may wait on an explicit node whose
+// condition already failed. Independent final checks must still run.
+func TestParseCrossModuleWhenMultiError(t *testing.T) {
+	dir := conditionalModels(t, `
+   leaf d {type string; default "v"; when "/p:gate = 'open'";}
+   leaf required {type string; mandatory true;}`)
+	ctx, err := b.LoadModules([]string{dir}, []string{"provider", "consumer"}, b.LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.Close()
+	doc := []byte(`{"provider:enabled":false,"provider:gate":"open"}`)
+	tree, err := ctx.ParseWithValidation(b.FormatJSONIETF, b.ParseMode{Strict: true}, b.ValidateMode{MultiError: true}, doc)
+	if tree != nil {
+		tree.Close()
+		t.Fatal("invalid data returned a tree")
+	}
+	var ve *b.ValidationErrors
+	if !errors.As(err, &ve) {
+		t.Fatalf("expected structured parse diagnostics, got %v", err)
+	}
+	var gate, required bool
+	for _, d := range ve.Diagnostics() {
+		if d.Code != b.RuleCodeParse {
+			t.Fatalf("unexpected diagnostic code: %+v", d)
+		}
+		gate = gate || d.ValidationCode == b.ValidationWhen && d.DataPath == "/provider:gate"
+		required = required || d.ValidationCode == b.ValidationMandatory && d.DataPath == "/consumer:top"
+	}
+	if ve.Len() != 2 || !gate || !required {
+		t.Fatalf("want the failed gate and missing mandatory leaf, got %+v", ve.Diagnostics())
 	}
 }
