@@ -190,6 +190,53 @@ or `OpTypeReply`:
 op, err := ctx.ParseOp(cambium.FormatXML, cambium.OpTypeRPC, rpcXML)
 ```
 
+### Parsing a subtree at an instance path
+
+When a request supplies just one container or keyed list entry, pass its
+JSON object to `ParseAt`. The following example assumes a context with the
+Junos configuration, interface and dependency modules loaded.
+
+```go
+path := "/junos-conf-root:configuration/junos-conf-interfaces:interfaces/" +
+    "interface[name='et-0/0/0']/unit[name='0']"
+mode := cambium.ParseMode{Strict: true, NoState: true, ParseOnly: true}
+tree, err := ctx.ParseAt(path, cambium.FormatJSONIETF, mode, []byte(`{}`))
+if err != nil {
+    return err
+}
+defer tree.Close()
+```
+
+The returned tree starts at `configuration` and includes both list keys.
+Use module names on the first node and whenever the module changes. Quote
+each key value with single or double quotes and include every key. A key
+in the object must agree with its predicate after type conversion. For a
+list entry, pass one object without the surrounding array or member name.
+Use `Strict` to catch misspelled or accidentally wrapped members that a
+permissive parse can discard.
+
+A path predicate uses the first matching member of a union. For a key
+declared as `uint8` followed by `string`, `[id='7']` matches the JSON
+number `7`. The JSON string `"7"` selects the string member and conflicts
+with that path. An omitted key is filled from the canonical predicate value.
+For unions, canonicalization can change which member matches first. If
+that produces a key mismatch, supply the original value explicitly.
+
+At `/`, pass a complete document in any format supported by `Parse`.
+Other paths accept `FormatJSON` and `FormatJSONIETF` only. Leaf values,
+keyless lists, operations and XPath expressions are outside this API.
+Paths cannot descend into `anydata` or `anyxml` content.
+A malformed fragment or conflicting key returns `CAMBIUM_E0002`.
+
+The example checks structure and types. With `ParseOnly` set to false,
+validation runs on the entire constructed document. Missing siblings and
+external leafref targets can make that document invalid. For admission
+checks, apply the requested change to a copy of the current tree and
+validate that candidate. A merge retains unspecified children. For a
+replacement, remove the previous subtree from the copy before merging
+the new value so deleted children cannot satisfy a reference. For entries
+in an `ordered-by user` list, restore the original position after merging.
+
 ## Validating
 
 Use `ParseWithValidation` to parse and validate a configuration in one engine call

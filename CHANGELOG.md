@@ -28,6 +28,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Strict defaults stay unchanged (#74).
 - The [vendor benchmark](go/bench/README.md) measures Junos and OpenConfig
   loading, resident memory, latency and throughput (#69).
+- [ParseAt](docs/guides/data-tree-libyang.md#parsing-a-subtree-at-an-instance-path)
+  constructs a native data tree from a JSON container or keyed list entry
+  and checks supplied keys against the instance path (#66).
 - `libyangbackend.Context.ParseWithValidation` accepts an explicit validation
   mode and returns structured diagnostics in a single parse call (#70).
 - The experimental pure-Go data tree can check leafref list-key predicates
