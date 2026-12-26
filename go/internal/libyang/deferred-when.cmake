@@ -289,3 +289,23 @@ replace_once([=[
                 goto skip_children;
 ]=])
 file(WRITE "${xpath}" "${source}")
+
+# MultiError can record an invalid value before the validation pass even
+# starts. Preserve that result if a later condition cannot be resolved.
+set(parser "${directory}/tree_data.c")
+file(SHA256 "${parser}" digest)
+if(NOT digest STREQUAL "50faf280f5b59eeb128d4cecc897caf24d74f7894565503ad0174a9e33fe8c9b")
+    message(FATAL_ERROR "Review the libyang parse diagnostics workaround for this version")
+endif()
+file(READ "${parser}" source)
+replace_once([=[
+                &lydctx->ext_val, NULL);
+        LY_CHECK_ERR_GOTO(r, rc = r, cleanup);
+]=] [=[
+                &lydctx->ext_val, NULL);
+        if ((rc == LY_EVALID) && (r == LY_EINCOMPLETE)) {
+            goto cleanup;
+        }
+        LY_CHECK_ERR_GOTO(r, rc = r, cleanup);
+]=])
+file(WRITE "${parser}" "${source}")

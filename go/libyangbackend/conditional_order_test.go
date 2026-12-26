@@ -537,6 +537,11 @@ func TestValidateRemoveOpaqueDescendant(t *testing.T) {
 // The pinned compiler can miss a cycle through a descendant selector.
 // Validating during parse must not discard conditions that cannot resolve.
 func TestParseDescendantConditions(t *testing.T) {
+	const cycle = `
+ container top {
+  container p {when "not(../y)"; leaf x {type string;}}
+  leaf y {type string; when "//m:x";}
+ }`
 	const siblings = `
  leaf mode {type string;}
  leaf a {type string; when "//m:mode = 'on'";}
@@ -547,11 +552,7 @@ func TestParseDescendantConditions(t *testing.T) {
 	}{
 		{"active", siblings, `{"m:mode":"on","m:a":"a","m:b":"b"}`, true},
 		{"inactive", siblings, `{"m:mode":"off","m:a":"a","m:b":"b"}`, false},
-		{"cycle", `
- container top {
-  container p {when "not(../y)"; leaf x {type string;}}
-  leaf y {type string; when "//m:x";}
- }`, `{"m:top":{"p":{"x":"1"},"y":"1"}}`, false},
+		{"cycle", cycle, `{"m:top":{"p":{"x":"1"},"y":"1"}}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := constraintContext(t, "m", `module m {
@@ -577,6 +578,31 @@ func TestParseDescendantConditions(t *testing.T) {
 			}
 		})
 	}
+	// A later cycle must not hide a value error recorded during parsing.
+	t.Run("cycle-with-invalid-value", func(t *testing.T) {
+		ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf n {type uint8;}`+cycle+`}`)
+		doc := []byte(`{"m:n":290,"m:top":{"p":{"x":"1"},"y":"1"}}`)
+		tree, err := ctx.ParseWithValidation(b.FormatJSONIETF, b.ParseMode{Strict: true}, b.ValidateMode{MultiError: true}, doc)
+		if tree != nil {
+			tree.Close()
+			t.Fatal("invalid data returned a tree")
+		}
+		var ve *b.ValidationErrors
+		if !errors.As(err, &ve) {
+			t.Fatalf("expected structured parse diagnostics, got %v", err)
+		}
+		if d, ok := ve.Primary(); !ok || d.Code != b.RuleCodeParse || d.SchemaPath != "/m:n" {
+			t.Fatalf("missing original value error: %+v", ve.Diagnostics())
+		}
+		for _, d := range ve.Diagnostics() {
+			if strings.Contains(d.Message, "Unresolved when condition") {
+				return
+			}
+		}
+		t.Fatalf("missing unresolved condition: %+v", ve.Diagnostics())
+	})
 }
 
 // A default added in a later module may wait on an explicit node whose
