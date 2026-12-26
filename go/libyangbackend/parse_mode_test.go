@@ -17,10 +17,7 @@ import (
 
 func writeParseModeModule(t *testing.T) string {
 	t.Helper()
-	dir := filepath.Join("..", "..", "target", "tests", "parse-mode", "modules")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	dir := t.TempDir()
 	path := filepath.Join(dir, "parse-mode-demo.yang")
 	yang := `module parse-mode-demo {
     namespace "urn:parse-mode";
