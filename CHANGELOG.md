@@ -62,6 +62,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Native `DataTree.Validate` now resolves cross-module `when` conditions
   after adding defaults in the selected modules and before checking leafrefs.
+  Both standalone and parse-time validation now account for conditional
+  ancestors in descendant XPath queries and reject unresolved cycles.
   This can reject invalid data that previously passed, accept valid data
   that previously failed, and change which error is reported first. Rebuild
   the native archives and relink with `go build -a` for an in-place upgrade.

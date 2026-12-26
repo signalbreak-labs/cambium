@@ -81,6 +81,23 @@ replace_once("                node->flags |= LYD_WHEN_TRUE;"
 replace_once("node_when, val_opts, when_xp_opts, node_types, diff);"
              "node_when, val_opts, when_xp_opts, node_types, meta_types, diff);")
 
+# Parse-time queues can also stop making progress. A cycle through a
+# descendant selector need not have been caught by the schema compiler.
+replace_once([=[
+            /* there could have been no cyclic when dependencies, checked during compilation */
+            assert((rc == LY_EVALID) && (val_opts & LYD_VALIDATE_MULTI_ERROR));
+
+            /* when condition was validated and it is not satisfied, error printed, if kept in the set the following
+             * unres (for the next module) can fail this assert */
+]=] [=[
+            if (!rc && !(val_opts & LYD_VALIDATE_OPERATIONAL)) {
+                LOGERR(LYD_CTX(node_when->dnodes[0]), LY_EINCOMPLETE, "Unresolved when condition on %s.",
+                        node_when->dnodes[0]->schema->name);
+                rc = LY_EINCOMPLETE;
+                goto cleanup;
+            }
+]=])
+
 # Only lyd_validate_all owns these queues for a whole datastore. Parser,
 # operation, and module validation retain their original resolution scope.
 replace_once("    uint32_t i = 0, impl_opts;" [=[

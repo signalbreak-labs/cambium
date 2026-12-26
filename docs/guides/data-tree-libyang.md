@@ -291,9 +291,12 @@ is false, validation fails. Inspect the diagnostic paths and codes. The first
 failure can change as dependencies resolve, and even `MultiError` can stop
 early if a later constraint depends on an invalid node.
 
-Validation during parsing uses a separate engine path. To check an assembled
-candidate with these standalone semantics, parse with `ParseOnly`, finish
-editing the tree, then call `Validate`.
+Validation during parsing uses a separate engine path. Both paths check
+the conditions of matching nodes and their ancestors in descendant XPath
+queries such as `//m:mode`. Validation fails if a circular dependency leaves
+conditions unresolved. To check an assembled candidate with standalone
+validation, parse with `ParseOnly`, finish editing the tree, then call
+`Validate`.
 
 ```go
 if err := tree.Validate(cambium.ValidateMode{Present: true, MultiError: true}); err != nil {

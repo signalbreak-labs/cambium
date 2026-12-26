@@ -466,3 +466,45 @@ func TestValidateRemoveOpaqueDescendant(t *testing.T) {
 		t.Fatal("disabled parent survived")
 	}
 }
+
+// The pinned compiler can miss a cycle through a descendant selector.
+// Validating during parse must not discard conditions that cannot resolve.
+func TestParseDescendantConditions(t *testing.T) {
+	const siblings = `
+ leaf mode {type string;}
+ leaf a {type string; when "//m:mode = 'on'";}
+ leaf b {type string; when "//m:mode = 'on'";}`
+	for _, tc := range []struct {
+		name, schema, doc string
+		valid             bool
+	}{
+		{"active", siblings, `{"m:mode":"on","m:a":"a","m:b":"b"}`, true},
+		{"inactive", siblings, `{"m:mode":"off","m:a":"a","m:b":"b"}`, false},
+		{"cycle", `
+ container top {
+  container p {when "not(../y)"; leaf x {type string;}}
+  leaf y {type string; when "//m:x";}
+ }`, `{"m:top":{"p":{"x":"1"},"y":"1"}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;`+tc.schema+`}`)
+			for _, multi := range []bool{false, true} {
+				mode := b.ParseMode{Strict: true}
+				var tree *b.DataTree
+				var err error
+				if multi {
+					tree, err = ctx.ParseWithValidation(b.FormatJSONIETF, mode, b.ValidateMode{MultiError: true}, []byte(tc.doc))
+				} else {
+					tree, err = ctx.Parse(b.FormatJSONIETF, mode, []byte(tc.doc))
+				}
+				if tree != nil {
+					tree.Close()
+				}
+				if (err == nil) != tc.valid || (tree != nil) != tc.valid {
+					t.Errorf("multi=%t: tree returned=%t, err=%v", multi, tree != nil, err)
+				}
+			}
+		})
+	}
+}
