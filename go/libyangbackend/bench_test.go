@@ -136,19 +136,22 @@ func BenchmarkConstraintOnEveryEntry(bm *testing.B) {
 // of an import, like a value with a module name.
 func BenchmarkLeafrefPrefix(bm *testing.B) {
 	const entries = 1000
-	for _, prefix := range []string{"id", "zz"} {
-		bm.Run(prefix, func(bm *testing.B) {
-			ctx := constraintContext(bm, "other", `module other {
- yang-version 1.1; namespace "urn:other"; prefix o;
- container c {list l {key k; leaf k {type string;}}}
-}`, "m", `module m {
- yang-version 1.1; namespace "urn:m"; prefix m; import other {prefix id;}
- leaf-list ref {type leafref {path "/id:c/id:l/id:k";}}
+	for _, tc := range []struct{ name, keyType, value string }{
+		{"prefix", "string", "abcd:%d"}, {"other", "string", "zz:%d"}, {"address", "inet:ipv6-address", "abcd::%x"},
+	} {
+		bm.Run(tc.name, func(bm *testing.B) {
+			ctx := constraintContext(bm, "other", fmt.Sprintf(`module other {
+ yang-version 1.1; namespace "urn:other"; prefix o; import ietf-inet-types {prefix inet;}
+ container c {list l {key k; leaf k {type %s;}}}
+}`, tc.keyType), "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m; import other {prefix abcd;}
+ leaf-list ref {type leafref {path "/abcd:c/abcd:l/abcd:k";}}
 }`)
 			var list, refs strings.Builder
 			for i := range entries {
-				fmt.Fprintf(&list, "<l><k>%s:%05d</k></l>", prefix, i)
-				fmt.Fprintf(&refs, `<ref xmlns="urn:m">%s:%05d</ref>`, prefix, i)
+				value := fmt.Sprintf(tc.value, i)
+				fmt.Fprintf(&list, "<l><k>%s</k></l>", value)
+				fmt.Fprintf(&refs, `<ref xmlns="urn:m">%s</ref>`, value)
 			}
 			doc := []byte(`<c xmlns="urn:other">` + list.String() + `</c>` + refs.String())
 			for bm.Loop() {

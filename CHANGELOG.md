@@ -82,14 +82,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `deref()` in the native backend returns an empty node set, not an error, if
   the target does not exist, as RFC 7950 requires. It returns the targets of a
   `leafref` in document order and finds the target of a `leafref` that is not
-  the first member of a union, also in a `when`. It neither returns nor uses
-  nodes that the expression cannot access, such as state data in a constraint
-  on configuration.
+  the first member of a union, also in a `when` and after a union value was
+  read from LYB. It neither returns nor uses nodes that the expression cannot
+  access, such as state data in a constraint on configuration.
 
 - `enum-value()` in the native backend also returns the number of an enum in a
-  union or behind a `leafref`. It returned `NaN`. `bit-is-set()` accepts a
-  union that refers to another union. A text node, as in
-  `deref(x/text())`, no longer counts as the leaf that contains it in
+  union or behind a `leafref`. It returned `NaN`. Both it and `bit-is-set()`
+  accept a union that refers to another union, also in a `when`. A text node,
+  as in `deref(x/text())`, no longer counts as the leaf that contains it in
   `deref()`, `enum-value()` and `bit-is-set()`.
 
 - XPath in the native backend compares the values of two nodes as text, as
@@ -99,6 +99,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   for `string()` of a node and for a predicate on a list key, where a node that
   does not exist no longer matches an empty key. Use `number()` to compare such
   nodes as numbers.
+
+- XPath in the native backend finds a list entry by the text of a key with a
+  union type, whatever type of the union it has. In JSON, the number `1` and
+  the string `"1"` can have different types, and a predicate or `leafref` with
+  the text `1` found only one of them.
 
 - Native validation no longer rejects a valid `leafref` to an `identityref` or
   `instance-identifier` if the module imports another one with a prefix that is

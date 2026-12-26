@@ -379,6 +379,7 @@ func TestMustDeref(t *testing.T) {
 		"count(deref(../missing)) = 0",
 		"count(deref(../byst)) = 0",
 		"deref(../second) = 'x' and local-name(deref(../second)) = 'plain'",
+		"local-name(deref(../third)) = 'second'",
 	} {
 		t.Run(expr, func(t *testing.T) {
 			ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
@@ -404,6 +405,7 @@ func TestMustDeref(t *testing.T) {
   leaf either {type union {type leafref {path "/m:p/m:l/m:v";} type inst;}}
   leaf both {type union {type uint8; type leafref {path "/m:p/m:inst";}}}
   leaf second {type union {type leafref {path "/m:p/m:st2";} type leafref {path "/m:p/m:plain";}}}
+  leaf third {type leafref {path "/m:p/m:second";}}
   leaf st2 {type string;}
   leaf none {type name;}
   leaf missing {type union {type leafref {path "/m:p/m:none"; require-instance false;} type leafref {path "/m:p/m:plain";}}}
@@ -414,7 +416,7 @@ func TestMustDeref(t *testing.T) {
  }
 }`, expr))
 			tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{"m:p":{
- "both":"/m:p/plain","missing":"x","byst":"a","index":1,"second":"x","st2":"y",
+ "both":"/m:p/plain","missing":"x","byst":"a","index":1,"second":"x","third":"x","st2":"y",
  "plain":"x","st":"x","ref":"a","gone":"none","inst":"/m:p/plain","absent":"/m:p/l[k='9']","state":"/m:p/st",
  "enum":"a","string":"a","decimal":"1.5","flags":"a","number":4,"later":"c","first":"a","either":"/m:p/plain",
  "l":[{"k":1,"v":"a"},{"k":2,"v":"c"},{"k":3,"v":"a"}],"z":"z"}}`))
@@ -500,8 +502,151 @@ func TestWhenDerefUnion(t *testing.T) {
 			if err != nil {
 				t.Fatalf("LYB: %v", err)
 			}
-			again.Close()
+			defer again.Close()
+			checkSelect(t, again, "/m:p/m:gate", []string{"/m:p/gate"})
 		})
+	}
+}
+
+// JSON decides the type of a union value by its quotes, and LYB has the number
+// of that type. A reference with the text of a hidden node has no target.
+func TestDerefUnionMember(t *testing.T) {
+	for _, tc := range []struct{ name, when, types, data string }{
+		{"quoted", "local-name(deref(../m:ref)) = 'b'", "type leafref {path '../n';} type leafref {path '../b';}", `"n":1,"b":"1","ref":"1"`},
+		{"hidden target", "local-name(deref(../m:ref)) = 'b'",
+			"type instance-identifier; type leafref {path '../b';}", `"b":"/m:p/gate/kid","ref":"/m:p/gate/kid"`},
+		{"hidden state", "local-name(deref(../m:ref)) = 'b'",
+			"type instance-identifier; type leafref {path '../b';}", `"st":"s","b":"/m:p/st","ref":"/m:p/st"`},
+		{"enum", "enum-value(../m:ref) = 7", "type leafref {path '../b';} type leafref {path '../level';}", `"b":"x","level":"major","ref":"major"`},
+		{"bits", "bit-is-set(../m:ref, 'up')", "type leafref {path '../b';} type leafref {path '../flags';}", `"b":"x","flags":"up","ref":"up"`},
+		{"enum by two references", "enum-value(../m:far) = 7", "type leafref {path '../b';} type leafref {path '../level';}",
+			`"b":"x","level":"major","ref":"major","far":"major"`},
+	} {
+		for _, stmt := range []string{"when", "must"} {
+			t.Run(tc.name+" "+stmt, func(t *testing.T) {
+				ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ typedef level {type union {type uint8; type enumeration {enum major {value 7;}}}}
+ container p {
+  container gate {presence "p"; %s %q; leaf kid {type string;}}
+  leaf n {type uint8;}
+  leaf b {type string;}
+  leaf st {config false; type string;}
+  leaf level {type level;}
+  leaf flags {type union {type uint8; type bits {bit up;}}}
+  leaf ref {type union {%s}}
+  leaf far {type union {type uint8; type leafref {path '../ref';}}}
+ }
+}`, stmt, tc.when, tc.types))
+				data := []byte(`{"m:p":{"gate":{"kid":"v"},` + tc.data + `}}`)
+				if stmt == "must" && tc.name == "hidden target" {
+					return // a must can see the content of its own node
+				}
+				for _, format := range []b.Format{b.FormatJSONIETF, b.FormatLYB} {
+					tree, err := ctx.Parse(format, b.ParseMode{Strict: true}, data)
+					if err != nil {
+						t.Fatalf("%v: %v", format, err)
+					}
+					checkSelect(t, tree, "/m:p/m:gate/m:kid", []string{"/m:p/gate/kid"})
+					data, err = tree.Serialize(b.FormatLYB, b.SerializeFlags{})
+					tree.Close()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A search by hash for a key gives the result of comparing every entry, and
+// waits for the conditions of the entries only if one of them can match.
+func TestKeyLookupByText(t *testing.T) {
+	for _, tc := range []struct{ key, entry, value, expr, want string }{
+		{"type uint8;", "2", "01", "../l[k = current()/../s]", ""},
+		{"type string;", `"x"`, "", "../l[k = current()/../s]", ""},
+		{"type decimal64 {fraction-digits 1;}", `"2.0"`, "1", "../l[k = number(current()/../s)]", ""},
+		{"type decimal64 {fraction-digits 1;}", `"2.0"`, "1", "../l[k = number(string(current()/../s))]", ""},
+		{"type union {type uint8; type string;}", `"1"`, "1", "../l[k = current()/../s]", "1"},
+		{"type union {type uint8; type string;}", `"1"`, "1", "../l[k = string(current()/../s)]", "1"},
+		{"type union {type uint8; type string;}", `"1"`, "1", "../l[k = '1']", "1"},
+		{"type union {type uint8; type string;}", "1", "1", "../l[k = current()/../s]", "1"},
+		{"type union {type uint8; type string;}", `"01"`, "01", "../l[k = current()/../s]", "01"},
+		{"type union {type uint8; type uint64;}", `"1"`, "1", "../l[k = current()/../s]", "1"},
+		{"type union {type uint8; type uint64;}", `"1"`, "01", "../l[k = current()/../s]", ""},
+		{"type leafref {path '../../u';}", `"1"`, "1", "../l[k = current()/../s]", "1"},
+		{"type union {type leafref {path '../../n';} type string;}", `"1"`, "1", "../l[k = current()/../s]", "1"},
+		{"type union {type string {pattern 'a.*';} type string;}", `"b"`, "b", "../l[k = current()/../s]", "b"},
+	} {
+		for _, when := range []string{"", `when "deref(../ptr) = 'go'";`} {
+			if when != "" && tc.want != "" {
+				continue // the entry waits for a leaf that waits for the entry
+			}
+			t.Run(fmt.Sprintf("%s %s %s %s %v", tc.key, tc.entry, tc.value, tc.expr, when != ""), func(t *testing.T) {
+				expr := "not(" + tc.expr + ")"
+				if tc.want != "" {
+					expr = tc.expr + "/k = '" + tc.want + "'"
+				}
+				ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {
+  leaf gate {type string; when %q; must %[1]q;}
+  leaf s {type string;}
+  leaf n {type uint8;}
+  leaf u {type union {type uint8; type string;}}
+  leaf ptr {type instance-identifier {require-instance false;}}
+  list l {key k; %s leaf k {%s}}
+ }
+}`, expr, when, tc.key))
+				s := ""
+				if tc.value != "" {
+					s = `"s":"` + tc.value + `",`
+				}
+				tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(
+					`{"m:p":{"gate":"go",`+s+`"n":2,"u":"1","ptr":"/m:p/gate","l":[{"k":`+tc.entry+`}]}}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tree.Close()
+				checkSelect(t, tree, "/m:p/m:gate", []string{"/m:p/gate"})
+			})
+		}
+	}
+}
+
+// The number 1 and the text "1" can both be the key of an entry. A reference
+// finds an entry whichever of the two it has.
+func TestKeyOfSeveralTypes(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ typedef id {type union {type uint8; type boolean; type string;}}
+ container p {
+  list l {key "k n"; ordered-by user; leaf k {type id;} leaf n {type uint8;}}
+  list two {key "a b"; ordered-by user; leaf a {type id;} leaf b {type id;}}
+  leaf-list e {type id; ordered-by user;}
+  leaf-list ref {type leafref {path "../e";}}
+ }
+}`)
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{"m:p":{
+ "l":[{"k":"1","n":1},{"k":"x","n":1},{"k":1,"n":1},{"k":"true","n":1}],
+ "two":[{"a":"1","b":1},{"a":1,"b":"1"},{"a":"1","b":"1"},{"a":1,"b":2}],
+ "e":["1","x",1,"true"],"ref":["true","x"]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	for _, tc := range []struct {
+		expr string
+		want []string
+	}{
+		{"/m:p/m:l[m:k = '1'][m:n = '1']", []string{"/m:p/l[k='1'][n='1']", "/m:p/l[k='1'][n='1']"}},
+		{"/m:p/m:l[m:k = 'true'][m:n = '1']", []string{"/m:p/l[k='true'][n='1']"}},
+		{"/m:p/m:l[m:k = '9'][m:n = '1']", nil},
+		{"/m:p/m:two[m:a = '1'][m:b = '1']", []string{"/m:p/two[a='1'][b='1']", "/m:p/two[a='1'][b='1']", "/m:p/two[a='1'][b='1']"}},
+		{"/m:p/m:e[. = '1']", []string{"/m:p/e[.='1']", "/m:p/e[.='1']"}},
+		{"/m:p/m:e[. = 'x'] | /m:p/m:e[. = 'true']", []string{"/m:p/e[.='x']", "/m:p/e[.='true']"}},
+	} {
+		t.Run(tc.expr, func(t *testing.T) { checkSelect(t, tree, tc.expr, tc.want) })
 	}
 }
 
