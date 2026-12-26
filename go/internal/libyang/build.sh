@@ -98,7 +98,7 @@ STAGED="$STAGE/source"
 cp -RL "$LIBYANG_SRC" "$STAGED"
 chmod u+w "$STAGED/$XPATH_SRC" "$STAGED/$AMEND_SRC" "$STAGED/src/validation.c" \
     "$STAGED/src/xpath.c" "$STAGED/src/xpath.h" "$STAGED/src/tree_data.c"
-# Standalone validation must revisit conditions blocked on later modules.
+# Validation must revisit conditions blocked on later modules.
 cmake -DSOURCE="$STAGED/src/validation.c" -P "$HERE/deferred-when.cmake"
 sed -e 's/ly_temp_log_options(&temp_lo);/uint32_t *prev_lo = &/' \
     -e 's/ly_temp_log_options(NULL);/ly_temp_log_options(prev_lo);/' \
