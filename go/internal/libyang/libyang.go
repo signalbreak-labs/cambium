@@ -221,9 +221,14 @@ type RawContext struct {
 
 // NewContext creates an empty context with no search path.
 func NewContext() (*RawContext, error) {
+	return newContext(0)
+}
+
+func newContext(options C.uint32_t) (*RawContext, error) {
 	defer pinToOSThread()()
 	var ctx *C.struct_ly_ctx
-	rc := C.ly_ctx_new(nil, C.uint32_t(C.LY_CTX_NO_YANGLIBRARY|C.LY_CTX_LEAFREF_EXTENDED|C.LY_CTX_SET_PRIV_PARSED), &ctx) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+	options |= C.LY_CTX_NO_YANGLIBRARY | C.LY_CTX_LEAFREF_EXTENDED | C.LY_CTX_SET_PRIV_PARSED
+	rc := C.ly_ctx_new(nil, options, &ctx) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
 	if rc != C.LY_SUCCESS {
 		return nil, fmt.Errorf("ly_ctx_new failed: rc=%d", int(rc))
 	}
@@ -233,6 +238,64 @@ func NewContext() (*RawContext, error) {
 	c := &RawContext{ctx: ctx}
 	runtime.SetFinalizer(c, (*RawContext).finalize)
 	return c, nil
+}
+
+// LoadModules builds a private context so that a failed batch can be discarded
+// without exposing parsed but uncompiled modules to any caller.
+func LoadModules(searchPaths, names []string, implementReferences bool) (*RawContext, error) {
+	// Keep the engine's operation-local diagnostics on one thread from the
+	// first deferred module load through compilation or cleanup.
+	defer pinToOSThread()()
+	options := C.uint32_t(C.LY_CTX_EXPLICIT_COMPILE)
+	if implementReferences {
+		options |= C.LY_CTX_REF_IMPLEMENTED
+	}
+	c, err := newContext(options)
+	if err != nil {
+		return nil, err
+	}
+	err = c.loadAndCompile(searchPaths, names)
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *RawContext) loadAndCompile(searchPaths, names []string) error {
+	for _, path := range searchPaths {
+		err := checkNul([]byte(path))
+		if err != nil {
+			return fmt.Errorf("set search path %q: %w", path, err)
+		}
+		err = c.SetSearchPath(path)
+		if err != nil {
+			return err
+		}
+	}
+	for _, name := range names {
+		err := checkNul([]byte(name))
+		if err != nil {
+			return fmt.Errorf("load module %q: %w", name, err)
+		}
+		err = c.LoadModule(name)
+		if err != nil {
+			return err
+		}
+	}
+
+	if rc := C.ly_ctx_compile(c.ctx); rc != C.LY_SUCCESS {
+		op := "compile modules"
+		if item := C.ly_err_first(c.ctx); item != nil && item.schema_path != nil {
+			op += " at " + C.GoString(item.schema_path)
+		}
+		return lyError(c.ctx, op, int(rc))
+	}
+	// A later LoadModule on the published context must again compile eagerly.
+	if rc := C.ly_ctx_unset_options(c.ctx, C.LY_CTX_EXPLICIT_COMPILE); rc != C.LY_SUCCESS {
+		return lyError(c.ctx, "restore automatic compilation", int(rc))
+	}
+	return nil
 }
 
 // SetSearchPath appends a directory to the module search path.
@@ -251,7 +314,7 @@ func (c *RawContext) SetSearchPath(path string) error {
 	return nil
 }
 
-// LoadModule loads a YANG module (all features) into the context. It fails
+// LoadModule implements a YANG module with its current feature settings. It fails
 // with ErrContextFrozen once the context has created a data tree.
 func (c *RawContext) LoadModule(name string) error {
 	defer pinToOSThread()()

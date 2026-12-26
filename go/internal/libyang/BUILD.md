@@ -24,6 +24,13 @@ It checks the two upstream calls before applying the change. Revisit this
 workaround when changing the pin. The vendored snapshot and the standalone
 yanglint oracle keep their original sources.
 
+The same private copy gives the augment/deviation preparation helper its own
+thread-local logging frame. Libyang 5.4.9 can otherwise leave a trailing
+`/` in the diagnostic paths of a later data parse on that thread, even when
+the parse uses another context. A failed batch may never reach compilation,
+so the frame is restored on every exit from the helper. A checksum on the
+upstream helper body requires review when it changes.
+
 The upstream build probes for XXHash. If found, the static engine uses
 the implementation in `xxhash.h` for the selected algorithm so the Go
 link does not need `-lxxhash`. The independent yanglint build retains
