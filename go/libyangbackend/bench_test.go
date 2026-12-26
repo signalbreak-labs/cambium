@@ -95,6 +95,7 @@ func BenchmarkConstraintOnEveryEntry(bm *testing.B) {
 		{"ancestor/state", "count(v/ancestor::m:*) = 2", "<st>", "</st>"},
 		{"ancestors/siblings", "count(*/ancestor::m:*) = 2", "", ""},
 		{"parent/siblings", "count(. | ..) = 2", "", ""},
+		{"children/siblings", "count(. | k | v) = 3", "", ""},
 	} {
 		bm.Run(bc.name, func(bm *testing.B) {
 			ctx := constraintContext(bm, "m", fmt.Sprintf(`module m {
@@ -126,6 +127,36 @@ func BenchmarkConstraintOnEveryEntry(bm *testing.B) {
 				if err := tree.Validate(cambium.ValidateMode{}); err != nil {
 					bm.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+// BenchmarkLeafrefPrefix resolves references to keys that start with the prefix
+// of an import, like a value with a module name.
+func BenchmarkLeafrefPrefix(bm *testing.B) {
+	const entries = 1000
+	for _, prefix := range []string{"id", "zz"} {
+		bm.Run(prefix, func(bm *testing.B) {
+			ctx := constraintContext(bm, "other", `module other {
+ yang-version 1.1; namespace "urn:other"; prefix o;
+ container c {list l {key k; leaf k {type string;}}}
+}`, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m; import other {prefix id;}
+ leaf-list ref {type leafref {path "/id:c/id:l/id:k";}}
+}`)
+			var list, refs strings.Builder
+			for i := range entries {
+				fmt.Fprintf(&list, "<l><k>%s:%05d</k></l>", prefix, i)
+				fmt.Fprintf(&refs, `<ref xmlns="urn:m">%s:%05d</ref>`, prefix, i)
+			}
+			doc := []byte(`<c xmlns="urn:other">` + list.String() + `</c>` + refs.String())
+			for bm.Loop() {
+				tree, err := ctx.Parse(cambium.FormatXML, cambium.ParseMode{Strict: true}, doc)
+				if err != nil {
+					bm.Fatal(err)
+				}
+				tree.Close()
 			}
 		})
 	}

@@ -82,20 +82,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `deref()` in the native backend returns an empty node set, not an error, if
   the target does not exist, as RFC 7950 requires. It returns the targets of a
   `leafref` in document order and finds the target of a `leafref` that is not
-  the first member of a union. It neither returns nor uses nodes that the
-  expression cannot access, such as state data in a constraint on
-  configuration.
+  the first member of a union, also in a `when`. It neither returns nor uses
+  nodes that the expression cannot access, such as state data in a constraint
+  on configuration.
 
 - `enum-value()` in the native backend also returns the number of an enum in a
-  union or behind a `leafref`. It returned `NaN`. A text node, as in
+  union or behind a `leafref`. It returned `NaN`. `bit-is-set()` accepts a
+  union that refers to another union. A text node, as in
   `deref(x/text())`, no longer counts as the leaf that contains it in
   `deref()`, `enum-value()` and `bit-is-set()`.
 
 - XPath in the native backend compares the values of two nodes as text, as
   XPath 1.0 requires, and no longer converts one to the type of the other. A
   `uint8` with the value `1` is not equal to a string `01` or a `decimal64`
-  `1.0`, but still equal to `'01'` written in the expression. Use `number()`
-  to compare such nodes as numbers.
+  `1.0`, but still equal to `'01'` written in the expression. The same holds
+  for `string()` of a node and for a predicate on a list key, where a node that
+  does not exist no longer matches an empty key. Use `number()` to compare such
+  nodes as numbers.
 
 - Native validation no longer rejects a valid `leafref` to an `identityref` or
   `instance-identifier` if the module imports another one with a prefix that is
