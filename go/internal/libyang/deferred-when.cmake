@@ -528,6 +528,13 @@ replace_range([=[
 ]=] [=[
     LY_CHECK_GOTO(rc = cam_start_search(search, ctx_scnode, set), cleanup);
 ]=])
+# A failed allocation leaves the set empty, which would be cast to an empty text.
+replace_once([=[
+    set_insert_node(trg, src->val.nodes[src_idx].node, src->val.nodes[src_idx].pos, src->val.nodes[src_idx].type, 0);
+]=] [=[
+    set_insert_node(trg, src->val.nodes[src_idx].node, src->val.nodes[src_idx].pos, src->val.nodes[src_idx].type, 0);
+    LY_CHECK_RET(!trg->used, LY_EMEM);
+]=])
 replace_once([=[
     ly_temp_log_options(prev_lo);
     lyxp_expr_free(exp2);
@@ -546,7 +553,10 @@ replace_once([=[
                 scnode = NULL;
             }
 ]=] [=[
-            r = eval_name_test_try_compile_predicates(exp, tok_idx, scnode, set, &search);
+            r = LY_ENOT;
+            if (!lyxp_check_token(NULL, exp, *tok_idx, LYXP_TOKEN_BRACK1) && cam_can_search(set, scnode)) {
+                r = eval_name_test_try_compile_predicates(exp, tok_idx, scnode, set, &search);
+            }
             LY_CHECK_ERR_GOTO(r == LY_EMEM, rc = r, cleanup);
             if (r == CAM_NO_ENTRY) {
                 lyxp_set_free_content(set);
@@ -1058,6 +1068,7 @@ struct cam_search {
     uint32_t count;
     uint32_t *hashes;       /* the hashes that a matching entry can have */
     uint32_t used;
+    uint32_t tries;         /* how many values were stored to get the hashes */
     ly_bool compare_all;    /* a matching entry can have another hash */
     LY_VALUE_FORMAT format; /* format of the literals */
     void *prefix_data;
@@ -1065,6 +1076,7 @@ struct cam_search {
 
 /* limits of a search, there is a hash for each combination of texts and types */
 #define CAM_MAX_HASHES 64
+#define CAM_MAX_TRIES 1024
 #define CAM_MAX_DEPTH 4
 
 static void
@@ -1356,6 +1368,7 @@ cam_add_hashes(struct cam_search *search, uint32_t u, uint32_t hash, const char 
     }
 
     /* a literal that is not valid is compared as it is */
+    LY_CHECK_RET(++search->tries > CAM_MAX_TRIES, LY_ENOT);
     type_plg = LYSC_GET_TYPE_PLG(type->plugin_ref);
     rc = type_plg->store(key->schema->module->ctx, type, text, strlen(text) * 8, 0,
             (key->kind == CAM_LITERAL) ? search->format : LY_VALUE_JSON,
@@ -1523,6 +1536,26 @@ cam_find_entries(const struct cam_search *search, const struct lysc_node *schema
     return LY_SUCCESS;
 }
 
+/* Whether a search for the values of a predicate finds all nodes that match. It
+ * does not see opaque ones. */
+static ly_bool
+cam_can_search(const struct lyxp_set *set, const struct lysc_node *schema)
+{
+    const struct lyd_node *node;
+    uint32_t i;
+
+    for (i = 0; i < set->used; ++i) {
+        if (set->val.nodes[i].type == LYXP_NODE_META) {
+            continue;
+        }
+        node = set->val.nodes[i].node ? lyd_child(set->val.nodes[i].node) : set->tree;
+        if (!lyd_find_sibling_opaq_next(node, schema->name, NULL)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /**
  * @brief Move context @p set to child nodes using hashes.]=])
 replace_once([=[
@@ -1556,11 +1589,9 @@ replace_once([=[
         ly_set_clean(&entries, NULL);
         if (search) {
             ret = cam_find_entries(search, scnode, siblings, &entries);
-        } else if (!lyd_find_sibling_val(siblings, scnode, NULL, 0, &sub)) {
-            ret = ly_set_add(&entries, sub, 1, NULL);
-        }
-        if (!ret && !entries.count && !lyd_find_sibling_opaq_next(siblings, scnode->name, &sub)) {
-            /* may still be an opaque node */
+        } else if (!lyd_find_sibling_val(siblings, scnode, NULL, 0, &sub) ||
+                !lyd_find_sibling_opaq_next(siblings, scnode->name, &sub)) {
+            /* may be an opaque node */
             ret = ly_set_add(&entries, sub, 1, NULL);
         }
         LY_CHECK_GOTO(ret, cleanup);

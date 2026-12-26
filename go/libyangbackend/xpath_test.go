@@ -735,6 +735,60 @@ func TestKeyLookupByText(t *testing.T) {
 	}
 }
 
+// Opaque parsing keeps an invalid entry as a node without a schema, which has to
+// match a predicate like any other entry.
+func TestSelectOpaqueEntries(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {
+  leaf-list s {type string;}
+  leaf-list n {type uint8;}
+  list l {key k; leaf k {type uint8;}}
+ }
+}`)
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Opaque: true, ParseOnly: true}, []byte(
+		`{"m:p":{"s":["2","3"],"n":[1,"bad"],"l":[{"k":1},{"k":"bad"}]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	for value, found := range map[string]bool{
+		"../m:s": false, "'2'": false, "2": false, "'1'": true, "1": true, "'bad'": true,
+	} {
+		var want []string
+		if found {
+			want = []string{"/m:p"}
+		}
+		checkSelect(t, tree, "/m:p[m:n[. = "+value+"]]", want)
+		checkSelect(t, tree, "/m:p[m:l[m:k = "+value+"]]", want)
+	}
+}
+
+// Trying each combination of these values would not end. There are 64 million for
+// the first three keys, and only then it turns out that no value is a number.
+func TestSelectManyKeyValues(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {
+  leaf-list s {type string;}
+  list l {key "a b c n"; leaf a {type string;} leaf b {type string;} leaf c {type string;} leaf n {type uint8;}}
+ }
+}`)
+	var values strings.Builder
+	for i := range 400 {
+		fmt.Fprintf(&values, "<s>v%d</s>", i)
+	}
+	for extra, want := range map[string][]string{"": nil, "<s>1</s>": {"/m:p/l[a='v1'][b='v2'][c='v3'][n='1']"}} {
+		tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(
+			`<p xmlns="urn:m">`+values.String()+extra+`<l><a>v1</a><b>v2</b><c>v3</c><n>1</n></l></p>`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkSelect(t, tree, "/m:p/m:l[m:a = ../m:s][m:b = ../m:s][m:c = ../m:s][m:n = ../m:s]", want)
+		tree.Close()
+	}
+}
+
 // The number 1 and the text "1" can both be the key of an entry. A reference
 // finds an entry whichever of the two it has.
 func TestKeyOfSeveralTypes(t *testing.T) {
