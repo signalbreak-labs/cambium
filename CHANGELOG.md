@@ -145,8 +145,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   value or children. A condition reads the final text of a union value, also
   if another condition removes the target of a `leafref` in the union, and is
   resolved again if necessary. The default case of a choice is added as soon as
-  a false condition removes the last node of another case, not with the next
-  validation. The condition of a choice, case or `uses` of state data sees
+  a false condition removes the last given node of another case, not with the
+  next validation, and the defaults of a choice in that case are removed. The condition of a choice, case or `uses` of state data sees
   state data. Conditions that wait on each other are rejected,
   including conditional siblings that select each other through `*` or
   `node()`. `enum-value()`, `bit-is-set()` and `deref()` no longer crash the

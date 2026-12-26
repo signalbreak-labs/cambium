@@ -315,8 +315,24 @@ cleanup:
     return rc;
 }
 
-/* Check the entries whose value has changed for duplicates. Then only the values that
- * are not known to be valid are left in the queues. */
+/* Whether validation can change the value of a leaf-list entry, or of a key. */
+static ly_bool
+cam_entry_can_change(const struct lyd_node *entry)
+{
+    const struct lyd_node *key;
+
+    if (entry->schema->nodetype == LYS_LEAFLIST) {
+        return cam_can_change(((const struct lysc_node_leaflist *)entry->schema)->type);
+    } else if (entry->schema->nodetype == LYS_LIST) {
+        for (key = lyd_child(entry); key && key->schema && lysc_is_key(key->schema); key = key->next) {
+            LY_CHECK_RET(cam_can_change(((const struct lysc_node_leaf *)key->schema)->type), 1);
+        }
+    }
+    return 0;
+}
+
+/* Check the new entries, and those whose value has changed, for duplicates. Then only
+ * the values that are not known to be valid are left in the queues. */
 static LY_ERR
 cam_finish_values(struct cam_values *values, struct ly_set *node_types, struct ly_set *meta_types, uint32_t val_opts)
 {
@@ -330,7 +346,7 @@ cam_finish_values(struct cam_values *values, struct ly_set *node_types, struct l
             continue;
         }
         node = lysc_is_key(node->schema) ? node->parent : node;
-        if (node && (node->flags & LYD_NEW) && (node->schema->nodetype & (LYS_LIST | LYS_LEAFLIST))) {
+        if (node && (node->flags & LYD_NEW) && cam_entry_can_change(node)) {
             r = lyd_validate_duplicates(lyd_first_sibling(node), node, val_opts);
             node->flags &= ~LYD_NEW;
             LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
@@ -390,37 +406,52 @@ cam_when_state(const struct ly_set *node_when, const struct ly_set *node_types, 
     return state;
 }
 
-/* Whether nothing is left of a choice after a node of this schema was removed, and
- * another case is the default one. */
+/* Whether a node of this schema is in a case that none of the given siblings
+ * belongs to. The default case of a choice needs none, but the one around it does. */
 static ly_bool
-cam_left_case(const struct lysc_node *schema, const struct lyd_node *siblings)
+cam_case_ended(const struct lysc_node *schema, const struct lyd_node *siblings)
 {
-    const struct lysc_node *scase;
+    const struct lyd_node *iter = NULL;
+    const struct lysc_node *scase, *last = NULL;
     const struct lysc_node_choice *choice;
 
     for (scase = schema->parent; scase && (scase->nodetype == LYS_CASE); scase = choice->parent) {
         choice = (const struct lysc_node_choice *)scase->parent;
-        if (lys_getnext_data(NULL, siblings, NULL, &choice->node, NULL)) {
-            return 0;
-        } else if (choice->dflt && (&choice->dflt->node != scase)) {
-            return 1;
+        if (!choice->dflt || (&choice->dflt->node != scase)) {
+            do {
+                iter = lys_getnext_data(iter, siblings, &last, scase, NULL);
+            } while (iter && (iter->flags & LYD_DEFAULT));
+            return iter ? 0 : 1;
         }
     }
     return 0;
 }
 
-/* Remove the hidden nodes, and what is below them from the queues before. If this
- * leaves a choice without data, add its default case, which can have conditions. */
-static LY_ERR
-cam_remove_hidden(struct lyd_node **tree, const struct lys_module *mod, struct ly_set *node_when,
-        struct ly_set *node_types, struct ly_set *meta_types, uint32_t val_opts, struct lyd_node **diff, ly_bool *added)
+/* Whether removing a node of this schema has ended its case, or the case of a
+ * container that has no given node any more. */
+static ly_bool
+cam_ends_case(const struct lysc_node *schema, const struct lyd_node *parent, const struct lyd_node *tree)
 {
-    LY_ERR rc = LY_SUCCESS;
+    while (!cam_case_ended(schema, parent ? lyd_child(parent) : tree)) {
+        if (!parent || !parent->schema || !(parent->flags & LYD_DEFAULT)) {
+            return 0;
+        }
+        schema = parent->schema;
+        parent = parent->parent;
+    }
+    return 1;
+}
+
+/* Remove the hidden nodes, and what is below them from the queues before. Return
+ * whether this ends a case of a choice. */
+static ly_bool
+cam_remove_hidden(struct lyd_node **tree, const struct lys_module *mod, struct ly_set *node_when,
+        struct ly_set *node_types, struct ly_set *meta_types, struct lyd_node **diff)
+{
     struct lyd_node *node, *parent;
     const struct lysc_node *schema;
-    const struct lys_module *owner;
-    struct ly_ht *getnext_ht = NULL;
-    uint32_t i, j, used, options;
+    uint32_t i, used;
+    ly_bool ends = 0;
 
     for (i = used = 0; node_types && (i < node_types->count); ++i) {
         if (!cam_is_hidden(node_types->dnodes[i])) {
@@ -452,39 +483,22 @@ cam_remove_hidden(struct lyd_node **tree, const struct lys_module *mod, struct l
         }
         schema = node->schema;
         parent = node->parent;
-        owner = lyd_owner_module(node);
         node_when->objs[i - 1] = NULL;
         cam_restore_when(node);
         lyd_validate_autodel_node_del(tree, node, mod, 1, NULL, NULL, NULL, diff);
-
-        if (cam_left_case(schema, parent ? lyd_child(parent) : *tree)) {
-            if (!getnext_ht) {
-                LY_CHECK_GOTO(rc = lyd_val_getnext_ht_new(&getnext_ht), cleanup);
-            }
-            options = (val_opts & LYD_VALIDATE_NO_STATE) ? LYD_IMPLICIT_NO_STATE : 0;
-            options |= (val_opts & LYD_VALIDATE_NO_DEFAULTS) ? LYD_IMPLICIT_NO_DEFAULTS : 0;
-            options |= (schema->flags & LYS_IS_OUTPUT) ? LYD_IMPLICIT_OUTPUT : 0;
-            used = node_when->count;
-            LY_CHECK_GOTO(rc = lyd_new_implicit_r(parent, parent ? lyd_node_child_p(parent) : tree, NULL,
-                    parent ? NULL : owner, node_when, node_types, NULL, options, getnext_ht, diff), cleanup);
-            for (j = used; j < node_when->count; ++j) {
-                node_when->dnodes[j]->flags |= CAM_PREVIOUS_WHEN;
-            }
-            *added = 1;
-        }
+        ends |= cam_ends_case(schema, parent, *tree);
     }
-
-cleanup:
-    lyd_val_getnext_ht_free(getnext_ht);
-    return rc;
+    return ends;
 }
 
 /* Resolve all conditions. If the data has @p failed before, do not report the
  * ones that depend on each other in a circle, which the schema compiler does not
- * always find. */
+ * always find. If this ends a case of a choice, set @p again and keep the queued
+ * nodes as they were, because their conditions can depend on the default case. */
 static LY_ERR
 cam_resolve_when(struct lyd_node **tree, const struct lys_module *mod, struct ly_set *node_when, uint32_t when_xp_opts,
-        struct ly_set *node_types, struct ly_set *meta_types, uint32_t val_opts, ly_bool failed, struct lyd_node **diff)
+        struct ly_set *node_types, struct ly_set *meta_types, uint32_t val_opts, ly_bool failed, struct lyd_node **diff,
+        ly_bool *again)
 {
     LY_ERR r, rc = LY_SUCCESS;
     const struct ly_set *hidden = (when_xp_opts & LYXP_IGNORE_WHEN) ? node_when : NULL;
@@ -492,17 +506,14 @@ cam_resolve_when(struct lyd_node **tree, const struct lys_module *mod, struct ly
     struct lyd_node *node;
     struct cam_values values = {.nodes = node_types, .meta = meta_types};
     uint64_t state, before, saved;
-    uint32_t i, pending, round, save;
-    ly_bool added;
+    uint32_t i, pending, round = 0, save = 1;
+    ly_bool ends;
 
     for (i = 0; i < node_when->count; ++i) {
         node = node_when->dnodes[i];
         node->flags |= (node->flags & LYD_WHEN_TRUE) ? CAM_PREVIOUS_WHEN : 0;
     }
 
-repeat:
-    round = 0;
-    save = 1;
     unresolved = NULL;
     state = saved = cam_when_state(hidden, node_types, meta_types);
     while (1) {
@@ -545,12 +556,15 @@ repeat:
 
     if (!unresolved || failed || rc || (val_opts & LYD_VALIDATE_OPERATIONAL)) {
         unresolved = NULL;
-        added = 0;
-        r = cam_remove_hidden(tree, mod, node_when, node_types, meta_types, val_opts, diff, &added);
-        LY_CHECK_ERR_GOTO(r, rc = r, cleanup);
-        if (added) {
-            values.known = 0;
-            goto repeat;
+        ends = cam_remove_hidden(tree, mod, node_when, node_types, meta_types, diff);
+        if (ends && again && !rc && !failed) {
+            for (i = 0; i < node_when->count; ++i) {
+                if ((node = node_when->dnodes[i])) {
+                    node->flags &= ~LYD_WHEN_TRUE;
+                }
+            }
+            *again = 1;
+            goto cleanup;
         }
         if (pending) {
             r = cam_resolve_pending(*tree, node_when, val_opts, when_xp_opts, 1, &pending);
@@ -582,7 +596,8 @@ replace_range([=[
     if (node_types && node_types->count) {
         /* finish incompletely validated terminal values (traverse from the end for efficient set removal) */
 ]=] [=[
-        r = cam_resolve_when(tree, mod, node_when, when_xp_opts, node_types, meta_types, val_opts, rc ? 1 : 0, diff);
+        r = cam_resolve_when(tree, mod, node_when, when_xp_opts, node_types, meta_types, val_opts, rc ? 1 : 0, diff,
+                NULL);
         LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
 ]=])
 replace_once([=[
@@ -601,6 +616,30 @@ replace_once([=[
     ly_bool changed;
 
     if (ext_val && ext_val->count) {
+]=])
+
+# The default nodes of a nested choice stayed when the case around it had ended.
+replace_range([=[
+    const struct lysc_node *schema;
+    struct lysc_node_choice *choic;
+    struct lyd_node *iter = NULL;
+]=] [=[
+        /* there are only default nodes of the case meaning it does not exist and neither should any default nodes
+]=] [=[
+    ly_bool node_autodel = 0;
+
+    assert((*node)->flags & LYD_DEFAULT);
+
+    if (cam_case_ended((*node)->schema, *first)) {
+]=])
+
+# Whether an entry is a duplicate depends on the final type of a union value.
+replace_once([=[
+        if (node->flags & LYD_NEW) {
+            /* then check new node instance duplicities */
+]=] [=[
+        if ((node->flags & LYD_NEW) && !cam_entry_can_change(node)) {
+            /* then check new node instance duplicities */
 ]=])
 
 # Data from an extension, such as a mounted schema, ends the walk of the whole
@@ -630,6 +669,26 @@ replace_once([=[
     assert(!node_when_p && !node_types_p && !meta_types_p && !ext_val_p);
 ]=])
 replace_once([=[
+    struct ly_ht *getnext_ht = NULL;
+
+    assert(tree && ctx);
+]=] [=[
+    struct ly_ht *getnext_ht = NULL;
+    ly_bool again;
+
+    assert(tree && ctx);
+]=])
+replace_once([=[
+    next = *tree;
+    while (1) {
+        if (val_opts & LYD_VALIDATE_PRESENT) {
+]=] [=[
+repeat:
+    next = *tree;
+    while (1) {
+        if (val_opts & LYD_VALIDATE_PRESENT) {
+]=])
+replace_once([=[
         /* finish incompletely validated terminal values/attributes and when conditions */
         r = lyd_validate_unres(first2, mod, LYD_TYPE_DATA_YANG, node_when_p, 0, node_types_p, meta_types_p,
                 ext_val_p, val_opts, diff);
@@ -648,8 +707,18 @@ replace_once([=[
     if (*tree) {
         *tree = lyd_first_sibling(*tree);
     }
-    r = cam_resolve_when(tree, NULL, &node_when, 0, &node_types, &meta_types, val_opts, rc ? 1 : 0, diff);
+    again = 0;
+    r = cam_resolve_when(tree, NULL, &node_when, 0, &node_types, &meta_types, val_opts, rc ? 1 : 0, diff, &again);
     LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+    if (again) {
+        /* add the default case, and remove other defaults, as for new data */
+        ly_set_clean(&node_types, NULL);
+        ly_set_clean(&meta_types, NULL);
+        ly_set_clean(&mod_set, NULL);
+        ly_set_clean(&getnext_ht_set, lyd_val_getnext_ht_set_free);
+        i = 0;
+        goto repeat;
+    }
     r = lyd_validate_unres(tree, NULL, LYD_TYPE_DATA_YANG, NULL, 0, &node_types, &meta_types, NULL, val_opts, diff);
     LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
 ]=])

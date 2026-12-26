@@ -215,7 +215,7 @@ func TestPathsOfUnionKeys(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer tree.Close()
+		t.Cleanup(tree.Close)
 		for _, text := range []string{"+1", "1", "01", "+2", "2"} {
 			if _, err := tree.NewPath(fmt.Sprintf(tc.entry, text), nil, b.NewPathOpts{Update: true}); err != nil {
 				t.Fatal(err)
@@ -245,6 +245,7 @@ func TestDuplicatesOfFinalTypes(t *testing.T) {
 		{"reference", leafList + `leaf-list r {type leafref {path "../l";}}`, "<l>+1</l><r>+1</r><r>1</r>", "error: Duplicate instance"},
 		{"defaults", `leaf-list l {type ` + changingUnion + ` default "+1"; default "1";}`, "", "error: Duplicate instance"},
 		{"with a condition", list + `leaf x {type string; default x; when "count(../l) = 2";}`, "<l><k>+1</k></l><l><k>1</k></l>", "error: Duplicate instance"},
+		{"equal as another type only", `leaf n {type uint8;} leaf-list l {type union {type leafref {path "../n";} type string;}}`, "<l>+1</l><l>1</l>", "<l>+1</l><l>1</l>"},
 		{"state data", `leaf-list l {config false; type ` + changingUnion + `}`, "<l>+1</l><l>1</l>", "<l>1</l><l>1</l>"},
 	} {
 		t.Run(tc.name, func(t *testing.T) { checkValidation(t, unionContext(t, tc.nodes), b.FormatXML, tc.data, tc.want) })
@@ -268,7 +269,7 @@ func TestSortedListAfterTypeChange(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer tree.Close()
+		t.Cleanup(tree.Close)
 		entry, value := "/m:c/l[k='%d']", (*string)(nil)
 		if strings.HasPrefix(nodes, "leaf-list") {
 			entry = "/m:c/l[.='%d']"
@@ -305,33 +306,73 @@ func TestSortedListAfterTypeChange(t *testing.T) {
 	}
 }
 
-// The default case is in use as soon as validation removes the last node of
-// another one.
+// The default case is in use as soon as validation removes the last given node of
+// another one, also if that case has defaults or the node is in a container.
 func TestDefaultCaseAfterRemovedNode(t *testing.T) {
 	const nodes = `leaf mode {type string;}
  choice ch {
   default a;
   case a {leaf x {type string; default x;} container p {leaf y {type string; default y; when "../../mode = 'off'";} leaf z {type string; default z; when "../../mode = 'on'";}}}
-  case b {leaf other {type string; when "../mode = 'on'";}}
+  case b {leaf other {type string; when "../mode = 'on'";} leaf more {type string; default m;}}
+  case c {container q {leaf other {type string; when "../../mode = 'on'";} leaf more {type string; default m;}}}
+  case h {leaf other2 {type string; when "../mode = 'on'";} choice in2 {default k; case k {leaf k {type string; default k;}}}}
+  case d {choice in {default e; case e {leaf e {type string; default e;}} case f {leaf f {type string; when "../mode = 'on'";} leaf g {type string; default g;}}}}
  }`
-	for _, must := range []string{"", `must "other or x";`} {
-		ctx := unionContext(t, nodes+must)
-		tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(`<c xmlns="urn:m"><mode>on</mode><other>b</other></c>`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tree.Close()
-		if _, err := tree.SetValue("/m:c/mode", "off"); err != nil {
-			t.Fatal(err)
-		}
-		for range 2 {
-			if err := tree.Validate(b.ValidateMode{}); err != nil {
-				t.Fatalf("%v %+v", err, diagnosticsOf(err))
+	const off = "<mode>off</mode><x>x</x><p><y>y</y></p>"
+	for _, tc := range []struct{ name, nodes, data, on, want string }{
+		{"leaf", "", "<other>b</other>", "<other>b</other><more>m</more>", off},
+		{"constraint", `must "other or x";`, "<other>b</other>", "<other>b</other><more>m</more>", off},
+		{"container", "", "<q><other>b</other></q>", "<q><other>b</other><more>m</more></q>", off},
+		{"nested choice", "", "<f>f</f>", "<f>f</f><g>g</g>", off},
+		{"default of a nested choice", "", "<other2>b</other2>", "<other2>b</other2><k>k</k>", off},
+		{"another given node", "", "<other>b</other><more>b</more>", "<other>b</other><more>b</more>", "<mode>off</mode><more>b</more>"},
+		{"condition on the default case", `leaf w {type string; when "not(../x)";}`, "<other>b</other><w>w</w>", "<other>b</other><more>m</more><w>w</w>", off},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := unionContext(t, nodes+tc.nodes)
+			tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(`<c xmlns="urn:m"><mode>on</mode>`+tc.data+`</c>`))
+			if err != nil {
+				t.Fatal(err)
 			}
-			if got, want := dataWithDefaults(t, tree, b.FormatXML), `<c xmlns="urn:m"><mode>off</mode><x>x</x><p><y>y</y></p></c>`; got != want {
+			defer tree.Close()
+			if got, want := dataWithDefaults(t, tree, b.FormatXML), `<c xmlns="urn:m"><mode>on</mode>`+tc.on+`</c>`; got != want {
 				t.Errorf("got %s, want %s", got, want)
 			}
-		}
+			if _, err := tree.SetValue("/m:c/mode", "off"); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := tree.Validate(b.ValidateMode{}); err != nil {
+					t.Fatalf("%v %+v", err, diagnosticsOf(err))
+				}
+				if got, want := dataWithDefaults(t, tree, b.FormatXML), `<c xmlns="urn:m">`+tc.want+`</c>`; got != want {
+					t.Errorf("got %s, want %s", got, want)
+				}
+			}
+		})
+	}
+}
+
+// A new node whose condition becomes false because the default case is added is an
+// error. Only a node that was valid before can be removed.
+func TestNewNodeWithoutDefaultCase(t *testing.T) {
+	ctx := unionContext(t, `leaf mode {type string;}
+ choice ch {default a; case a {leaf x {type string; default x;}} case b {leaf other {type string; when "../mode = 'on'";}}}
+ leaf w {type string; when "not(../x)";}`)
+	tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(`<c xmlns="urn:m"><mode>on</mode><other>b</other></c>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	value := "w"
+	if _, err := tree.NewPath("/m:c/w", &value, b.NewPathOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tree.SetValue("/m:c/mode", "off"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tree.Validate(b.ValidateMode{}); err == nil || !strings.Contains(fmt.Sprintf("%v %+v", err, diagnosticsOf(err)), "not satisfied") {
+		t.Errorf("got %v as %s", err, dataWithDefaults(t, tree, b.FormatXML))
 	}
 }
 
@@ -379,7 +420,7 @@ func TestTypesAfterLYB(t *testing.T) {
  leaf r {type union {type leafref {path "../u";} type string;}}`)
 	throughLYB := func(tree *b.DataTree) *b.DataTree {
 		t.Helper()
-		defer tree.Close()
+		t.Cleanup(tree.Close)
 		data, err := tree.Serialize(b.FormatLYB, b.SerializeFlags{Siblings: true})
 		if err != nil {
 			t.Fatal(err)
