@@ -73,7 +73,7 @@ func stringPatternMatchesDefault(pattern Pattern, value string) (bool, error) {
 func (m *moduleData) patterns(st *yangparse.Statement) (enforced, unenforced []Pattern, err error) {
 	for _, p := range direct(st, "pattern") {
 		compiled := true
-		if err := validateYANGPatternSyntax(p.Argument); err != nil {
+		if err := m.validatePatternSyntax(p.Argument); err != nil {
 			if m.ctx == nil || m.ctx.validationMode != ValidationVendorCompatible {
 				if _, ok := errors.AsType[*yangpattern.ConfigurationError](err); ok {
 					return nil, nil, fmt.Errorf("invalid pattern %q at %s: %w", p.Argument, p.Location(), err)
@@ -134,7 +134,17 @@ func (m *moduleData) patterns(st *yangparse.Statement) (enforced, unenforced []P
 	return enforced, unenforced, nil
 }
 
-func validateYANGPatternSyntax(pattern string) error {
+func (m *moduleData) validatePatternSyntax(pattern string) error {
+	var valid map[string]bool
+	if m.ctx != nil {
+		valid = m.ctx.build.validPatterns
+	}
+	if valid[pattern] {
+		return nil
+	}
 	_, err := yangpattern.Compile(pattern)
+	if err == nil && valid != nil {
+		valid[pattern] = true
+	}
 	return err
 }
