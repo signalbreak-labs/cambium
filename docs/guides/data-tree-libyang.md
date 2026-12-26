@@ -349,6 +349,66 @@ if err := tree.AddDefaults(cambium.ImplicitOpts{}); err != nil {
 }
 ```
 
+## Comparing selected instances
+
+Use `Slice` to compare the same part of two trees. For example, to ignore
+changes to other OpenConfig NTP servers, select one server from both trees.
+
+```go
+paths := []string{"/openconfig-system:system/ntp/servers/server[address='192.0.2.10']"}
+left, err := current.Slice(paths)
+if err != nil {
+    return err
+}
+defer left.Close()
+right, err := desired.Slice(paths)
+if err != nil {
+    return err
+}
+defer right.Close()
+// This example expects a server in the desired configuration.
+if !right.Exists(paths[0]) {
+    return fmt.Errorf("no desired server matches %s", paths[0])
+}
+diff, err := left.Diff(right, cambium.DiffOpts{})
+if err != nil {
+    return err
+}
+defer diff.Close()
+```
+
+Each selection includes the subtree, ancestors and ancestor list keys.
+Overlapping selections appear once, in source order. Copies retain metadata
+and the selected subtrees' default flags. A non-presence container copied
+only to connect selections derives its default flag from the retained
+children. Changing a slice leaves the source alone.
+
+**Use the diff for comparison only.** If a selected instance is absent
+on one side, a deletion can refer to an ancestor container or list entry
+that still exists in the source. Applying that diff to the original tree
+could delete unrelated entries.
+
+Validate both full inputs before relying on an empty diff. A parse-only
+tree can contain duplicate keys, and a path lookup can return just one
+of those entries. A mistyped key can also select nothing on either side.
+For admission, build and validate the full candidate separately.
+
+Predicates use the first matching union member. For a key declared as
+`uint16` followed by `string`, `[id='1']` selects the JSON number `1`
+and misses the JSON string `"1"`, even on validated inputs. The same
+rule applies to leaf-list values. Check that expected instances exist
+in each slice. To compare an ambiguous key, select its parent and
+inspect the typed values.
+
+Use absolute paths with module names and quoted equality predicates for
+every key at each list step. Use `[.='value']` on configuration leaf-lists.
+Select the parent to include a keyless list or state leaf-list. Select
+`anydata` and `anyxml` as whole nodes. Paths into their contents return
+an error even when the inner names match top-level schema nodes. A missing
+instance contributes nothing. A malformed path, unknown schema node or
+invalid key type returns `CAMBIUM_E0006` even on an empty tree. Passing
+`nil` selects nothing. The path `/` selects the whole tree.
+
 ## Ordered-by user lists (invariant I1)
 
 `ordered-by user` lists and leaf-lists carry caller insertion order as

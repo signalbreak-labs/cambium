@@ -1387,6 +1387,17 @@ Backend/data-tier fixtures where both sides have a comparable backend.
   position, so a freshly built tree already serializes in declaration order. `select()` returns
   document order (I5). `set_value` reports changed-vs-same for idempotency/diff. **Reordering stays
   exclusively on the ordered-by-user handle** (§D); the CRUD layer never reorders.
+  The native Go backend's `DataTree.Slice(paths)` copies the union of exact
+  instance subtrees and their ancestor chains, including ancestor keys, into
+  an independent tree. Preserve source order, metadata and selected subtree
+  default flags. Derive a connecting non-presence container's default flag
+  from its retained children. Each list step requires all key predicates.
+  A configuration leaf-list requires a value predicate. Union predicates
+  use the first matching member. Select `anydata` and `anyxml` as whole
+  nodes only. Missing instances contribute nothing. Invalid
+  paths return `CAMBIUM_E0006`, including on empty trees. An empty selection
+  yields an empty tree and `/` selects all data. Slicing does not validate
+  the result or add defaults.
 - **D · Ordered nodes (Backend/data tier).** `UserOrdered`/`UserOrderedLeafList` are **positional-only**
   — `insert_first/last/before/after`, `move_before/after`, plus a read side (`len`/`get`/`iter`/
   `find_by_key`/`remove`). There is **no** order-agnostic setter. They are reachable only for an
