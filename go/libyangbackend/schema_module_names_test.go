@@ -40,6 +40,13 @@ func TestModuleNames(t *testing.T) {
 	if ctx.forest != nil {
 		t.Fatal("ModuleNames built the schema forest")
 	}
+	fields, err := ctx.SchemaShape("/names-reader:text", 1)
+	if err != nil || len(fields) != 1 || fields[0].Name != "text" {
+		t.Fatalf("SchemaShape: %+v, %v", fields, err)
+	}
+	if ctx.forest != nil {
+		t.Fatal("SchemaShape built the schema forest")
+	}
 	var want []string
 	for _, m := range ctx.Modules() {
 		want = append(want, m.Name())
