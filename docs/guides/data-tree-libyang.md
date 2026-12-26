@@ -210,10 +210,14 @@ fields and standard error as sensitive when logging or forwarding them.
 
 An empty tree from `NewData()` can pass validation. For example, with
 `ValidateMode{NoState: true}`, a schema with only optional configuration
-leaves permits an empty tree. A mandatory top-level configuration leaf must
-still be present. If your application requires a nonempty tree, call
-`tree.RootNodes()` before validation, handle its error, and check the
-result with `IsEmpty()`. Validation can add defaults.
+leaves permits an empty tree. In that mode, a mandatory top-level
+configuration leaf must still be present. Adding `Present: true` limits
+validation to modules with data, so an empty tree passes even in that case.
+
+If your application requires a nonempty tree, check for roots before
+validation can add defaults. Call `tree.RootNodes()`, handle its error,
+and check the result with `IsEmpty()`. When parsing and validating in a
+single call, defaults may already be present in the returned tree.
 
 To validate an already parsed or edited tree, use `Validate`. It runs full
 RFC 7950 semantic validation. Use `errors.As` to recover a `*ValidationErrors`
