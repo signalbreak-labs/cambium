@@ -306,6 +306,28 @@ func BenchmarkSelectValue(bm *testing.B) {
 	}
 }
 
+// BenchmarkSelectSubstring needs only the first character of long values.
+func BenchmarkSelectSubstring(bm *testing.B) {
+	ctx := constraintContext(bm, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ list l {key k; leaf k {type string;} leaf v {type string;}}
+}`)
+	var doc strings.Builder
+	for i := range 500 {
+		fmt.Fprintf(&doc, `<l xmlns="urn:m"><k>%d</k><v>%s</v></l>`, i, strings.Repeat("x", 16<<10))
+	}
+	tree, err := ctx.Parse(cambium.FormatXML, cambium.ParseMode{Strict: true}, []byte(doc.String()))
+	if err != nil {
+		bm.Fatal(err)
+	}
+	defer tree.Close()
+	for bm.Loop() {
+		if set, err := tree.Select("/m:l[substring(m:v, 1, 1) = 'x']"); err != nil || set.Len() != 500 {
+			bm.Fatal(set.Len(), err)
+		}
+	}
+}
+
 // BenchmarkSelectRepeatedValue finds all the entries of a leaf-list that has one
 // value many times. They have the same hash.
 func BenchmarkSelectRepeatedValue(bm *testing.B) {
@@ -321,6 +343,29 @@ func BenchmarkSelectRepeatedValue(bm *testing.B) {
 	defer tree.Close()
 	for bm.Loop() {
 		if set, err := tree.Select("/m:p[count(m:x[. = '1']) = 8000]"); err != nil || set.Len() != 1 {
+			bm.Fatal(set.Len(), err)
+		}
+	}
+}
+
+// BenchmarkSelectOrderOfTexts compares two leaf-lists whose texts are no numbers.
+// No pair can match, so one value of the second leaf-list is enough.
+func BenchmarkSelectOrderOfTexts(bm *testing.B) {
+	ctx := constraintContext(bm, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {leaf-list s {type string;} leaf-list t {type string;}}
+}`)
+	var doc strings.Builder
+	for i := range 1000 {
+		fmt.Fprintf(&doc, "<s>v%d</s><t>v%[1]d</t>", i)
+	}
+	tree, err := ctx.Parse(cambium.FormatXML, cambium.ParseMode{Strict: true}, []byte(`<p xmlns="urn:m">`+doc.String()+`</p>`))
+	if err != nil {
+		bm.Fatal(err)
+	}
+	defer tree.Close()
+	for bm.Loop() {
+		if set, err := tree.Select("/m:p[m:s > m:t]"); err != nil || set.Len() != 0 {
 			bm.Fatal(set.Len(), err)
 		}
 	}

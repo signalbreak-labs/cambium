@@ -989,6 +989,7 @@ file(READ "${header}" source)
 replace_once("    enum lyxp_node_type root_type;          /**< Type of root node. */"
              "    const struct lysc_when *when;           /**< Condition being evaluated, if any. */
     const struct lyd_node *when_node;       /**< Context node of the condition. */
+    ly_bool when_wait;                      /**< The condition waits for the ones of the nodes that it reads. */
     ly_bool node_text;                      /**< Literals are the text of a node, not to be converted. */
     struct cam_operand *operand;            /**< Operand in a predicate that has one value. */
     enum lyxp_node_type root_type;          /**< Type of root node. */")
@@ -1047,6 +1048,9 @@ LY_ERR cam_adopt_keys(struct ly_path *path, const struct lyd_node *node, const s
 /* Whether the node or an ancestor is hidden. */
 ly_bool cam_is_hidden(const struct lyd_node *node);
 ly_bool cam_is_gone(const struct lyd_node *node);")
+# XPath numbers have the precision of a double. More makes other results.
+replace_once("        long double num;                /**< Object of the floating-point number. */"
+             "        double num;                     /**< Object of the floating-point number. */")
 file(WRITE "${header}" "${source}")
 
 # For //name, the initial child expansion is only a traversal frontier.
@@ -1065,6 +1069,7 @@ replace_once("    new->cur_node = set->cur_node;"
              "    new->cur_node = set->cur_node;
     new->when = set->when;
     new->when_node = set->when_node;
+    new->when_wait = set->when_wait;
     new->node_text = set->node_text;
     new->operand = set->operand;")
 replace_once("LY_ERR
@@ -1087,6 +1092,7 @@ replace_once("    set->cur_node = cur_node;"
              "    set->cur_node = cur_node;
     set->when = caller ? caller->when : when;
     set->when_node = caller ? caller->when_node : cur_node;
+    set->when_wait = caller ? caller->when_wait : (when && !(options & LYXP_IGNORE_WHEN));
     set->node_text = (options & CAM_NODE_TEXT) || (caller && caller->node_text);
     options &= ~CAM_NODE_TEXT;")
 replace_once("            set_fill_string(set, &exp->expr[exp->tok_pos[*tok_idx] + 1], exp->tok_len[*tok_idx] - 2);
@@ -4242,6 +4248,464 @@ replace_once("(axis == LYXP_AXIS_CHILD) && !all_desc &&
             (set->type == LYXP_SET_NODE_SET)) {"
              "(axis == LYXP_AXIS_CHILD) && !all_desc &&
             (set->type == LYXP_SET_NODE_SET) && !(options & CAM_CHECK_PARENTS)) {")
+
+# The value of an element includes the nodes below it. Wait for the ones that have
+# text and whose condition is still open. Nodes without text add nothing, not even
+# the white space around it. Conditions inside anydata and mounted data are not
+# resolved together with the rest, so there is nothing to wait for.
+replace_once([=[
+static LY_ERR
+cast_string_recursive(const struct lyd_node *node, struct lyxp_set *set, uint32_t indent, char **str, uint32_t *used,
+]=] [=[
+static const struct lyd_node *
+cam_validated_in(const struct lyd_node *node)
+{
+    if (!node) {
+        /* the document root, which is the context of a condition on a top-level uses */
+        return NULL;
+    }
+    while (node->parent && !(node->flags & LYD_EXT) &&
+            !(node->parent->schema && (node->parent->schema->nodetype & LYD_NODE_ANY))) {
+        node = node->parent;
+    }
+    return node->parent;
+}
+
+/* Whether a node or a node below it has text that the expression can access. */
+static ly_bool
+cam_has_text(const struct lyd_node *node, const struct lyxp_set *set)
+{
+    const struct lyd_node *child;
+    const char *value;
+
+    if (cam_when_hides(set, node) ||
+            ((set->root_type == LYXP_NODE_ROOT_CONFIG) && node->schema && (node->schema->flags & LYS_CONFIG_R))) {
+        return 0;
+    } else if (node->schema && (node->schema->nodetype & LYD_NODE_ANY)) {
+        value = ((const struct lyd_node_any *)node)->value;
+        return ((const struct lyd_node_any *)node)->child || (value && value[0]);
+    } else if (node->schema ? (node->schema->nodetype & LYD_NODE_TERM) : !lyd_child(node)) {
+        value = lyd_get_value(node);
+        return !value || value[0];
+    }
+    LY_LIST_FOR(lyd_child(node), child) {
+        if (cam_has_text(child, set)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static LY_ERR
+cast_string_recursive(const struct lyd_node *node, struct lyxp_set *set, uint32_t indent, char **str, uint32_t *used,
+]=])
+replace_once([=[
+    if (node && cam_when_hides(set, node)) {
+        return LY_SUCCESS;
+    }
+]=] [=[
+    if (node && !cam_has_text(node, set)) {
+        return LY_SUCCESS;
+    }
+    if (set->when_wait && node && (node != set->when_node) && node->schema && lysc_has_when(node->schema) &&
+            !(node->flags & LYD_WHEN_TRUE) && (cam_validated_in(node) == cam_validated_in(set->when_node))) {
+        return LY_EINCOMPLETE;
+    }
+]=])
+
+# A string has the digits that identify a number, not one decimal. Text is only
+# a number if XPath can write it, which leaves out "1e3", "+1" and "inf".
+# Rounding used a cast to an integer, which goes toward zero.
+replace_range([=[
+static long double
+cast_string_to_number(const char *str)
+]=]
+              [=[
+/**
+ * @brief Callback for checking value equality.
+]=] [=[
+static double
+cast_string_to_number(const char *str)
+{
+    static const char *digits = "0123456789", *space = " \t\r\n";
+    const char *end;
+    size_t whole, fraction = 0;
+
+    str += strspn(str, space);
+    end = (*str == '-') ? str + 1 : str;
+    whole = strspn(end, digits);
+    end += whole;
+    if (*end == '.') {
+        fraction = strspn(end + 1, digits);
+        end += fraction + 1;
+    }
+    if ((!whole && !fraction) || end[strspn(end, space)]) {
+        return NAN;
+    }
+    return strtod(str, NULL);
+}
+
+/* The shortest decimal that reads back as the same number. */
+static LY_ERR
+cam_number_to_string(const struct lyxp_set *set, char **str)
+{
+    double num = set->val.num;
+    int decimals;
+    char *digit;
+
+    for (decimals = 0; ; ++decimals) {
+        if (asprintf(str, "%.*f", decimals, num) == -1) {
+            LOGMEM_RET(set->ctx);
+        }
+        if (strtod(*str, NULL) == num) {
+            return LY_SUCCESS;
+        }
+
+        /* The nearest decimal can be on the side where the next number is
+         * closer. Try the one after it, too. */
+        digit = *str + strlen(*str) - 1;
+        while ((digit > *str) && ((*digit == '9') || (*digit == '.'))) {
+            if (*digit == '9') {
+                *digit = '0';
+            }
+            --digit;
+        }
+        if ((*digit >= '0') && (*digit < '9')) {
+            ++(*digit);
+            if (strtod(*str, NULL) == num) {
+                return LY_SUCCESS;
+            }
+        }
+        free(*str);
+    }
+}
+
+]=])
+replace_once([=[
+            } else if ((long long)set->val.num == set->val.num) {
+                if (asprintf(&str, "%lld", (long long)set->val.num) == -1) {
+                    LOGMEM_RET(set->ctx);
+                }
+                set->val.str = str;
+            } else {
+                if (asprintf(&str, "%03.1Lf", set->val.num) == -1) {
+                    LOGMEM_RET(set->ctx);
+                }
+                set->val.str = str;
+            }
+]=] [=[
+            } else {
+                LY_CHECK_RET(cam_number_to_string(set, &str));
+                set->val.str = str;
+            }
+]=])
+replace_once([=[
+        } else if ((long long)set->val.num == set->val.num) {
+            if (asprintf(&str, "%lld", (long long)set->val.num) == -1) {
+                str = NULL;
+            }
+        } else {
+            if (asprintf(&str, "%03.1Lf", set->val.num) == -1) {
+]=] [=[
+        } else {
+            if (asprintf(&str, "%.17g", set->val.num) == -1) {
+]=])
+replace_once([=[
+        errno = 0;
+        num = strtold(&exp->expr[exp->tok_pos[*tok_idx]], &endptr);
+        if (errno) {
+            LOGVAL_XPATH(set, options, LY_VCODE_XP_INTOK, "Unknown", &exp->expr[exp->tok_pos[*tok_idx]]);
+            LOGVAL_XPATH(set, options, LYVE_XPATH, "Failed to convert \"%.*s\" into a long double (%s).",
+                    (int)exp->tok_len[*tok_idx], &exp->expr[exp->tok_pos[*tok_idx]], strerror(errno));
+            return LY_EVALID;
+        } else if (]=] [=[
+        num = strtod(&exp->expr[exp->tok_pos[*tok_idx]], &endptr);
+        if (]=])
+replace_once("into a long double." "into a number.")
+replace_once([=[
+    if ((long long)args[0]->val.num != args[0]->val.num) {
+        set_fill_number(set, ((long long)args[0]->val.num) + 1);
+    } else {
+        set_fill_number(set, args[0]->val.num);
+    }
+]=] [=[
+    set_fill_number(set, ceil(args[0]->val.num));
+]=])
+replace_once([=[
+    if (isfinite(args[0]->val.num)) {
+        set_fill_number(set, (long long)args[0]->val.num);
+    }
+]=] [=[
+    set_fill_number(set, floor(args[0]->val.num));
+]=])
+replace_once([=[
+    /* cover only the cases where floor can't be used */
+    if ((args[0]->val.num == -0.0f) || ((args[0]->val.num < 0) && (args[0]->val.num >= -0.5))) {
+        set_fill_number(set, -0.0f);
+    } else {
+        args[0]->val.num += 0.5;
+        rc = xpath_floor(args, 1, args[0], options);
+        LY_CHECK_RET(rc);
+        set_fill_number(set, args[0]->val.num);
+    }
+]=] [=[
+    /* adding a half first could round up on its own */
+    double num = floor(args[0]->val.num);
+
+    if (args[0]->val.num - num >= 0.5) {
+        ++num;
+    }
+    set_fill_number(set, copysign(num, args[0]->val.num));
+]=])
+replace_once([=[
+    long double num;
+    char *str;
+    uint32_t i;
+    struct lyxp_set set_item;
+]=] [=[
+    double num;
+    char *str;
+    uint32_t i;
+    struct lyxp_set set_item;
+]=])
+replace_once("if ((long long)set2.val.num == orig_pos) {" "if (set2.val.num == orig_pos) {")
+
+# Next to a boolean, a node set is one value and not a value for each node. An
+# empty one is equal to false().
+replace_once([=[
+    /* iterative evaluation with node-sets */
+    if ((set1->type == LYXP_SET_NODE_SET) || (set2->type == LYXP_SET_NODE_SET)) {
+]=] [=[
+    if ((set1->type == LYXP_SET_NODE_SET) && (set2->type == LYXP_SET_BOOLEAN)) {
+        LY_CHECK_RET(lyxp_set_cast(set1, LYXP_SET_BOOLEAN));
+    } else if ((set1->type == LYXP_SET_BOOLEAN) && (set2->type == LYXP_SET_NODE_SET)) {
+        LY_CHECK_RET(lyxp_set_cast(set2, LYXP_SET_BOOLEAN));
+    }
+
+    /* iterative evaluation with node-sets */
+    if ((set1->type == LYXP_SET_NODE_SET) || (set2->type == LYXP_SET_NODE_SET)) {
+]=])
+# One pair of nodes is enough for a comparison, so a value that is not known yet
+# matters only if no other pair decides. There is no pair with an empty set, and
+# nothing is equal to NaN, less or greater.
+replace_once("static LY_ERR
+moveto_op_comp(struct lyxp_set *set1, struct lyxp_set *set2, const char *op, ly_bool *result)
+{"
+             "/* Whether the operand alone decides the comparison with a node set. */
+static ly_bool
+cam_decides(const struct lyxp_set *set, const char *op)
+{
+    if (set->type == LYXP_SET_NODE_SET) {
+        return !set->used;
+    } else if (set->type == LYXP_SET_NUMBER) {
+        return isnan(set->val.num);
+    }
+    /* text is only compared as a number for the order */
+    return (set->type == LYXP_SET_STRING) && (op[0] != '=') && (op[0] != '!') &&
+           isnan(cast_string_to_number(set->val.str));
+}
+
+/* Whether no node has a number for its text. One that is not known can be one. */
+static ly_bool
+cam_only_nan(const struct lyxp_set *set)
+{
+    struct lyxp_set item = {0};
+    uint32_t i;
+    ly_bool nan;
+    LY_ERR rc;
+
+    for (i = 0; i < set->used; ++i) {
+        rc = set_comp_cast(&item, set, LYXP_SET_NUMBER, i);
+        nan = !rc && isnan(item.val.num);
+        lyxp_set_free_content(&item);
+        LY_CHECK_RET(!nan, 0);
+    }
+    return 1;
+}
+
+static LY_ERR
+moveto_op_comp(struct lyxp_set *set1, struct lyxp_set *set2, const char *op, ly_bool *result)
+{")
+replace_once([=[
+    /* iterative evaluation with node-sets */
+    if ((set1->type == LYXP_SET_NODE_SET) || (set2->type == LYXP_SET_NODE_SET)) {
+        if (set1->type == LYXP_SET_NODE_SET) {
+]=] [=[
+    /* iterative evaluation with node-sets */
+    if ((set1->type == LYXP_SET_NODE_SET) || (set2->type == LYXP_SET_NODE_SET)) {
+        ly_bool pending = 0;
+
+        if (cam_decides(set1, op) || cam_decides(set2, op)) {
+            /* false for an empty set, or the same for every value */
+            *result = (op[0] == '!') && ((set1->type != LYXP_SET_NODE_SET) || set1->used) &&
+                    ((set2->type != LYXP_SET_NODE_SET) || set2->used);
+            return LY_SUCCESS;
+        }
+        if (set1->type == LYXP_SET_NODE_SET) {
+]=])
+foreach(item IN ITEMS "set1, i, set2, op, 0" "set2, i, set1, op, 1")
+    replace_once("                LY_CHECK_RET(moveto_op_comp_item(${item}, result));"
+                 "                rc = moveto_op_comp_item(${item}, result);
+                if (rc == LY_EINCOMPLETE) {
+                    pending = 1;
+                    continue;
+                }
+                LY_CHECK_RET(rc);")
+endforeach()
+replace_once([=[
+        /* false for all the nodes */
+        *result = 0;
+        return LY_SUCCESS;
+]=] [=[
+        /* false for all the nodes */
+        *result = 0;
+        if (pending && (op[0] != '=') && (op[0] != '!') && (set1->type == set2->type) &&
+                (cam_only_nan(set1) || cam_only_nan(set2))) {
+            pending = 0;
+        }
+        return pending ? LY_EINCOMPLETE : LY_SUCCESS;
+]=])
+
+# String functions count characters, not bytes.
+replace_once([=[
+/**
+ * @brief Execute the XPath string-length(string?) function. Returns LYXP_SET_NUMBER
+]=] [=[
+static uint32_t
+cam_char_size(const char *str)
+{
+    uint32_t size = 1;
+
+    while ((str[size] & 0xC0) == 0x80) {
+        ++size;
+    }
+    return size;
+}
+
+static uint32_t
+cam_char_count(const char *str)
+{
+    uint32_t count = 0;
+
+    for ( ; *str; str += cam_char_size(str)) {
+        ++count;
+    }
+    return count;
+}
+
+/**
+ * @brief Execute the XPath string-length(string?) function. Returns LYXP_SET_NUMBER
+]=])
+replace_once("        set_fill_number(set, strlen(args[0]->val.str));" "        set_fill_number(set, cam_char_count(args[0]->val.str));")
+replace_once("        set_fill_number(set, strlen(set->val.str));" "        set_fill_number(set, cam_char_count(set->val.str));")
+replace_once([=[
+    int64_t start;
+    int32_t len;
+    uint32_t str_start, str_len, pos;
+    struct lysc_node_leaf *sleaf;
+]=] [=[
+    double first, end = INFINITY;
+    const char *str, *ptr;
+    uint32_t size, len = 0, pos = 0;
+    struct lysc_node_leaf *sleaf;
+]=])
+replace_range([=[
+    /* start */
+    if (xpath_round(&args[1], 1, args[1], options)) {
+        return -1;
+    }
+]=]
+              [=[
+/**
+ * @brief Execute the XPath substring-after(string, string) function.]=] [=[
+    rc = xpath_round(&args[1], 1, args[1], options);
+    LY_CHECK_RET(rc);
+    first = args[1]->val.num;
+    if (arg_count == 3) {
+        rc = xpath_round(&args[2], 1, args[2], options);
+        LY_CHECK_RET(rc);
+        end = first + args[2]->val.num;
+    }
+
+    /* no position compares to NaN */
+    str = args[0]->val.str;
+    for (ptr = str; *ptr && ((arg_count == 2) || (pos + 1 < end)); ptr += size) {
+        size = cam_char_size(ptr);
+        ++pos;
+        if (pos >= first) {
+            if (!len) {
+                str = ptr;
+            }
+            len += size;
+        }
+    }
+
+    set_fill_string(set, str, len);
+    return LY_SUCCESS;
+}
+
+]=])
+replace_once([=[
+    uint32_t i, j, new_used;
+    char *new;
+    ly_bool have_removed;
+]=] [=[
+    const char *str, *from, *to, *chr;
+    uint32_t size, len, new_used = 0;
+    char *new;
+]=])
+replace_range([=[
+    new = malloc((strlen(args[0]->val.str) + 1) * sizeof(char));
+    LY_CHECK_ERR_RET(!new, LOGMEM(set->ctx), LY_EMEM);
+    new_used = 0;
+
+    have_removed = 0;
+]=]
+              [=[
+    lyxp_set_free_content(set);
+    set->type = LYXP_SET_STRING;
+    set->val.str = new;
+]=] [=[
+    /* every character can become the longest one */
+    size = 1;
+    for (to = args[2]->val.str; *to; to += cam_char_size(to)) {
+        size = (cam_char_size(to) > size) ? cam_char_size(to) : size;
+    }
+    new = malloc(strlen(args[0]->val.str) * size + 1);
+    LY_CHECK_ERR_RET(!new, LOGMEM(set->ctx), LY_EMEM);
+
+    for (str = args[0]->val.str; *str; str += size) {
+        size = cam_char_size(str);
+        chr = str;
+        len = size;
+
+        to = args[2]->val.str;
+        for (from = args[1]->val.str; *from; from += cam_char_size(from)) {
+            uint32_t to_size = *to ? cam_char_size(to) : 0;
+
+            if ((cam_char_size(from) == size) && !strncmp(from, str, size)) {
+                /* replaced, or removed if there is no replacement */
+                chr = to;
+                len = to_size;
+                break;
+            }
+            to += to_size;
+        }
+        memcpy(new + new_used, chr, len);
+        new_used += len;
+    }
+    new[new_used] = '\0';
+
+]=])
+# A single tab or line break was kept.
+replace_once("            if ((i == 0) || space_before || (!set->val.str[i + 1])) {"
+             "            if ((i == 0) || space_before || (!set->val.str[i + 1]) || (set->val.str[i] != ' ')) {")
+replace_once([=[
+        /* it's enough, at least one character will go, makes space for ending '\0' */
+        new = malloc(strlen(set->val.str) * sizeof(char));
+]=] [=[
+        new = malloc(strlen(set->val.str) + 1);
+]=])
 file(WRITE "${xpath}" "${source}")
 
 # Implicit nodes were added, and their conditions resolved, for each module and

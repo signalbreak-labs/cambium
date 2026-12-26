@@ -171,6 +171,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Other steps with a position are evaluated for each context node, which can be
   slower than before.
 
+- XPath values in the native backend follow XPath 1.0 more closely. Existing
+  `must` and `when` expressions and `Select` queries can give a different
+  result:
+  - Numbers have the precision of a double, not more. `0.1 + 0.2 = 0.3` is
+    false, and integers above 2^53 that are close together can be equal.
+  - A string made from a number keeps the digits that identify it, so
+    `string(0.25)` is no longer `0.2`. Text such as `1e3`, `+1` or `inf` is
+    not a number, and spaces around a number are ignored.
+  - `floor()`, `ceiling()` and `round()` are correct for negative and large
+    numbers and return `NaN` for text that is not a number. `[1.5]` no longer
+    selects the first node.
+  - Comparing nodes with a boolean tests whether there are any. If `flag` does
+    not exist, `flag = false()` is now true.
+  - `string-length()`, `substring()` and `translate()` count characters
+    instead of bytes. `normalize-space()` replaces a single tab or line break.
+  - A `when` that reads the text of a container waits for conditional nodes
+    inside it that have text. Before, it could see a default that was about to
+    be removed. Two conditional siblings with text that both read the text of
+    their parent now fail as unresolved. Nodes without text no longer add white
+    space to the text of a container, and the text of an empty one is empty.
+
 - Native validation now resolves `when` conditions after adding defaults in the
   selected modules and before checking leafrefs. Validation during parsing uses
   the same rules as `DataTree.Validate`, including for LYB. Native XPath
