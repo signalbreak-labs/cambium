@@ -119,7 +119,7 @@ func resolvedContainsLeafref(resolved ResolvedType) bool {
 // cycle's path chain.
 func leafrefCycleError(start *schemaNodeData, cycle []*schemaNodeData) error {
 	at := SchemaNodeRef{node: cycle[0]}
-	cause := &LeafrefResolutionError{Reason: LeafrefFailureCycle, Node: at, Path: start.path}
+	cause := &LeafrefResolutionError{Reason: LeafrefFailureCycle, Node: at, Path: start.path()}
 	return &DiagnosticError{
 		Kind:    DiagnosticSemanticSchemaError,
 		Module:  at.Module().Name(),
@@ -139,7 +139,7 @@ func recordLeafrefCycleWarning(start *schemaNodeData, cycle []*schemaNodeData) {
 func leafrefCyclePaths(cycle []*schemaNodeData) string {
 	paths := make([]string, len(cycle))
 	for i, n := range cycle {
-		paths[i] = n.path
+		paths[i] = n.path()
 	}
 	return strings.Join(paths, " -> ")
 }

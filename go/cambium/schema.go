@@ -132,13 +132,6 @@ func (e *SchemaPathError) Error() string {
 	}
 }
 
-func schemaNodeDataPath(n *schemaNodeData) string {
-	if n == nil {
-		return ""
-	}
-	return n.path
-}
-
 // Config is read-write vs read-only.
 type Config int
 
@@ -1172,13 +1165,12 @@ type moduleData struct {
 	features          []*featureData
 	featureMap        map[string]*featureData
 
-	root        *schemaNodeData
-	top         []*schemaNodeData
-	rpcs        []*schemaNodeData
-	actions     []*schemaNodeData
-	notifs      []*schemaNodeData
-	nodesByPath map[string]*schemaNodeData
-	schemaErr   error
+	root      *schemaNodeData
+	top       []*schemaNodeData
+	rpcs      []*schemaNodeData
+	actions   []*schemaNodeData
+	notifs    []*schemaNodeData
+	schemaErr error
 
 	identities  []*identityData
 	identityMap map[string]*identityData
@@ -1218,7 +1210,7 @@ type schemaNodeData struct {
 	stmt                *yangparse.Statement
 	parent              *schemaNodeData
 	children            []*schemaNodeData
-	path                string
+	pathLen             int // zero until attached to the assembled schema
 	description         string
 	reference           string
 	ifFeatures          []string
@@ -1412,7 +1404,6 @@ func (m *moduleData) resetIR() {
 	m.rpcs = nil
 	m.actions = nil
 	m.notifs = nil
-	m.nodesByPath = make(map[string]*schemaNodeData)
 	m.schemaErr = nil
 	m.augmentedBy = nil
 	m.deviatedBy = nil
@@ -2780,25 +2771,35 @@ func removeNodePtr(nodes []*schemaNodeData, target *schemaNodeData) []*schemaNod
 	return out
 }
 
-func (m *moduleData) buildIndexes() {
-	m.nodesByPath = make(map[string]*schemaNodeData)
-	m.root.path = "/" + m.name
-	m.nodesByPath[m.root.path] = m.root
-	var walk func(*schemaNodeData)
-	walk = func(n *schemaNodeData) {
-		for _, c := range n.children {
-			if n.kind == SchemaNodeKindModule {
-				c.path = "/" + m.name + "/" + c.name
-			} else {
-				c.path = n.path + "/" + c.name
-			}
-			if c.module == m || c.instantiatingModule == m {
-				m.nodesByPath[c.path] = c
-			}
-			walk(c)
-		}
+func (n *schemaNodeData) path() string {
+	if n == nil || n.pathLen == 0 {
+		return ""
 	}
-	walk(m.root)
+	var path strings.Builder
+	path.Grow(n.pathLen)
+	n.writePath(&path)
+	return path.String()
+}
+
+func (n *schemaNodeData) writePath(path *strings.Builder) {
+	if n.parent == nil {
+		path.WriteByte('/')
+		path.WriteString(n.module.name)
+		return
+	}
+	n.parent.writePath(path)
+	path.WriteByte('/')
+	path.WriteString(n.name)
+}
+
+// prepareSchemaPaths records only the byte lengths. The parent chain already
+// contains the path segments, including the module root for augmented nodes.
+func (m *moduleData) prepareSchemaPaths() {
+	m.root.pathLen = 1 + len(m.name)
+	walkSchemaNodes(m.root, func(n *schemaNodeData) bool {
+		n.pathLen = n.parent.pathLen + 1 + len(n.name)
+		return true
+	})
 }
 
 func (m *moduleData) validateSiblingNames() {
@@ -2831,7 +2832,7 @@ func (m *moduleData) validateSiblingNamesFrom(root *schemaNodeData) {
 		for _, child := range scope {
 			key := siblingKey{module: child.module, name: child.name}
 			if prev := seen[key]; prev != nil {
-				m.recordSchemaError(fmt.Errorf("duplicate schema child %q from module %q under %s; previous child at %s", child.name, childModuleName(child), parentPath(n), prev.path))
+				m.recordSchemaError(fmt.Errorf("duplicate schema child %q from module %q under %s; previous child at %s", child.name, childModuleName(child), parentPath(n), prev.path()))
 				return
 			}
 			seen[key] = child
@@ -2988,10 +2989,10 @@ func childModuleName(n *schemaNodeData) string {
 }
 
 func parentPath(n *schemaNodeData) string {
-	if n == nil || n.path == "" {
-		return "<schema-root>"
+	if path := n.path(); path != "" {
+		return path
 	}
-	return n.path
+	return "<schema-root>"
 }
 
 func (m *moduleData) parseNodeTypes(root *schemaNodeData) error {
@@ -4313,7 +4314,7 @@ func (m Module) FindPath(path string) (SchemaNodeRef, error) {
 			Kind:    SchemaPathErrorInvalid,
 			Path:    path,
 			Segment: path,
-			From:    schemaNodeDataPath(m.mod.root),
+			From:    m.mod.root.path(),
 		})
 	}
 	_, n, segment, from := m.mod.ctx.findNodeBySchemaPathDetail(m.mod, path, false, nil)
@@ -4322,7 +4323,7 @@ func (m Module) FindPath(path string) (SchemaNodeRef, error) {
 			Kind:    SchemaPathErrorNotFound,
 			Path:    path,
 			Segment: segment,
-			From:    schemaNodeDataPath(from),
+			From:    from.path(),
 		})
 	}
 	return SchemaNodeRef{node: n}, nil
@@ -4764,12 +4765,7 @@ func (n SchemaNodeRef) GroupingOrigin() (string, bool) {
 }
 
 // Path returns the node's absolute schema path.
-func (n SchemaNodeRef) Path() string {
-	if n.node == nil {
-		return ""
-	}
-	return n.node.path
-}
+func (n SchemaNodeRef) Path() string { return n.node.path() }
 
 // QualifiedPath returns an absolute schema path using defining module names.
 func (n SchemaNodeRef) QualifiedPath() string {
