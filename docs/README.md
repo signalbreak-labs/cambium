@@ -64,6 +64,8 @@ This suite has three authorities, with no overlap between them:
   [listing implemented names](guides/schema-memory.md) with the native backend.
 - [Compiled constraints](guides/constraint-census.md) and the limits of
   static XPath scope analysis.
+- [Source corrections](guides/source-corrections.md) for explicit, audited
+  vendor module changes in either loader.
 - [Revision date policies](guides/revision-policy.md) for pure-Go loaders.
 - [guides/goyang-migration.md](guides/goyang-migration.md) — package `compat`: the
   goyang-shaped read-only projection and the migration notes.

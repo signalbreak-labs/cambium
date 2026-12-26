@@ -339,9 +339,16 @@ func (b *ContextBuilder) Build() (*Context, error) {
 	if err := b.ensureMutable(); err != nil {
 		return nil, err
 	}
+	if err := b.ctx.checkCorrections(); err != nil {
+		return nil, wrap("context builder", err)
+	}
 	if err := b.ctx.rebuildIfDirty(); err != nil {
 		return nil, wrap("context builder", err)
 	}
+	for _, s := range b.ctx.correctedSources {
+		b.ctx.modulesByKey[moduleKey(s.name, s.revision)].rewrites = s.rewrites
+	}
+	b.ctx.correctedSources = nil
 	b.built = true
 	b.ctx.frozen = true
 	return b.ctx, nil
@@ -356,6 +363,7 @@ type Context struct {
 	sourceValidation
 	searchPaths      []string
 	sourceCatalog    map[sourceIdentity]string
+	correctedSources []CorrectedSource
 	modules          map[string]*moduleData
 	modulesByKey     map[string]*moduleData
 	modulesByNS      map[string]*moduleData
@@ -678,7 +686,7 @@ func (c *Context) loadModuleByName(name string, revision *string, implemented, r
 		c.restore(snap)
 		return wrap("load module", err)
 	}
-	ok, err := moduleFileDeclaresModule(path, name, c.validationMode)
+	ok, err := c.moduleFileDeclaresModule(path, name)
 	if err != nil {
 		c.restore(snap)
 		return wrap("load module", err)
@@ -699,6 +707,11 @@ func (c *Context) findModulePathRevision(name, revision string) (string, error) 
 }
 
 func (c *Context) findSourcePathRevision(kind, name, revision string) (string, error) {
+	if kind == "module" && revision != "" {
+		if s, ok := c.correctedModule(name); ok && revision != s.revision {
+			return "", fmt.Errorf("corrected module %q revision %q does not match requested %q", name, s.revision, revision)
+		}
+	}
 	if _, path := c.registeredSource(kind, name, revision); path != "" {
 		return path, nil
 	}
@@ -903,8 +916,11 @@ func moduleFileDeclaresName(path, name string, mode ValidationMode) (bool, error
 	return moduleFileDeclaresKeywordName(path, name, "", mode)
 }
 
-func moduleFileDeclaresModule(path, name string, mode ValidationMode) (bool, error) {
-	return moduleFileDeclaresKeywordName(path, name, "module", mode)
+func (c *Context) moduleFileDeclaresModule(path, name string) (bool, error) {
+	if s, ok := c.correctedModule(name); ok {
+		return s.path == path, nil
+	}
+	return moduleFileDeclaresKeywordName(path, name, "module", c.validationMode)
 }
 
 func moduleFileDeclaresKeywordName(path, name, keyword string, mode ValidationMode) (bool, error) {
@@ -986,7 +1002,7 @@ func (c *Context) loadModulePath(path string, implemented, requested bool) (*mod
 	if err != nil {
 		return nil, err
 	}
-	raw, err := yangparse.ReadFile(abs)
+	raw, err := c.moduleText(abs)
 	if err != nil {
 		return nil, err
 	}
@@ -1093,6 +1109,9 @@ func (c *Context) loadModuleSource(source, sourceName string, implemented, reque
 		return nil, fmt.Errorf("%s: top-level statement is %q, want module", sourceName, stmt.Keyword)
 	}
 	name := stmt.Argument
+	if s, ok := c.correctedModule(name); ok && sourceName != s.path {
+		return nil, fmt.Errorf("module %q must use the registered corrected source %s", name, s.path)
+	}
 	allowXMLPrefix := childArg(stmt, "yang-version") == "1.1"
 	if err := validateYangIdentifierArg("module", name, stmt, allowXMLPrefix); err != nil {
 		return nil, err
@@ -1914,7 +1933,7 @@ func (c *Context) loadImports(mod *moduleData) error {
 				if err != nil {
 					return err
 				}
-				ok, err := moduleFileDeclaresModule(path, targetName, c.validationMode)
+				ok, err := c.moduleFileDeclaresModule(path, targetName)
 				if err != nil {
 					return err
 				}

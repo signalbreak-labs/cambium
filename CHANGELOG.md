@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- [Source corrections](docs/guides/source-corrections.md) apply named
+  normalizers and targeted deviation removals to a module snapshot.
+  Both loaders report applied edits and reject unused corrections.
+  Native batches with corrections freeze their module set on success (#63).
 - [Batch loading](docs/guides/batch-loading.md) with `libyangbackend.LoadModules`
   requests modules in slice order, compiles once and returns a fresh context.
   `LoadOptions.ImplementReferences` covers schema defaults and nodes that
