@@ -20,7 +20,9 @@ Run `conformance/manifest.toml` through your binding's runner and compare agains
 the files under `conformance/golden/`. Cases with `expect = "reject"` have no
 goldens: your runner must refuse their input with a strict, validating parse
 (see the manifest header and `spec/ordering-invariants.md` §6). Backend/data
-runners must also honor the engine pin in `VERSIONS` when they use libyang.
+runners must also honor the engine pin in `VERSIONS` when they use libyang. The
+goldens come from the engine that the Go binding builds, which has
+[fixes](../../go/internal/libyang/BUILD.md) that the pinned release lacks.
 
 To build the same package locally:
 

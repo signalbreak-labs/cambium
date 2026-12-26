@@ -26,7 +26,7 @@ binding implements against:
   [conformance artifact](../guides/conformance-artifact.md).
 - **[`/VERSIONS`](../../VERSIONS)** — the single source of truth for the pinned C
   engine: the libyang and PCRE2 SHAs and the engine-affecting `cmake_flags`. Every
-  build stack must honor the same pins so each links a byte-identical engine.
+  build stack must honor the same pins.
 - **[`/third_party`](../../third_party/)** — the vendored engine sources the data
   tier links statically.
 
@@ -43,7 +43,9 @@ binding implements against:
    same `golden/` outputs. Add the binding's jobs to `.github/workflows/ci.yml`.
 4. **Honor `/VERSIONS`** — the engine SHA and `cmake_flags`.
    `scripts/diff-engine-config.sh` asserts a build honors the pin and is written to
-   generalize across stacks.
+   generalize across stacks. The pins do not cover the source edits that the Go
+   build applies, listed in its [build notes](../../go/internal/libyang/BUILD.md).
+   Apply them as well, or `must` and `when` can give different results.
 
 ## No binding is "primary"
 
