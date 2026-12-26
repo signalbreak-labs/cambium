@@ -384,7 +384,8 @@ func TestValidateModuleNestedForeignWhen(t *testing.T) {
 }
 
 // A query that skips over parents must agree with full validation, whether it
-// ends in another module or below a pending parent of the selected module.
+// ends in another module or below a parent of the selected module. That parent
+// comes first, so its condition is still pending when near is evaluated.
 func TestValidateModuleDescendantWhen(t *testing.T) {
 	ctx := constraintContext(t,
 		"peer", `module peer {
@@ -397,76 +398,85 @@ func TestValidateModuleDescendantWhen(t *testing.T) {
 		"local", `module local {
  yang-version 1.1; namespace "urn:local"; prefix l; import peer {prefix p;}
  container own {
+   container gate {when "/p:top/p:on = 'true'"; leaf deep {type string;}}
    leaf near {type string; when "//l:deep = 'v'";}
    leaf far {type string; when "//p:mode = 'v'";}
-   container gate {when "/p:top/p:on = 'true'"; leaf deep {type string;}}
  }
  }`)
 	for _, tc := range []struct {
-		name, on, value string
-		valid           bool
+		name, value, leaf string
+		disable, valid    bool
 	}{
-		{"match", "true", "v", true},
-		{"other-value", "true", "w", false},
-		{"no-parent", "false", "", false},
+		{"near-match", "v", "near", false, true},
+		{"near-other-value", "w", "near", false, false},
+		{"near-stale-parent", "v", "near", true, false},
+		{"far-match", "v", "far", false, true},
+		{"far-other-value", "w", "far", false, false},
 	} {
-		for _, leaf := range []string{"near", "far"} {
-			t.Run(tc.name+"/"+leaf, func(t *testing.T) {
-				peer, own := `{"peer:top":{"on":`+tc.on, `"local:own":{`
-				if tc.value != "" {
-					peer += fmt.Sprintf(`,"box":{"mode":%q}`, tc.value)
-					own += fmt.Sprintf(`"gate":{"deep":%q},`, tc.value)
-				}
-				tree := moduleData(t, ctx, peer+`}}`)
-				if err := tree.Validate(b.ValidateMode{}); err != nil {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := moduleData(t, ctx, fmt.Sprintf(
+				`{"local:own":{"gate":{"deep":%q}},"peer:top":{"on":true,"box":{"mode":%q}}}`, tc.value, tc.value))
+			if err := tree.Validate(b.ValidateMode{}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.disable {
+				if _, err := tree.SetValue("/peer:top/on", "false"); err != nil {
 					t.Fatal(err)
 				}
-				doc := `{` + own + fmt.Sprintf(`%q:"x"}}`, leaf)
-				if err := tree.Merge(moduleData(t, ctx, doc), b.MergeOpts{}); err != nil {
-					t.Fatal(err)
-				}
-				full, err := tree.Duplicate()
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer full.Close()
-				for name, err := range map[string]error{
-					"module": tree.ValidateModule("local", b.ValidateMode{}),
-					"full":   full.Validate(b.ValidateMode{}),
-				} {
-					if tc.valid {
-						if err != nil {
-							t.Errorf("%s: %v", name, err)
-						}
-					} else if d := moduleDiagnostics(t, err); d[0].ValidationCode != b.ValidationWhen {
-						t.Errorf("%s: wrong error %+v", name, d)
+			}
+			if err := tree.Merge(moduleData(t, ctx, fmt.Sprintf(`{"local:own":{%q:"x"}}`, tc.leaf)), b.MergeOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			full, err := tree.Duplicate()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer full.Close()
+			for name, err := range map[string]error{
+				"module": tree.ValidateModule("local", b.ValidateMode{}),
+				"full":   full.Validate(b.ValidateMode{}),
+			} {
+				if tc.valid {
+					if err != nil {
+						t.Errorf("%s: %v", name, err)
 					}
+					continue
 				}
-			})
-		}
+				d := moduleDiagnostics(t, err)
+				if d[0].ValidationCode != b.ValidationWhen || d[0].DataPath != "/local:own/"+tc.leaf {
+					t.Errorf("%s: wrong error %+v", name, d)
+				}
+			}
+		})
 	}
 }
 
+// The selected root can be first or last in the tree. Removing the first one
+// must also move the tree's own pointer.
 func TestValidateModuleRemoveOnlyRoot(t *testing.T) {
-	ctx := constraintContext(t,
-		"base", `module base {namespace "urn:base"; prefix b; leaf enabled {type boolean;}}`,
-		"tail", `module tail {namespace "urn:tail"; prefix t;
+	for _, name := range []string{"alpha", "tail"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := constraintContext(t,
+				"base", `module base {namespace "urn:base"; prefix b; leaf enabled {type boolean;}}`,
+				name, fmt.Sprintf(`module %s {namespace "urn:target"; prefix t;
  import base {prefix b;}
  leaf conditional {type string; when "/b:enabled = 'true'"; default "v";}
- }`)
-	tree := moduleData(t, ctx, `{"base:enabled":true}`)
-	for _, state := range []string{"true", "false", "true"} {
-		if _, err := tree.SetValue("/base:enabled", state); err != nil {
-			t.Fatal(err)
-		}
-		if err := tree.ValidateModule("tail", b.ValidateMode{}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tree.Get("/base:enabled"); err != nil {
-			t.Fatal(err)
-		}
-		if _, ok := tree.TryGet("/tail:conditional"); ok != (state == "true") {
-			t.Fatalf("default present = %t when enabled = %s", ok, state)
-		}
+ }`, name))
+			tree := moduleData(t, ctx, `{"base:enabled":true}`)
+			for _, state := range []string{"true", "false", "true"} {
+				if _, err := tree.SetValue("/base:enabled", state); err != nil {
+					t.Fatal(err)
+				}
+				if err := tree.ValidateModule(name, b.ValidateMode{}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tree.Get("/base:enabled"); err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := tree.TryGet("/" + name + ":conditional"); ok != (state == "true") {
+					t.Fatalf("default present = %t when enabled = %s", ok, state)
+				}
+			}
+		})
 	}
 }

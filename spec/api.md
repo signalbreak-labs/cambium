@@ -1457,7 +1457,7 @@ Backend/data-tier fixtures where both sides have a comparable backend.
   including augmented descendants. The module must be implemented with at least
   one top-level data schema node. It accepts ordinary datastore nodes in native
   module order. It rejects `Present` and unevaluated `when` conditions on nodes
-  under other modules' roots. Sibling modules supply their current values.
+  under other modules' roots, except inside `anydata`. Sibling modules supply their current values.
   Their constraints, defaults and conditional data may change the outcome of a
   full check. Use full validation on a fresh candidate for acceptance decisions.
   Native validation invalidates existing handles even on failure. Module validation
