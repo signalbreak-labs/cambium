@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- [`libyangbackend.DataTree.ValidateModule`](docs/guides/data-tree-libyang.md#checking-one-module-for-diagnostics)
+  checks one module's roots against current sibling data for diagnostics.
+  Use full validation on a fresh candidate for admission decisions (#72).
 - [`libyangbackend.Context.SchemaShape`](docs/guides/schema-memory.md#reading-one-compiled-subtree)
   copies a selected subtree in schema order with an explicit node limit,
   without building the full Go schema mirror (#73).
