@@ -735,6 +735,262 @@ func TestKeyLookupByText(t *testing.T) {
 	}
 }
 
+// Without a target, a union value has a type after the reference, which can change
+// its text. A condition compares the final text with the keys of pending entries.
+func TestPendingKeyOfUnion(t *testing.T) {
+	const text, changes = "string;", `union {type leafref {path "/m:target";} type uint8;}`
+	const empty = `union {type leafref {path "/m:flags";} type string;}`
+	for _, tc := range []struct {
+		name, key, value, predicate, entry string
+		values                             []string
+		waits                              bool
+	}{
+		{"values", text, changes, "../v", "1", []string{"+1", "3"}, true},
+		{"one value", text, changes, "../v", "1", []string{"+1"}, true},
+		{"string", text, changes, "string(../v)", "1", []string{"+1", "3"}, true},
+		{"filtered", text, changes, "../v[. = '1']", "1", []string{"+1", "3"}, true},
+		{"key", changes, text, "../v", "+1", []string{"1", "3"}, true},
+		{"key and literal", changes, text, "'1'", "+1", []string{"3"}, true},
+		{"literal of the last type", changes, text, "'01'", "1", []string{"3"}, true},
+		{"value without text", text, empty, "../v", " ", []string{" "}, true},
+		{"other values", text, changes, "../v", "1", []string{"abc", "3"}, false},
+		{"other key", changes, text, "../v", "abc", []string{"1", "3"}, false},
+		{"same number", changes, text, "../v", "2", []string{"1", "3"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf target {type string;}
+ leaf flags {type bits {bit x;}}
+ container p {
+  leaf gate {type string; when "not(../l[k = %s])";}
+  leaf-list v {type %s}
+  leaf ptr {type instance-identifier {require-instance false;}}
+  list l {key k; when "deref(../ptr) = 'go'"; leaf k {type %s}}
+ }
+}`, tc.predicate, tc.value, tc.key))
+			doc := `<target xmlns="urn:m">abc</target><p xmlns="urn:m" xmlns:m="urn:m"><gate>go</gate>`
+			for _, v := range tc.values {
+				doc += "<v>" + v + "</v>"
+			}
+			tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(
+				doc+"<ptr>/m:p/m:gate</ptr><l><k>"+tc.entry+"</k></l></p>"))
+			if err == nil {
+				defer tree.Close()
+			}
+			if tc.waits {
+				if err == nil || !strings.Contains(err.Error(), "Unresolved when") {
+					t.Errorf("got %v, want an unresolved condition", err)
+				}
+			} else if err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+// A condition can remove the target of a reference in a union. The value gets the
+// next type then, and conditions that have read its text are resolved again.
+func TestConditionsAfterRemovedTarget(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ import ietf-yang-metadata {prefix md;}
+ typedef either {type union {type leafref {path "/m:target";} type uint8;}}
+ md:annotation path {type union {type instance-identifier; type string;}}
+ leaf mode {type string;}
+ leaf target {type string; default "+1"; when "/m:mode = 'on'";}
+ leaf v {type either;}
+ list l {key k; leaf k {type either;}}
+ container d {
+  leaf text {type string; default "x"; when "string(/m:v) = '+1'";}
+  leaf next {type string; default "x"; when "../text";}
+  leaf key {type string; default "x"; when "/m:l[string(m:k) = '+1']";}
+  leaf other {type string; default "x"; when "/m:v";}
+  leaf note {type string; default "x"; when "starts-with(/m:mode/@m:path, '/m:')";}
+ }
+ leaf explicit {type string; when "string(/m:v) = '+1'";}
+}`)
+	const doc = `<mode xmlns="urn:m" xmlns:m="urn:m" xmlns:n="urn:m" m:path="/n:target">%s</mode>
+<v xmlns="urn:m">+1</v><l xmlns="urn:m"><k>+1</k></l>%s`
+	const explicit = `<explicit xmlns="urn:m">x</explicit>`
+	for _, tc := range []struct {
+		mode, extra string
+		want        []string
+	}{
+		{"on", explicit, []string{"/m:d/text", "/m:d/next", "/m:d/key", "/m:d/other", "/m:d/note", "/m:explicit"}},
+		{"off", "", []string{"/m:d/other"}},
+		{"off", explicit, nil},
+	} {
+		tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(fmt.Sprintf(doc, tc.mode, tc.extra)))
+		if tc.want == nil {
+			if err == nil {
+				t.Error("accepted a node whose condition is false")
+				tree.Close()
+			}
+			continue
+		} else if err != nil {
+			t.Errorf("%s: %v", tc.mode, err)
+			continue
+		}
+		for _, step := range []string{"parsed", "validated again"} {
+			t.Run(tc.mode+" "+step, func(t *testing.T) {
+				checkSelect(t, tree, "/m:d/* | /m:explicit", tc.want)
+			})
+			if err := tree.Validate(b.ValidateMode{}); err != nil {
+				t.Error(err)
+			}
+		}
+		tree.Close()
+	}
+}
+
+// Conditions and errors are decided by the final types, whatever the order in
+// which nodes are removed and references are resolved.
+func TestConditionsUseFinalTypes(t *testing.T) {
+	const target = `leaf mode {type string;} leaf target {type string; default "+1"; when "../mode = 'on'";}
+ leaf v {type union {type leafref {path "../target";} type uint8;}}`
+	const lookup = `leaf absent {type string;} list l {key k; leaf k {type string;} leaf s {type string;}}
+ leaf pick {type union {type leafref {path "../absent";} type uint8;}}
+ leaf v {type union {type leafref {path "../l[k=current()/../pick]/s";} type uint8;}}`
+	const wait = `leaf mode {type string;} leaf absent {type string;} leaf target {type uint8; default 1; when "../mode = 'on'";}
+ leaf v {type union {type leafref {path "../absent";} type leafref {path "../target";} type string;}}
+ leaf ptr {type instance-identifier {require-instance false;}}
+ container p {leaf x {type string; when "deref(../../ptr) = 'yes'";}}
+ container q {leaf y {type string; when "string(../../v) = '+1' or ../../p/x = '2'";}}`
+	const entry, pending = "<l><k>1</k><s>+2</s></l><pick>+1</pick><v>+2</v>", "<v>+1</v><ptr>/m:c/m:q/m:y</ptr><p><x>2</x></p><q><y>yes</y></q>"
+	for _, tc := range []struct{ name, nodes, data, err, path string }{
+		{"reference through a union", lookup + `leaf x {type string; when "string(../v) = '+2'";}`, entry + "<x>x</x>", "", "/m:c/x"},
+		{"reference through a union, false", lookup + `leaf x {type string; when "string(../v) = '2'";}`, entry + "<x>x</x>", "not satisfied", ""},
+		{"new node", target + `leaf x {type string; when "string(../v) = '1'";}`, "<v>+1</v><x>x</x>", "", "/m:c/x"},
+		{"new node, false", target + `leaf x {type string; when "string(../v) = '+1'";}`, "<v>+1</v><x>x</x>", "not satisfied", ""},
+		{"removed reference", target + `leaf x {type leafref {path "../target";} default "+1"; when "string(../v) = '+1'";}`, "<v>+1</v>", "", ""},
+		{"removed parent", target + `container g {when "string(../v) = '+1'"; leaf x {type leafref {path "../../target";} default "+1";}}`, "<v>+1</v>", "", ""},
+		{"removed instance", target + `leaf x {type instance-identifier; default "/m:c/m:target"; when "string(../v) = '+1'";}`, "<v>+1</v>", "", ""},
+		{"default of the final text", target + `leaf x {type string; default "x"; when "string(../v) = '1'";}`, "<v>+1</v>", "", "/m:c/x"},
+		{"error for the earlier text", target + `leaf x {type string; when "re-match('1', string(../v))";}`, "<v>+1</v><x>x</x>", "", "/m:c/x"},
+		{"error for the final text", target + `leaf x {type string; when "re-match('1', string(../v))";}`, "<mode>on</mode><v>+1</v><x>x</x>", `Regular expression "+1" is not valid`, ""},
+		{"depends on itself", `leaf x {type string; default "+1"; when "string(../v) = '1'";}
+ leaf v {type union {type leafref {path "../x";} type uint8;}}`, "<v>+1</v>", "Unresolved when", ""},
+		{"last reason to wait removed", wait, pending, "", ""},
+		{"still waits", wait, "<mode>on</mode>" + pending, "Unresolved when", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m; container c {`+tc.nodes+`}}`)
+			for _, multi := range []bool{false, true} {
+				tree, err := ctx.ParseWithValidation(b.FormatXML, b.ParseMode{Strict: true}, b.ValidateMode{MultiError: multi},
+					[]byte(`<c xmlns="urn:m" xmlns:m="urn:m">`+tc.data+`</c>`))
+				if tc.err != "" {
+					if err == nil || !strings.Contains(fmt.Sprintf("%v %+v", err, diagnosticsOf(err)), tc.err) {
+						t.Errorf("got %v, want %q", err, tc.err)
+					}
+					continue
+				} else if err != nil {
+					t.Error(err)
+					continue
+				}
+				var want []string
+				if tc.path != "" {
+					want = []string{tc.path}
+				}
+				checkSelect(t, tree, "/m:c/m:x | /m:c/m:g/m:x", want)
+				if err := tree.Validate(b.ValidateMode{}); err != nil {
+					t.Error("second validation:", err)
+				}
+				tree.Close()
+			}
+		})
+	}
+}
+
+// The value of an annotation is the only one that changes its type here. The next
+// validation adds the target again at first, which must not remove a valid node.
+func TestConditionsAfterChangedAnnotation(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ import ietf-yang-metadata {prefix md;}
+ md:annotation path {type union {type instance-identifier; type string;}}
+ leaf mode {type string;}
+ leaf target {type string; default "x"; when "/m:mode = 'on'";}
+ leaf note {type string; default "x"; when "starts-with(/m:mode/@m:path, '/m:')";}
+ leaf other {type string; when "starts-with(/m:mode/@m:path, '/n:')";}
+}`)
+	for _, tc := range []struct{ mode, data, want string }{{"on", "", "/m:note"}, {"off", `<other xmlns="urn:m">x</other>`, "/m:other"}} {
+		tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(
+			`<mode xmlns="urn:m" xmlns:m="urn:m" xmlns:n="urn:m" m:path="/n:target">`+tc.mode+`</mode>`+tc.data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			checkSelect(t, tree, "/m:note | /m:other", []string{tc.want})
+			if err := tree.Validate(b.ValidateMode{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tree.Close()
+	}
+}
+
+// AddDefaults does not wait for conditions, so one can be resolved before the node
+// that it needs is removed. Nodes that were not validated are only used.
+func TestAddDefaultsWithDependentConditions(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container c {
+  leaf mode {type string;}
+  leaf a {type string; default "x"; when "../mode = 'on'";}
+  leaf b {type string; default "x"; when "../a";}
+  leaf d {type string; default "x"; when "../b";}
+  leaf given {type string; when "../mode = 'on'";}
+  leaf e {type string; default "x"; when "../given = 'x'";}
+ }
+}`)
+	for mode, want := range map[string][]string{"on": {"/m:c/a", "/m:c/b", "/m:c/d", "/m:c/e"}, "off": {"/m:c/e"}} {
+		tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true, ParseOnly: true}, []byte(`<c xmlns="urn:m"><mode>`+mode+`</mode><given>x</given></c>`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tree.AddDefaults(b.ImplicitOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		checkSelect(t, tree, "/m:c/m:a | /m:c/m:b | /m:c/m:d | /m:c/m:e", want)
+		tree.Close()
+	}
+}
+
+// The conditions of defaults in one top-level node depend on defaults in others,
+// before and after it and in another module.
+func TestAddDefaultsAcrossTopLevelNodes(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container a {
+  leaf not-x {type string; default "x"; when "not(/m:b/m:x)";}
+  leaf not-gone {type string; default "x"; when "not(/m:b/m:gone)";}
+  leaf last {type string; default "x"; when "/m:b/m:y";}
+ }
+ container b {
+  leaf x {type string; default "x";}
+  leaf y {type string; default "x"; when "/m:d/m:z";}
+  leaf gone {type string; default "x"; when "/m:a/m:not-x";}
+ }
+ container d {leaf z {type string; default "x"; when "/m:b/m:x";}}
+}`, "n", `module n {
+ yang-version 1.1; namespace "urn:n"; prefix n; import m {prefix m;}
+ leaf top {type string; default "x"; when "/m:a/m:last";}
+ leaf not-top {type string; default "x"; when "not(/n:top)";}
+}`)
+	tree := ctx.NewData()
+	defer tree.Close()
+	if err := tree.AddDefaults(b.ImplicitOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"/m:a/not-gone", "/m:a/last", "/m:b/x", "/m:b/y", "/m:d/z", "/n:top"}
+	checkSelect(t, tree, "/m:*/m:* | /n:*", want)
+	if err := tree.Validate(b.ValidateMode{}); err != nil {
+		t.Fatal(err)
+	}
+	checkSelect(t, tree, "/m:*/m:* | /n:*", want)
+}
+
 // Opaque parsing keeps an invalid entry as a node without a schema, which has to
 // match a predicate like any other entry.
 func TestSelectOpaqueEntries(t *testing.T) {
@@ -1119,4 +1375,12 @@ func TestParseLeafrefAnnotation(t *testing.T) {
 			parse(b.FormatJSONIETF, true, []byte(`{"m:a":"7"}`))
 		})
 	}
+}
+
+func diagnosticsOf(err error) []b.Diagnostic {
+	var ve *b.ValidationErrors
+	if errors.As(err, &ve) {
+		return ve.Diagnostics()
+	}
+	return nil
 }

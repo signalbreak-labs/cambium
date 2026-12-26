@@ -115,6 +115,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   predicate, and `.` and `@name` in it refer to the entry. They referred to the
   first one. A second comparison, as in `l[k = 1 != 2]`, is no longer ignored.
 
+- `DataTree.AddDefaults` in the native backend resolves the conditions of all
+  the defaults together, also if one depends on a default in another top-level
+  node or module. It kept defaults with a false condition and left out others.
+
 - Native validation no longer rejects a valid `leafref` to an `identityref` or
   `instance-identifier` if the module imports another one with a prefix that is
   the name of the module in the value.
@@ -125,7 +129,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Native XPath queries using the descendant, preceding, or following axes
   now wait for pending conditions on the parents of a match. Element steps
   in a `when` skip the nodes it controls, and a node cannot read its own
-  value or children. Conditions that wait on each other are rejected,
+  value or children. A condition reads the final text of a union value, also
+  if another condition removes the target of a `leafref` in the union, and is
+  resolved again if necessary. Conditions that wait on each other are rejected,
   including conditional siblings that select each other through `*` or
   `node()`. `enum-value()`, `bit-is-set()` and `deref()` no longer crash the
   process on a node parsed as opaque, or on a missing mandatory node whose own

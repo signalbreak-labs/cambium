@@ -169,6 +169,78 @@ func BenchmarkLeafref(bm *testing.B) {
 	}
 }
 
+// BenchmarkConditionOnEveryEntry resolves conditions that find an entry whose key
+// has a union type, and conditions that remove a default from each entry.
+func BenchmarkConditionOnEveryEntry(bm *testing.B) {
+	const entries = 2000
+	for _, tc := range []struct{ name, key, condition string }{
+		{"find", "union {type instance-identifier; type uint32;}", "../../l[k = current()/../id]"},
+		{"remove", "union {type instance-identifier; type uint32;}", "not(../id)"},
+	} {
+		bm.Run(tc.name, func(bm *testing.B) {
+			ctx := constraintContext(bm, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container c {
+  list l {key k; when "true()"; leaf k {type %s}}
+  list r {key id; leaf id {type string;} leaf y {type string; default yes; when %q;} container n {when "../y"; leaf z {type string; default yes; when "../../y";}}}
+ }
+}`, tc.key, tc.condition))
+			var l, r strings.Builder
+			for i := range entries {
+				fmt.Fprintf(&l, "<l><k>%d</k></l>", i)
+				fmt.Fprintf(&r, "<r><id>%d</id></r>", i)
+			}
+			doc := []byte(`<c xmlns="urn:m">` + l.String() + r.String() + `</c>`)
+			for bm.Loop() {
+				tree, err := ctx.Parse(cambium.FormatXML, cambium.ParseMode{Strict: true}, doc)
+				if err != nil {
+					bm.Fatal(err)
+				}
+				tree.Close()
+			}
+		})
+	}
+}
+
+// BenchmarkRemoveSubtree removes a container with many nodes, next to many nodes
+// that have a condition as well.
+func BenchmarkRemoveSubtree(bm *testing.B) {
+	const entries = 8000
+	for _, tc := range []struct{ name, condition string }{{"plain", ""}, {"conditional", `when "true()";`}} {
+		bm.Run(tc.name, func(bm *testing.B) {
+			ctx := constraintContext(bm, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf keep {type string;}
+ container d {when "/m:keep = 'yes'"; list l {key k; %s leaf k {type uint32;} leaf x {type string;}}}
+ list r {key k; when "true()"; leaf k {type uint32;}}
+}`, tc.condition))
+			var l, r strings.Builder
+			for i := range entries {
+				fmt.Fprintf(&l, "<l><k>%d</k><x>x</x></l>", i)
+				fmt.Fprintf(&r, `<r xmlns="urn:m"><k>%d</k></r>`, i)
+			}
+			doc := []byte(`<keep xmlns="urn:m">yes</keep><d xmlns="urn:m">` + l.String() + `</d>` + r.String())
+			for bm.Loop() {
+				bm.StopTimer()
+				tree, err := ctx.Parse(cambium.FormatXML, cambium.ParseMode{Strict: true}, doc)
+				if err != nil {
+					bm.Fatal(err)
+				}
+				if _, err := tree.SetValue("/m:keep", "no"); err != nil {
+					bm.Fatal(err)
+				}
+				bm.StartTimer()
+				if err := tree.Validate(cambium.ValidateMode{}); err != nil {
+					bm.Fatal(err)
+				}
+				bm.StopTimer()
+				tree.Close()
+				bm.StartTimer()
+			}
+		})
+	}
+}
+
 // BenchmarkSelectRepeatedValue finds all the entries of a leaf-list that has one
 // value many times. They have the same hash.
 func BenchmarkSelectRepeatedValue(bm *testing.B) {

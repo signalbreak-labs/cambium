@@ -30,84 +30,367 @@ function(replace_range first last after)
     set(source "${source}" PARENT_SCOPE)
 endfunction()
 
-# A parent whose when becomes false can still have pending descendants.
-# Drop the descendants before freeing them, retaining traversal order.
-replace_once([=[
-                assert(0 && "Please contact libyang support with the use-case that triggered this assert.");
-                // ly_set_rm_index(node_when, idx, NULL);
-]=] [=[
-                ly_set_rm_index_ordered(node_when, idx, NULL);
-]=])
-
 # Opaque children have no schema or typed value to remove from the queue.
 replace_once("            if ((iter->schema->nodetype & LYD_NODE_TERM) &&"
              "            if (iter->schema && (iter->schema->nodetype & LYD_NODE_TERM) &&")
 
-# The pinned engine uses LYD_WHEN_TRUE both for XPath visibility and as
-# permission to remove a default or previously valid node. While conditions
-# are pending save the latter separately using a private, unused node flag.
-replace_once([=[
-static LY_ERR
-lyd_validate_unres_when(struct lyd_node **tree, const struct lys_module *mod, struct ly_set *node_when,
-        uint32_t val_opts, uint32_t xpath_options, struct ly_set *node_types, struct lyd_node **diff)
+# A condition can depend on another one, also through the text of a union value,
+# whose type can depend on whether another node exists. The pinned engine removes
+# a node as soon as its condition is false, so a text that changes later removed
+# the wrong nodes, which cannot be undone. Only hide such nodes, and repeat with
+# the types that result until nothing changes. Then remove what is still hidden
+# and report what is wrong in the final data.
+#
+# LYD_WHEN_TRUE is also the permission to remove a default or previously valid
+# node. Save it in a private, unused node flag. The nodes stay in the queue, so
+# that their conditions can be resolved again.
+replace_range([=[
+/**
+ * @brief Evaluate when conditions of collected unres nodes.
 ]=] [=[
-#define CAM_PREVIOUS_WHEN 0x10u
+LY_ERR
+lyd_validate_unres(struct lyd_node **tree, const struct lys_module *mod, enum lyd_type data_type,
+]=] [=[
+#define CAM_PREVIOUS_WHEN 0x10u  /**< the condition was true before, a node without it is not removed but wrong */
+#define CAM_WAS_TRUE 0x40u       /**< the condition was true in the previous round */
+#define CAM_MAX_PASSES 10        /**< for references between values, more follow with the next round */
 
+static void
+cam_restore_when(void *ptr)
+{
+    struct lyd_node *node = ptr;
+
+    if (node) {
+        node->flags |= (node->flags & CAM_PREVIOUS_WHEN) ? LYD_WHEN_TRUE : 0;
+        node->flags &= ~(CAM_PREVIOUS_WHEN | CAM_WHEN_FALSE | CAM_WAS_TRUE);
+    }
+}
+
+static const struct lysc_type *
+cam_meta_type(const struct lyd_meta *meta)
+{
+    const struct lysc_type *type = NULL;
+
+    lyplg_ext_get_storage(meta->annotation, LY_STMT_TYPE, sizeof type, (const void **)&type);
+    return type;
+}
+
+/* The type of a value in the union can depend on whether another node exists. */
+static ly_bool
+cam_can_change(const struct lysc_type *type)
+{
+    return (type->basetype == LY_TYPE_UNION) && cam_needs_instance(type);
+}
+
+/* Evaluate the conditions that are not decided. Without waiting for others, which
+ * is LYXP_IGNORE_WHEN, evaluate all of them. If not to @p report it, a condition
+ * that is false or fails can still become true and is one of the @p pending. */
 static LY_ERR
-lyd_validate_unres_when(struct lyd_node **tree, const struct lys_module *mod, struct ly_set *node_when,
-        uint32_t val_opts, uint32_t xpath_options, struct ly_set *node_types, struct ly_set *meta_types, struct lyd_node **diff)
-]=])
-replace_once([=[
-        /* evaluate all when expressions that affect this node's existence */
-]=] [=[
-        /* A disabled ancestor removes even a newly supplied child. */
-        const struct lyd_node *ancestor = node->parent;
-        while (ancestor && !(ancestor->flags & CAM_PREVIOUS_WHEN)) {
-            ancestor = ancestor->parent;
+lyd_validate_unres_when(const struct lyd_node *tree, struct ly_set *node_when, uint32_t val_opts, uint32_t xpath_options,
+        ly_bool report, uint32_t *pending)
+{
+    LY_ERR r, rc = LY_SUCCESS;
+    const struct lysc_when *disabled;
+    const struct lyd_node *parent;
+    struct lyd_node *node;
+    uint32_t i;
+    ly_bool wait;
+
+    *pending = 0;
+    for (i = node_when->count; i; --i) {
+        node = node_when->dnodes[i - 1];
+        if (!node || (!(xpath_options & LYXP_IGNORE_WHEN) && (node->flags & (LYD_WHEN_TRUE | CAM_WHEN_FALSE)))) {
+            continue;
         }
-        if (ancestor) {
+
+        /* a removed ancestor removes even a newly supplied child, whatever its condition is */
+        wait = 0;
+        for (parent = node->parent; parent && !(parent->flags & CAM_WHEN_FALSE); parent = parent->parent) {
+            wait |= (parent->flags & (CAM_PREVIOUS_WHEN | LYD_WHEN_TRUE)) == CAM_PREVIOUS_WHEN;
+        }
+        if (parent) {
+            continue;
+        } else if (wait) {
+            ++(*pending);
             continue;
         }
 
         /* evaluate all when expressions that affect this node's existence */
-]=])
-replace_once([=[
-                if (node->flags & LYD_WHEN_TRUE) {
-                    /* autodelete */
-]=] [=[
-                if (node->flags & (LYD_WHEN_TRUE | CAM_PREVIOUS_WHEN)) {
-                    /* Drop pending annotations before their owners disappear. */
-                    for (uint32_t j = meta_types ? meta_types->count : 0; j; --j) {
-                        struct lyd_meta *meta = meta_types->objs[j - 1];
-                        for (ancestor = meta->parent; ancestor; ancestor = ancestor->parent) {
-                            if (ancestor == node) {
-                                ly_set_rm_index(meta_types, j - 1, NULL);
-                                break;
-                            }
-                        }
-                    }
-                    /* autodelete */
-]=])
-replace_once("                node->flags |= LYD_WHEN_TRUE;"
-             "                node->flags = (node->flags & ~CAM_PREVIOUS_WHEN) | LYD_WHEN_TRUE;")
-replace_once("node_when, val_opts, when_xp_opts, node_types, diff);"
-             "node_when, val_opts, when_xp_opts, node_types, meta_types, diff);")
-
-# Operation queues can also stop making progress. A cycle through a
-# descendant selector need not have been caught by the schema compiler.
-replace_once([=[
-            /* there could have been no cyclic when dependencies, checked during compilation */
-            assert((rc == LY_EVALID) && (val_opts & LYD_VALIDATE_MULTI_ERROR));
-
-            /* when condition was validated and it is not satisfied, error printed, if kept in the set the following
-             * unres (for the next module) can fail this assert */
-]=] [=[
-            if (!rc && !(val_opts & LYD_VALIDATE_OPERATIONAL)) {
-                LOGERR(LYD_CTX(node_when->dnodes[0]), LY_EINCOMPLETE, "Unresolved when condition on %s.",
-                        node_when->dnodes[0]->schema->name);
-                rc = LY_EINCOMPLETE;
-                goto cleanup;
+        node->flags &= ~(LYD_WHEN_TRUE | CAM_WHEN_FALSE);
+        r = lyd_validate_node_when(tree, node, node->schema, xpath_options, &disabled);
+        if (r == LY_EINCOMPLETE) {
+            ++(*pending);
+        } else if (r && !report && (r != LY_EMEM)) {
+            /* a function can fail for a text that is not the final one */
+            ++(*pending);
+        } else if (r) {
+            /* error, printed once */
+            node_when->objs[i - 1] = NULL;
+            cam_restore_when(node);
+            LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+        } else if (!disabled) {
+            node->flags |= LYD_WHEN_TRUE;
+        } else if (node->flags & CAM_PREVIOUS_WHEN) {
+            node->flags |= CAM_WHEN_FALSE;
+        } else if (!report) {
+            ++(*pending);
+        } else {
+            node_when->objs[i - 1] = NULL;
+            if (val_opts & LYD_VALIDATE_OPERATIONAL) {
+                /* only a warning */
+                LOGWRN(LYD_CTX(node), "When condition \"%s\" not satisfied.", disabled->cond->expr);
+            } else {
+                /* invalid data */
+                LOGVAL(LYD_CTX(node), node, LY_VCODE_NOWHEN, disabled->cond->expr);
+                r = LY_EVALID;
+                LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
             }
+        }
+    }
+
+cleanup:
+    return rc;
+}
+
+/* Evaluate conditions as long as there is progress. */
+static LY_ERR
+cam_resolve_pending(const struct lyd_node *tree, struct ly_set *node_when, uint32_t val_opts, uint32_t xpath_options,
+        ly_bool report, uint32_t *pending)
+{
+    LY_ERR r, rc = LY_SUCCESS;
+    uint32_t before, *prev_lo = NULL, temp_lo = 0;
+
+    if (!report) {
+        prev_lo = ly_temp_log_options(&temp_lo);
+    }
+    *pending = UINT32_MAX;
+    do {
+        before = *pending;
+        r = lyd_validate_unres_when(tree, node_when, val_opts, xpath_options, report, pending);
+        LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+    } while (*pending && (*pending < before));
+
+cleanup:
+    if (!report) {
+        ly_temp_log_options(prev_lo);
+    }
+    return rc;
+}
+
+static LY_ERR
+cam_update_union(const struct lysc_type *type, struct lyd_value *value, const struct lyd_node *node,
+        const struct lyd_node *tree, ly_bool *changed)
+{
+    LY_ERR rc;
+    struct ly_err_item *err = NULL;
+    const struct lysc_type *before;
+
+    if (!cam_can_change(type)) {
+        return LY_SUCCESS;
+    }
+
+    before = value->subvalue->value.realtype;
+    rc = LYSC_GET_TYPE_PLG(type->plugin_ref)->validate_tree(LYD_CTX(node), type, node, tree, value, &err);
+    ly_err_free(err);
+    LY_CHECK_RET(rc == LY_EMEM, rc);
+    if (value->subvalue->value.realtype != before) {
+        *changed = 1;
+    }
+    return LY_SUCCESS;
+}
+
+/* Give each union value the type that it has in the current data, where a
+ * reference can depend on other such values. Pending nodes exist for it, and
+ * a value that is not valid keeps its type until the final validation. */
+static LY_ERR
+cam_update_unions(const struct lyd_node *tree, const struct ly_set *node_types, const struct ly_set *meta_types)
+{
+    LY_ERR rc = LY_SUCCESS;
+    struct lyd_node_term *node;
+    struct lyd_meta *meta;
+    uint32_t i, pass, *prev_lo, temp_lo = 0;
+    ly_bool changed = 1;
+
+    prev_lo = ly_temp_log_options(&temp_lo);
+    for (pass = 0; changed && (pass < CAM_MAX_PASSES); ++pass) {
+        changed = 0;
+        for (i = 0; !rc && node_types && (i < node_types->count); ++i) {
+            node = node_types->objs[i];
+            rc = cam_update_union(((struct lysc_node_leaf *)node->schema)->type, &node->value, &node->node, tree, &changed);
+        }
+        for (i = 0; !rc && meta_types && (i < meta_types->count); ++i) {
+            meta = meta_types->objs[i];
+            rc = cam_update_union(cam_meta_type(meta), &meta->value, meta->parent, tree, &changed);
+        }
+    }
+    ly_temp_log_options(prev_lo);
+    return rc;
+}
+
+/* What the next round depends on: the types of the union values and, if conditions
+ * do not wait for each other, which nodes are hidden. */
+static uint64_t
+cam_when_state(const struct ly_set *node_when, const struct ly_set *node_types, const struct ly_set *meta_types)
+{
+    const uint64_t prime = 1099511628211u;
+    uint64_t state = 0;
+    const struct lyd_node_term *node;
+    const struct lyd_meta *meta;
+    uint32_t i;
+
+    for (i = 0; node_when && (i < node_when->count); ++i) {
+        state = (state + ((node_when->objs[i] && (node_when->dnodes[i]->flags & CAM_WHEN_FALSE)) ? 2 : 1)) * prime;
+    }
+    for (i = 0; node_types && (i < node_types->count); ++i) {
+        node = node_types->objs[i];
+        if (cam_can_change(((struct lysc_node_leaf *)node->schema)->type)) {
+            state = (state + (uintptr_t)node->value.subvalue->value.realtype) * prime;
+        }
+    }
+    for (i = 0; meta_types && (i < meta_types->count); ++i) {
+        meta = meta_types->objs[i];
+        if (cam_can_change(cam_meta_type(meta))) {
+            state = (state + (uintptr_t)meta->value.subvalue->value.realtype) * prime;
+        }
+    }
+    return state;
+}
+
+/* Remove the hidden nodes, and what is below them from the queues before. */
+static void
+cam_remove_hidden(struct lyd_node **tree, const struct lys_module *mod, struct ly_set *node_when,
+        struct ly_set *node_types, struct ly_set *meta_types, struct lyd_node **diff)
+{
+    struct lyd_node *node;
+    uint32_t i, used;
+
+    for (i = used = 0; node_types && (i < node_types->count); ++i) {
+        if (!cam_is_hidden(node_types->dnodes[i])) {
+            node_types->objs[used++] = node_types->objs[i];
+        }
+    }
+    if (node_types) {
+        node_types->count = used;
+    }
+    for (i = used = 0; meta_types && (i < meta_types->count); ++i) {
+        if (!cam_is_hidden(((struct lyd_meta *)meta_types->objs[i])->parent)) {
+            meta_types->objs[used++] = meta_types->objs[i];
+        }
+    }
+    if (meta_types) {
+        meta_types->count = used;
+    }
+    for (i = 0; i < node_when->count; ++i) {
+        node = node_when->dnodes[i];
+        if (node && cam_is_hidden(node->parent)) {
+            node_when->objs[i] = NULL;
+            cam_restore_when(node);
+        }
+    }
+    for (i = node_when->count; i; --i) {
+        node = node_when->dnodes[i - 1];
+        if (node && (node->flags & CAM_WHEN_FALSE)) {
+            node_when->objs[i - 1] = NULL;
+            cam_restore_when(node);
+            lyd_validate_autodel_node_del(tree, node, mod, 1, NULL, NULL, NULL, diff);
+        }
+    }
+}
+
+/* Resolve all conditions. If the data has @p failed before, do not report the
+ * ones that depend on each other in a circle, which the schema compiler does not
+ * always find. */
+static LY_ERR
+cam_resolve_when(struct lyd_node **tree, const struct lys_module *mod, struct ly_set *node_when, uint32_t when_xp_opts,
+        struct ly_set *node_types, struct ly_set *meta_types, uint32_t val_opts, ly_bool failed, struct lyd_node **diff)
+{
+    LY_ERR r, rc = LY_SUCCESS;
+    const struct ly_set *hidden = (when_xp_opts & LYXP_IGNORE_WHEN) ? node_when : NULL;
+    const struct lyd_node *unresolved = NULL;
+    struct lyd_node *node;
+    uint64_t state, before, saved;
+    uint32_t i, pending = 0, round = 0, save = 1;
+
+    for (i = 0; i < node_when->count; ++i) {
+        node = node_when->dnodes[i];
+        node->flags |= (node->flags & LYD_WHEN_TRUE) ? CAM_PREVIOUS_WHEN : 0;
+    }
+    LY_CHECK_GOTO(rc = cam_update_unions(*tree, node_types, meta_types), cleanup);
+    if (!node_when->count) {
+        goto cleanup;
+    }
+
+    state = saved = cam_when_state(hidden, node_types, meta_types);
+    while (1) {
+        before = state;
+        for (i = 0; i < node_when->count; ++i) {
+            if ((node = node_when->dnodes[i])) {
+                node->flags &= ~CAM_WAS_TRUE;
+                node->flags |= (node->flags & LYD_WHEN_TRUE) ? CAM_WAS_TRUE : 0;
+                node->flags &= hidden ? ~0u : ~(LYD_WHEN_TRUE | CAM_WHEN_FALSE);
+            }
+        }
+        r = cam_resolve_pending(*tree, node_when, val_opts, when_xp_opts, 0, &pending);
+        LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+        r = cam_update_unions(*tree, node_types, meta_types);
+        LY_CHECK_ERR_GOTO(r, rc = r, cleanup);
+
+        state = cam_when_state(hidden, node_types, meta_types);
+        if (state == before) {
+            unresolved = NULL;
+            break;
+        }
+        for (i = 0; i < node_when->count; ++i) {
+            node = node_when->dnodes[i];
+            if (node && (!(node->flags & LYD_WHEN_TRUE) != !(node->flags & CAM_WAS_TRUE))) {
+                unresolved = node;
+            }
+        }
+        if (state == saved) {
+            /* it repeats forever, which matters only if a condition changes on the way */
+            break;
+        }
+        if (++round == save) {
+            /* compare with later states, less and less often to find a circle of any length */
+            saved = state;
+            save *= 2;
+            unresolved = NULL;
+        }
+    }
+
+    if (!unresolved || failed || rc || (val_opts & LYD_VALIDATE_OPERATIONAL)) {
+        unresolved = NULL;
+        cam_remove_hidden(tree, mod, node_when, node_types, meta_types, diff);
+        if (pending) {
+            r = cam_resolve_pending(*tree, node_when, val_opts, when_xp_opts, 1, &pending);
+            LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+        }
+        if (pending && !rc && !failed && !(val_opts & LYD_VALIDATE_OPERATIONAL)) {
+            for (i = 0; !node_when->objs[i] || (node_when->dnodes[i]->flags & LYD_WHEN_TRUE); ++i) {}
+            unresolved = node_when->dnodes[i];
+        }
+    }
+    if (unresolved) {
+        LOGERR(LYD_CTX(unresolved), LY_EINCOMPLETE, "Unresolved when condition on %s.", unresolved->schema->name);
+        rc = LY_EINCOMPLETE;
+    }
+
+cleanup:
+    ly_set_clean(node_when, cam_restore_when);
+    return rc;
+}
+
+]=])
+replace_range([=[
+        /* evaluate all when conditions */
+]=] [=[
+    }
+
+    if (node_types && node_types->count) {
+        /* finish incompletely validated terminal values (traverse from the end for efficient set removal) */
+]=] [=[
+        r = cam_resolve_when(tree, mod, node_when, when_xp_opts, node_types, meta_types, val_opts, rc ? 1 : 0, diff);
+        LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
 ]=])
 
 # Data from an extension, such as a mounted schema, ends the walk of the whole
@@ -155,60 +438,10 @@ replace_once([=[
     if (*tree) {
         *tree = lyd_first_sibling(*tree);
     }
-    for (i = 0; i < node_when.count; ++i) {
-        iter = node_when.dnodes[i];
-        if (iter->flags & LYD_WHEN_TRUE) {
-            iter->flags = (iter->flags & ~LYD_WHEN_TRUE) | CAM_PREVIOUS_WHEN;
-        }
-    }
-
-    uint32_t before;
-    do {
-        before = node_when.count;
-        r = lyd_validate_unres_when(tree, NULL, &node_when, val_opts, 0, &node_types, &meta_types, diff);
-        LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
-    } while (node_when.count && (node_when.count < before));
-
-    if (node_when.count && !rc && !(val_opts & LYD_VALIDATE_OPERATIONAL)) {
-        LOGERR(ctx, LY_EINCOMPLETE, "Unresolved when condition on %s.", node_when.dnodes[0]->schema->name);
-        rc = LY_EINCOMPLETE;
-        goto cleanup;
-    }
-    ly_set_clean(&node_when, cam_restore_when);
+    r = cam_resolve_when(tree, NULL, &node_when, 0, &node_types, &meta_types, val_opts, rc ? 1 : 0, diff);
+    LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
     r = lyd_validate_unres(tree, NULL, LYD_TYPE_DATA_YANG, NULL, 0, &node_types, &meta_types, NULL, val_opts, diff);
     LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
-]=])
-# Restore provisional visibility before continuing after recoverable errors,
-# and also on every early exit. Only unresolved nodes remain in the set.
-replace_once([=[
-LY_ERR
-lyd_validate(struct lyd_node **tree, const struct lys_module *module, const struct ly_ctx *ctx, uint32_t val_opts,
-]=] [=[
-static void
-cam_restore_when(void *ptr)
-{
-    struct lyd_node *node = ptr;
-
-    if (node->flags & CAM_PREVIOUS_WHEN) {
-        node->flags = (node->flags & ~CAM_PREVIOUS_WHEN) | LYD_WHEN_TRUE;
-    }
-}
-
-LY_ERR
-lyd_validate(struct lyd_node **tree, const struct lys_module *module, const struct ly_ctx *ctx, uint32_t val_opts,
-]=])
-replace_once([=[
-    ly_set_erase(&node_when, NULL);
-    ly_set_erase(&node_types, NULL);
-    ly_set_erase(&meta_types, NULL);
-    ly_set_erase(&ext_val, free);
-    ly_set_erase(&mod_set, NULL);
-]=] [=[
-    ly_set_erase(&node_when, cam_restore_when);
-    ly_set_erase(&node_types, NULL);
-    ly_set_erase(&meta_types, NULL);
-    ly_set_erase(&ext_val, free);
-    ly_set_erase(&mod_set, NULL);
 ]=])
 # A missing mandatory node or minimum can depend on a failed explicit when.
 # Propagate an incomplete evaluation, as for must, instead of converting it
@@ -277,7 +510,15 @@ LY_ERR cam_resolve_leafref(const struct lysc_type_leafref *lref, const struct ly
         uint32_t options);
 LY_ERR cam_union_member(const struct ly_ctx *ctx, const struct lysc_type_union *type, uint32_t index,
         const struct lyd_value_union *value, struct lyd_value *member);
-uint32_t cam_union_first(const struct lyd_value_union *value);")
+uint32_t cam_union_first(const struct lyd_value_union *value);
+ly_bool cam_needs_instance(const struct lysc_type *type);
+
+/* Private node flag: the condition is false, so the node does not exist for any
+ * expression or reference, and validation removes it. */
+#define CAM_WHEN_FALSE 0x20u
+
+/* Whether the node or an ancestor has the flag. */
+ly_bool cam_is_hidden(const struct lyd_node *node);")
 file(WRITE "${header}" "${source}")
 
 # For //name, the initial child expansion is only a traversal frontier.
@@ -612,12 +853,23 @@ cam_contains(const struct lyd_node *parent, const struct lyd_node *node)
     return node ? 1 : 0;
 }
 
+ly_bool
+cam_is_hidden(const struct lyd_node *node)
+{
+    while (node && !(node->flags & CAM_WHEN_FALSE)) {
+        node = node->parent;
+    }
+    return node ? 1 : 0;
+}
+
 static ly_bool
 cam_when_hides(const struct lyxp_set *set, const struct lyd_node *node)
 {
     const struct lysc_node *schema;
 
-    if (!set->when) {
+    if (node->flags & CAM_WHEN_FALSE) {
+        return 1;
+    } else if (!set->when) {
         return 0;
     }
 
@@ -669,7 +921,7 @@ cam_first_value(const struct lyxp_set *set, const struct lyxp_set *arg, const st
 
 /* Whether validation can reject a value of the type for the data around it. A
  * union takes the next type then. */
-static ly_bool
+ly_bool
 cam_needs_instance(const struct lysc_type *type)
 {
     const struct lysc_type_union *type_u = (const struct lysc_type_union *)type;
@@ -1004,6 +1256,9 @@ replace_once([=[
         return LY_EINCOMPLETE;
     }
 ]=] [=[
+    if (set->when ? cam_is_hidden(node) : (node->flags & CAM_WHEN_FALSE)) {
+        return LY_ENOT;
+    }
     if (!(options & LYXP_IGNORE_WHEN) && (node != set->when_node)) {
         ly_bool pending = !(node->flags & LYD_WHEN_TRUE) && lysc_has_when(schema);
 
@@ -1601,7 +1856,8 @@ replace_once([=[
             sub = entries.dnodes[j];
 
             /* when check */
-            if (!(options & LYXP_IGNORE_WHEN) && (search || (sub != set->when_node)) && cam_when_hides(set, sub)) {
+            if ((sub->flags & CAM_WHEN_FALSE) ||
+                    (!(options & LYXP_IGNORE_WHEN) && (search || (sub != set->when_node)) && cam_when_hides(set, sub))) {
                 continue;
             } else if (!(options & LYXP_IGNORE_WHEN) && (sub != set->when_node) && sub->schema &&
                     lysc_has_when(sub->schema) && !(sub->flags & LYD_WHEN_TRUE)) {
@@ -2271,6 +2527,91 @@ replace_once([=[
     set_remove_node_hash(set, set->val.nodes[idx].node, set->val.nodes[idx].type);
 ]=])
 file(WRITE "${xpath}" "${source}")
+
+# Implicit nodes were added, and their conditions resolved, for each module and
+# each top-level node separately. Add all of them first, because a condition can
+# depend on another top-level node.
+set(new "${directory}/tree_data_new.c")
+file(SHA256 "${new}" digest)
+if(NOT digest STREQUAL "0816c1481e7bd0a9f5f4ccdeea2d4cf898bf71607346afdc8eaf654e47d18a3b")
+    message(FATAL_ERROR "Review the libyang implicit node workaround for this version")
+endif()
+file(READ "${new}" source)
+replace_once([=[
+    const struct lys_module *mod;
+    struct lyd_node *d = NULL;
+    uint32_t i = 0;
+    LY_ERR rc = LY_SUCCESS;
+]=] [=[
+    const struct lys_module *mod;
+    struct lyd_node *root, *node;
+    struct ly_set node_when = {0};
+    struct ly_ht *getnext_ht = NULL;
+    uint32_t i = 0;
+    LY_ERR rc = LY_SUCCESS;
+]=])
+replace_once([=[
+        LY_CHECK_GOTO(rc = lyd_new_implicit_module(tree, mod, implicit_options, diff ? &d : NULL), cleanup);
+        if (d) {
+            /* merge into one diff */
+            lyd_insert_sibling(*diff, d, diff);
+
+            d = NULL;
+        }
+    }
+
+cleanup:
+]=] [=[
+        /* the hash table is for the top-level nodes of one module */
+        lyd_val_getnext_ht_free(getnext_ht);
+        getnext_ht = NULL;
+        LY_CHECK_GOTO(rc = lyd_val_getnext_ht_new(&getnext_ht), cleanup);
+        LY_CHECK_GOTO(rc = lyd_new_implicit(NULL, tree, NULL, mod, &node_when, NULL, NULL, implicit_options,
+                getnext_ht, diff), cleanup);
+    }
+
+    LY_LIST_FOR(*tree, root) {
+        LYD_TREE_DFS_BEGIN(root, node) {
+            if (node->schema && (node->schema->nodetype & LYD_NODE_INNER)) {
+                LY_CHECK_GOTO(rc = lyd_new_implicit(node, lyd_node_child_p(node), NULL, NULL, &node_when, NULL, NULL,
+                        implicit_options, getnext_ht, diff), cleanup);
+            }
+            LYD_TREE_DFS_END(root, node);
+        }
+    }
+
+    /* resolve when and remove any invalid defaults */
+    rc = lyd_validate_unres(tree, NULL, 0, &node_when, LYXP_IGNORE_WHEN, NULL, NULL, NULL, 0, diff);
+
+cleanup:
+    ly_set_erase(&node_when, NULL);
+    lyd_val_getnext_ht_free(getnext_ht);
+]=])
+file(WRITE "${new}" "${source}")
+
+# An instance-identifier does not refer to a hidden node. The condition of a list
+# has the same result for all entries, so none of them is left to be found.
+set(path "${directory}/path.c")
+file(SHA256 "${path}" digest)
+if(NOT digest STREQUAL "ae5557e5b6f8bcf18baea2c1625c5630c1cb5167161a7a8008db5dcf3149ded0")
+    message(FATAL_ERROR "Review the libyang data path workaround for this version")
+endif()
+file(READ "${path}" source)
+replace_once([=[
+        if (!node) {
+            /* no matching nodes */
+            break;
+        }
+]=] [=[
+        if (node && (node->flags & CAM_WHEN_FALSE)) {
+            node = NULL;
+        }
+        if (!node) {
+            /* no matching nodes */
+            break;
+        }
+]=])
+file(WRITE "${path}" "${source}")
 
 # A leafref is resolved by an expression with its value in it. The value has the
 # names of modules, not the prefixes of the schema, so do not convert it. A leafref
