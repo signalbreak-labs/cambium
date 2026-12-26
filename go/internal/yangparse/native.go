@@ -340,16 +340,30 @@ func (p *parser) scanDoubleQuoted() (string, error) {
 	startLine, startCol := p.line, p.col
 	quoteCol := p.tcol
 	p.advance() // opening "
+	start := p.pos
 
 	var texts []string
 	var endings []string
 	var cur strings.Builder
+	materialized := false
 	for {
 		if p.atEOF() {
 			return "", p.errf(startLine, startCol, "unterminated double-quoted string")
 		}
-		switch p.peek() {
+		// A literal can share its source bytes like a single-quoted argument.
+		// Start copying only when escapes or line trimming require decoding.
+		ch := p.peek()
+		if !materialized && (ch == '\\' || ch == '\n') {
+			cur.WriteString(p.src[start:p.pos])
+			materialized = true
+		}
+		switch ch {
 		case '"':
+			if !materialized {
+				value := p.src[start:p.pos]
+				p.advance()
+				return value, nil
+			}
 			p.advance()
 			texts = append(texts, cur.String())
 			return trimDoubleQuoted(texts, endings, quoteCol), nil
@@ -396,7 +410,9 @@ func (p *parser) scanDoubleQuoted() (string, error) {
 			// a CRLF must remain to be seen as the line break on the next iteration.
 			r, sz := utf8.DecodeRuneInString(p.src[p.pos:])
 			p.pos += sz
-			cur.WriteRune(r)
+			if materialized {
+				cur.WriteRune(r)
+			}
 			if r == '\t' {
 				p.tcol = nextTabStop(p.tcol)
 			} else {
