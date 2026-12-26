@@ -604,7 +604,7 @@ has no roots to select. Unknown, unimplemented and rootless modules,
 give operational errors. The check also scans the candidate for unevaluated
 `when` conditions on nodes under other modules' roots. If it finds one, it
 returns an operational error before changing the tree. This can happen with
-parse-only inputs. Use full validation instead.
+parse-only inputs, or after a failed validation. Use full validation instead.
 Use `errors.As` to recover `*cambium.ValidationErrors`
 for data failures. Even with `MultiError`, the engine can stop early.
 

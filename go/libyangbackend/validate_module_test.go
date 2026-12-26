@@ -383,6 +383,70 @@ func TestValidateModuleNestedForeignWhen(t *testing.T) {
 	}
 }
 
+// A query that skips over parents must agree with full validation, whether it
+// ends in another module or below a pending parent of the selected module.
+func TestValidateModuleDescendantWhen(t *testing.T) {
+	ctx := constraintContext(t,
+		"peer", `module peer {
+ yang-version 1.1; namespace "urn:peer"; prefix p;
+ container top {
+   leaf on {type boolean;}
+   container box {when "../on = 'true'"; leaf mode {type string;}}
+ }
+ }`,
+		"local", `module local {
+ yang-version 1.1; namespace "urn:local"; prefix l; import peer {prefix p;}
+ container own {
+   leaf near {type string; when "//l:deep = 'v'";}
+   leaf far {type string; when "//p:mode = 'v'";}
+   container gate {when "/p:top/p:on = 'true'"; leaf deep {type string;}}
+ }
+ }`)
+	for _, tc := range []struct {
+		name, on, value string
+		valid           bool
+	}{
+		{"match", "true", "v", true},
+		{"other-value", "true", "w", false},
+		{"no-parent", "false", "", false},
+	} {
+		for _, leaf := range []string{"near", "far"} {
+			t.Run(tc.name+"/"+leaf, func(t *testing.T) {
+				peer, own := `{"peer:top":{"on":`+tc.on, `"local:own":{`
+				if tc.value != "" {
+					peer += fmt.Sprintf(`,"box":{"mode":%q}`, tc.value)
+					own += fmt.Sprintf(`"gate":{"deep":%q},`, tc.value)
+				}
+				tree := moduleData(t, ctx, peer+`}}`)
+				if err := tree.Validate(b.ValidateMode{}); err != nil {
+					t.Fatal(err)
+				}
+				doc := `{` + own + fmt.Sprintf(`%q:"x"}}`, leaf)
+				if err := tree.Merge(moduleData(t, ctx, doc), b.MergeOpts{}); err != nil {
+					t.Fatal(err)
+				}
+				full, err := tree.Duplicate()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer full.Close()
+				for name, err := range map[string]error{
+					"module": tree.ValidateModule("local", b.ValidateMode{}),
+					"full":   full.Validate(b.ValidateMode{}),
+				} {
+					if tc.valid {
+						if err != nil {
+							t.Errorf("%s: %v", name, err)
+						}
+					} else if d := moduleDiagnostics(t, err); d[0].ValidationCode != b.ValidationWhen {
+						t.Errorf("%s: wrong error %+v", name, d)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestValidateModuleRemoveOnlyRoot(t *testing.T) {
 	ctx := constraintContext(t,
 		"base", `module base {namespace "urn:base"; prefix b; leaf enabled {type boolean;}}`,
