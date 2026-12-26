@@ -298,6 +298,8 @@ replace_once([=[
 
 # RFC 7950 section 7.21.5 hides every node whose existence depends on the
 # condition being evaluated. Waiting for such a node would never finish.
+# If the condition belongs to the context node itself, that node remains as
+# a dummy without children.
 #
 # Descendant, following and preceding axes can also bypass a conditional
 # parent without selecting it. Stop at an ancestor shared with the context.
@@ -312,9 +314,6 @@ cam_when_governs(const struct lysc_when *when, const struct lysc_node *schema)
     struct lysc_when **list;
     LY_ARRAY_COUNT_TYPE u;
 
-    if (!when) {
-        return 0;
-    }
     do {
         list = lysc_node_when(schema);
         LY_ARRAY_FOR(list, u) {
@@ -335,6 +334,20 @@ cam_contains(const struct lyd_node *parent, const struct lyd_node *node)
         node = node->parent;
     }
     return node ? 1 : 0;
+}
+
+static ly_bool
+cam_when_hides(const struct lyxp_set *set, const struct lyd_node *node, const struct lysc_node *schema)
+{
+    if (!set->when) {
+        return 0;
+    }
+    if (cam_when_governs(set->when, schema)) {
+        return 1;
+    }
+    /* The context of a missing node is a detached dummy without a schema. */
+    return set->cur_node && set->cur_node->schema && (node != set->cur_node) &&
+            cam_when_governs(set->when, set->cur_node->schema) && cam_contains(set->cur_node, node);
 }
 
 /**
@@ -359,7 +372,7 @@ replace_once([=[
     if (!(options & LYXP_IGNORE_WHEN) && (node != set->cur_node)) {
         ly_bool pending = !(node->flags & LYD_WHEN_TRUE) && lysc_has_when(schema);
 
-        if (cam_when_governs(set->when, schema)) {
+        if (cam_when_hides(set, node, schema)) {
             return LY_ENOT;
         }
         if ((axis == LYXP_AXIS_DESCENDANT) || (axis == LYXP_AXIS_DESCENDANT_OR_SELF) ||
@@ -368,7 +381,7 @@ replace_once([=[
                 if (!p->schema) {
                     continue;
                 }
-                if (cam_when_governs(set->when, p->schema)) {
+                if (cam_when_hides(set, p, p->schema)) {
                     return LY_ENOT;
                 }
                 if (!(p->flags & LYD_WHEN_TRUE) && lysc_has_when(p->schema)) {
@@ -382,18 +395,19 @@ replace_once([=[
     }
 ]=])
 # Named child steps find a single instance by hash. Apply the same rules,
-# including visibility of the context node.
+# including visibility of the context node. A dummy has no key or value, so
+# it cannot match a predicate (inst).
 replace_once([=[
         if (!(options & LYXP_IGNORE_WHEN) && sub && lysc_has_when(sub->schema) && !(sub->flags & LYD_WHEN_TRUE)) {
             ret = LY_EINCOMPLETE;
             goto cleanup;
         }
 ]=] [=[
-        if (!(options & LYXP_IGNORE_WHEN) && sub && sub->schema && (sub != set->cur_node)) {
-            if (cam_when_governs(set->when, sub->schema)) {
+        if (!(options & LYXP_IGNORE_WHEN) && sub && sub->schema && (inst || (sub != set->cur_node))) {
+            if (cam_when_hides(set, sub, sub->schema)) {
                 continue;
             }
-            if (lysc_has_when(sub->schema) && !(sub->flags & LYD_WHEN_TRUE)) {
+            if ((sub != set->cur_node) && lysc_has_when(sub->schema) && !(sub->flags & LYD_WHEN_TRUE)) {
                 ret = LY_EINCOMPLETE;
                 goto cleanup;
             }
