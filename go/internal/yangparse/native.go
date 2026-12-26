@@ -26,6 +26,7 @@ type parser struct {
 	col  int // 1-based rune column within the current line (for diagnostics)
 	tcol int // 1-based tab-expanded column (tabs advance to the next multiple of 8)
 
+	onDeviation         func(*Statement, int, int)
 	allowPatternEscapes bool
 	inPattern           bool // set while scanning a pattern statement argument
 	warnings            []Warning
@@ -33,7 +34,7 @@ type parser struct {
 
 // parseDocument scans the whole input into ordered top-level statements.
 func parseDocument(input, name string, opts ParseOptions) ([]*Statement, []Warning, error) {
-	p := &parser{src: input, name: name, line: 1, col: 1, tcol: 1, allowPatternEscapes: opts.AllowPatternEscapes}
+	p := &parser{src: input, name: name, line: 1, col: 1, tcol: 1, allowPatternEscapes: opts.AllowPatternEscapes, onDeviation: opts.OnDeviation}
 	var stmts []*Statement
 	for {
 		if err := p.skipSeparators(); err != nil {
@@ -143,7 +144,7 @@ func (p *parser) skipSeparators() error {
 
 // parseStatement parses one statement and its block, recursively.
 func (p *parser) parseStatement() (*Statement, error) {
-	kwLine, kwCol := p.line, p.col
+	start, kwLine, kwCol := p.pos, p.line, p.col
 	keyword, err := p.scanKeyword()
 	if err != nil {
 		return nil, err
@@ -198,6 +199,9 @@ func (p *parser) parseStatement() (*Statement, error) {
 		}
 	default:
 		return nil, p.errf(p.line, p.col, "expected ';' or '{' after statement %q", keyword)
+	}
+	if p.onDeviation != nil && st.Keyword == "deviation" {
+		p.onDeviation(st, start, p.pos)
 	}
 	return st, nil
 }
@@ -371,6 +375,7 @@ func (p *parser) scanDoubleQuoted() (string, error) {
 				}
 				r, _ := utf8.DecodeRuneInString(p.src[p.pos:])
 				p.warnings = append(p.warnings, Warning{
+					Offset:  p.pos - 1,
 					File:    p.name,
 					Line:    p.line,
 					Column:  p.col,

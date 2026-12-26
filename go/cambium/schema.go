@@ -1139,6 +1139,7 @@ func (r Revision) MatchingExtensions(module, name string) []Extension {
 }
 
 type moduleData struct {
+	rewrites    []SourceRewrite
 	ctx         *Context
 	name        string
 	namespace   string

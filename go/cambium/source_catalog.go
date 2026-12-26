@@ -43,6 +43,11 @@ func (b *ContextBuilder) RegisterSourcePaths(paths ...string) error {
 		if err != nil {
 			return wrap("context builder", err)
 		}
+		for _, s := range b.ctx.correctedSources {
+			if abs == s.path || identity.kind == "module" && identity.name == s.name {
+				return wrap("context builder", fmt.Errorf("source %s conflicts with corrected module %q", abs, s.name))
+			}
+		}
 		if existing := catalog[identity]; existing != "" && existing != abs && !sameResolvedSourcePath(existing, abs) {
 			return wrap("context builder", fmt.Errorf("conflicting registered %s %q revision %q: %s and %s", identity.kind, identity.name, identity.revision, existing, abs))
 		}

@@ -15,13 +15,18 @@ import (
 )
 
 const (
-	maxInputBytes     = 64 << 20
+	// MaxInputBytes is the per-document parser and source correction limit.
+	MaxInputBytes     = 64 << 20
 	maxStatementDepth = 10000
 )
 
 // ParseOptions selects optional parser relaxations. The zero value is the
 // strict RFC 7950 behavior.
 type ParseOptions struct {
+	// OnDeviation receives the half-open byte span of each parsed deviation.
+	// Only source correction needs spans, so ordinary statements store none.
+	OnDeviation func(stmt *Statement, start, end int)
+
 	// AllowPatternEscapes preserves unknown backslash escapes (for example
 	// \*) in double-quoted pattern statement arguments instead of rejecting
 	// them. Real-world vendor modules write regex escapes that way even
@@ -34,6 +39,7 @@ type ParseOptions struct {
 // Warning is a non-fatal parse diagnostic recorded while a ParseOptions
 // relaxation repaired vendor source.
 type Warning struct {
+	Offset  int // byte offset of the backslash
 	File    string
 	Line    int
 	Column  int
@@ -76,8 +82,8 @@ func ReadFile(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if info.Size() > maxInputBytes {
-		return "", fmt.Errorf("%s: YANG input is %d bytes, exceeds maximum %d bytes", displayName(path), info.Size(), maxInputBytes)
+	if info.Size() > MaxInputBytes {
+		return "", fmt.Errorf("%s: YANG input is %d bytes, exceeds maximum %d bytes", displayName(path), info.Size(), MaxInputBytes)
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -93,8 +99,8 @@ func CheckInputBounds(input, name string) error {
 }
 
 func checkInputBounds(input, name string) error {
-	if len(input) > maxInputBytes {
-		return fmt.Errorf("%s: YANG input is %d bytes, exceeds maximum %d bytes", displayName(name), len(input), maxInputBytes)
+	if len(input) > MaxInputBytes {
+		return fmt.Errorf("%s: YANG input is %d bytes, exceeds maximum %d bytes", displayName(name), len(input), MaxInputBytes)
 	}
 	if err := checkYangSourceCharacters(input, name); err != nil {
 		return err

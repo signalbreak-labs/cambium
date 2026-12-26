@@ -24,7 +24,7 @@ var ErrContextClosed = libyang.ErrContextClosed
 
 // ErrContextFrozen is returned, wrapped in an *Error with RuleCodeContext, by
 // LoadModule and LoadModuleFromPath once the Context has created a data tree
-// (Parse, ParseOp, or NewData). The freeze is permanent for that Context.
+// or completed a batch with corrected sources. The freeze is permanent.
 var ErrContextFrozen = libyang.ErrContextFrozen
 
 // Format is an on-wire encoding. Every format is produced by a single ordered
@@ -272,6 +272,7 @@ func wrap(op string, err error) error {
 // of recompiling the schema that live trees point at. Closing every tree does
 // not lift the freeze; use a new Context for a different module set.
 type Context struct {
+	report   LoadReport
 	raw      *libyang.RawContext
 	forestMu sync.Mutex
 	forest   *schemaForest

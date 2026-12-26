@@ -112,6 +112,19 @@ Backend/data-tier fixtures where both sides have a comparable backend.
     batch is atomic; the same physical path is idempotent, and different files
     with one kind/name/revision identity are rejected. Source files must remain
     unchanged until `Build`. `LoadReport` lists only sources actually loaded.
+  - Explicit source corrections are scoped to one module file. The loader
+    consumes an immutable snapshot without rewriting the original file.
+    Named normalizers run before deviation removal. Each edit must match
+    its input bytes and each deviation target must match exactly one
+    direct declaration by its decoded schema path. A missing match or a
+    corrected module unused at build time is a stale correction
+    (`CAMBIUM_E0001`). No partial context is published.
+    Go exposes `CorrectSource`, `ContextBuilder.RegisterCorrectedSources`
+    and the optional backend's `LoadModulesWithSources`. A corrected
+    module reserves one revision for both direct and imported loads.
+    With corrections, the native batch freezes its module set on success.
+    Both tiers expose `LoadReport().SourceRewrites()` with the file, line,
+    byte offset, rule, optional target, and before/after text for each edit.
   - YANG source accepted by `LoadModuleStr` / `LoadModuleFromPath` must be
     valid UTF-8 and use only legal RFC 7950 source characters: tab, carriage
     return, line feed, ordinary Unicode scalar values, and no other C0 control

@@ -74,7 +74,7 @@ func TestParseDepthIgnoresQuotedBraces(t *testing.T) {
 }
 
 func TestParseRejectsOversizedInput(t *testing.T) {
-	_, err := Parse(strings.Repeat(" ", maxInputBytes+1), "oversized.yang")
+	_, err := Parse(strings.Repeat(" ", MaxInputBytes+1), "oversized.yang")
 	if err == nil {
 		t.Fatal("Parse accepted oversized input")
 	}
@@ -573,7 +573,7 @@ func TestReadFileRejectsOversizedFileBeforeRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create oversized file: %v", err)
 	}
-	if err := file.Truncate(maxInputBytes + 1); err != nil {
+	if err := file.Truncate(MaxInputBytes + 1); err != nil {
 		_ = file.Close()
 		t.Fatalf("truncate oversized file: %v", err)
 	}

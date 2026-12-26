@@ -90,10 +90,9 @@ import (
 // ErrContextClosed is returned by RawContext operations invoked after Close.
 var ErrContextClosed = errors.New("libyang: context closed")
 
-// ErrContextFrozen is returned by RawContext module loads invoked after the
-// context created its first data tree. Loading then would make libyang
-// recompile the schema and free compiled nodes that live trees point at.
-var ErrContextFrozen = errors.New("libyang: context frozen: modules cannot be loaded after a data tree was created")
+// ErrContextFrozen is returned by module loads after the context creates its
+// first data tree or completes a batch with corrected sources.
+var ErrContextFrozen = errors.New("libyang: context frozen: modules cannot be loaded")
 
 // pinToOSThread pins the calling goroutine to its OS thread for one libyang
 // operation plus its error retrieval. libyang stores ly_err_item lists per
@@ -213,7 +212,7 @@ type RawContext struct {
 	live      int64 // outstanding RawDataTree/RawDataDiff that free ctx-owned data
 	closeReq  int32 // Close() requested
 	destroyed int32 // ly_ctx_destroy performed (exactly-once)
-	frozen    int32 // a data tree was created; module loads are refused (atomic)
+	frozen    int32 // module loads are refused (atomic)
 	// loadMu is held exclusively by module loads and shared by tree-creating
 	// calls until the context is frozen; afterwards those read only frozen.
 	loadMu sync.RWMutex
@@ -243,6 +242,13 @@ func newContext(options C.uint32_t) (*RawContext, error) {
 // LoadModules builds a private context so that a failed batch can be discarded
 // without exposing parsed but uncompiled modules to any caller.
 func LoadModules(searchPaths, names []string, implementReferences bool) (*RawContext, error) {
+	return LoadModulesWithSources(searchPaths, names, implementReferences, nil)
+}
+
+// LoadModulesWithSources resolves targeted modules from the given YANG text.
+// Every source must be consumed by this batch. A successful corrected context
+// is frozen to prevent later module loads from bypassing that snapshot.
+func LoadModulesWithSources(searchPaths, names []string, implementReferences bool, sources []ModuleSource) (*RawContext, error) {
 	// Keep the engine's operation-local diagnostics on one thread from the
 	// first deferred module load through compilation or cleanup.
 	defer pinToOSThread()()
@@ -254,7 +260,11 @@ func LoadModules(searchPaths, names []string, implementReferences bool) (*RawCon
 	if err != nil {
 		return nil, err
 	}
-	err = c.loadAndCompile(searchPaths, names)
+	if len(sources) == 0 {
+		err = c.loadAndCompile(searchPaths, names)
+	} else {
+		err = c.loadWithSources(searchPaths, names, sources)
+	}
 	if err != nil {
 		c.Close()
 		return nil, err
