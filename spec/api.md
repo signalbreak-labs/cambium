@@ -480,6 +480,14 @@ Backend/data-tier fixtures where both sides have a comparable backend.
     same filter to projections; `DefaultProjectionOptions()` does not set it.
     Under `ConfigOnly`, a config-false selection yields an empty projection
     without error, while an unresolvable selection path is still an error.
+  - A binding may build a reduced schema for a declared set of absolute
+    projection paths. Given unchanged, valid sources and the complete ordered
+    candidates, projections for those paths from the given origin must match
+    full compilation, including ancestor roles, keys and effective order.
+    Other paths and ancestor child lists may be incomplete. This scope does
+    not provide full model or data validation. Go's `BuildForSchemaPaths`
+    consumes an empty builder on success, returns a frozen context and
+    leaves path resolution to `ProjectSchemaPaths`.
   - Leafref paths resolve over the data tree: `..` moves to the nearest data
     ancestor and named steps look through choice and case nodes.
   - Bindings expose a versioned ordered schema projection for downstream schema

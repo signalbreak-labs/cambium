@@ -35,6 +35,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `Validate()` keeps its existing behavior. Apply defaults first if the lookup
   needs them. `ResolvedLeafRef.ResolvePathPrefix` resolves explicit prefixes in
   the declaring module or submodule.
+- [`ContextBuilder.BuildForSchemaPaths`](docs/guides/schema-memory.md)
+  can skip unrelated sibling augments when building a pure-Go context
+  for specific ordered projections from a known-valid model set (#73).
 
 ### Changed
 
