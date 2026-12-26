@@ -291,15 +291,22 @@ is false, validation fails. Inspect the diagnostic paths and codes. The first
 failure can change as dependencies resolve, and even `MultiError` can stop
 early if a later constraint depends on an invalid node.
 
-Validation during parsing uses a separate engine path. Both paths check
-the conditions of matching nodes and any intervening ancestors when an
-XPath query skips over a parent. This applies to `//m:mode` and to the
-`descendant`, `descendant-or-self`, `preceding`, and `following` axes.
-While a condition is evaluated, element steps skip the nodes added by its
-own `uses`, `augment`, `choice`, or `case`. A circular dependency between
-different conditions that leaves them unresolved fails validation.
-To check an assembled candidate with standalone validation, parse with
-`ParseOnly`, finish editing the tree, then call `Validate`.
+When an XPath query skips over a parent, the engine waits for the conditions
+of the matching nodes and of any parents in between. This applies to `//m:mode`
+and to the `descendant`, `descendant-or-self`, `preceding`, and `following`
+axes. While a `when` is evaluated, element steps skip the nodes it controls,
+as RFC 7950 section 7.21.5 requires.
+
+Conditions that wait on each other fail with an unresolved condition. Two
+conditional siblings can cause this by selecting each other through `*` or
+`node()`, so name the node you need. Unless an earlier validation error was
+collected, this failure has no `*ValidationErrors` to recover.
+
+Validation during parsing uses a separate engine path. It can evaluate a
+condition before the defaults it depends on are added or removed, and give a
+different answer from `Validate`. When conditions depend on defaults, or to
+check an assembled candidate, parse with `ParseOnly`, finish editing the
+tree, then call `Validate`.
 
 ```go
 if err := tree.Validate(cambium.ValidateMode{Present: true, MultiError: true}); err != nil {

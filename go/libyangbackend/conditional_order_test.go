@@ -273,8 +273,8 @@ func TestValidateRemoveConditionalRoot(t *testing.T) {
 	}
 }
 
-// A failed pass must retain the distinction between previously validated
-// data (eligible for automatic deletion) and invalid new input.
+// A rejected new node must not stop a later pass from removing data that was
+// valid before its condition became false.
 func TestValidateRetryAfterWhenError(t *testing.T) {
 	ctx := constraintContext(t, "retry", `module retry {
  yang-version 1.1; namespace "urn:retry"; prefix r;
@@ -512,8 +512,11 @@ func TestChildWhenIgnoresOwnNodes(t *testing.T) {
 			selectors = append(selectors, "not(m:a)", "not(m:a/m:r/m:x)")
 		}
 		if tc.name == "node" {
-			// The context node stays visible to its own condition.
-			selectors = []string{"//m:p/m:a", "/m:p/m:a"}
+			// RFC 7950 leaves the context node in place without its children.
+			selectors = []string{
+				"//m:p/m:a", "/m:p/m:a", "not(//m:p/m:a/m:r/m:x)",
+				"not(/m:p/m:a//m:x)", "not(descendant::m:x)", "not(.//m:x)",
+			}
 		}
 		for _, selector := range selectors {
 			t.Run(tc.name+"/"+selector, func(t *testing.T) {
@@ -525,6 +528,37 @@ func TestChildWhenIgnoresOwnNodes(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Two entries hold the same conditional container. Neither condition may
+// see, or wait for, the other instance.
+func TestWhenIgnoresOtherInstances(t *testing.T) {
+	for _, when := range []string{
+		"//m:enabled = 'true'", "/descendant::m:enabled = 'true'", "preceding::m:enabled = 'true'",
+		"/m:global/m:enabled = 'true' and count(//m:enabled) = 1",
+	} {
+		t.Run(when, func(t *testing.T) {
+			ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container global {leaf enabled {type boolean;}}
+ list port {
+  key name; leaf name {type string;}
+  container ospf {when "`+when+`"; container timers {leaf enabled {type boolean;}}}
+ }}`)
+			for _, enabled := range []bool{true, false} {
+				checkCondition(t, ctx, fmt.Sprintf(`{"m:global":{"enabled":%t},"m:port":[
+ {"name":"1","ospf":{"timers":{"enabled":true}}},{"name":"2","ospf":{"timers":{"enabled":true}}}]}`, enabled), enabled)
+			}
+		})
+	}
+	t.Run("list", func(t *testing.T) {
+		ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {leaf o {type string;} list l {key k; when "count(//m:p/m:l) = 1 and ../m:o = 'on'"; leaf k {type string;}}}}`)
+		for _, mode := range []string{"on", "off"} {
+			checkCondition(t, ctx, fmt.Sprintf(`{"m:p":{"o":%q,"l":[{"k":"1"},{"k":"2"}]}}`, mode), mode == "on")
+		}
+	})
 }
 
 // checkCondition runs doc through parse-time and standalone validation. An
@@ -671,6 +705,21 @@ func TestParseDescendantConditions(t *testing.T) {
 				if tc.name == "cycle" && err != nil && !strings.Contains(err.Error(), "Unresolved when condition") {
 					t.Errorf("multi=%t: expected unresolved condition, got %v", multi, err)
 				}
+				if tc.name != "cycle" {
+					continue
+				}
+				standalone, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(tc.doc))
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = standalone.Validate(b.ValidateMode{MultiError: multi})
+				standalone.Close()
+				if err == nil || !strings.Contains(err.Error(), "Unresolved when condition") {
+					t.Errorf("standalone multi=%t: expected unresolved condition, got %v", multi, err)
+				}
+			}
+			if tc.name != "cycle" {
+				checkCondition(t, ctx, tc.doc, tc.valid)
 			}
 		})
 	}
