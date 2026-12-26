@@ -1457,12 +1457,15 @@ Backend/data-tier fixtures where both sides have a comparable backend.
   including augmented descendants. The module must be implemented with at least
   one top-level data schema node. It accepts ordinary datastore nodes in native
   module order. It rejects `Present` and unevaluated `when` conditions on nodes
-  under other modules' roots, except inside `anydata`. Sibling modules supply their current values.
+  under other modules' roots, except inside `anydata`. A condition inside
+  `anydata` can still cause an operational error, but after the tree may have
+  changed. Sibling modules supply their current values.
   Their constraints, defaults and conditional data may change the outcome of a
   full check. Use full validation on a fresh candidate for acceptance decisions.
   Native validation invalidates existing handles even on failure. Module validation
   returns error diagnostics in engine order under `CAMBIUM_E0003`. Precondition
   failures have no validation diagnostics and leave the tree unchanged.
+  Other failures without diagnostics may have changed it.
   A compiled constraint snapshot lists effective must, when, leafref,
   mandatory (excluding list keys), positive minimum and finite maximum
   restrictions in schema traversal order. A module filter selects defining
