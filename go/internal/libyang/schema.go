@@ -1430,6 +1430,11 @@ func formatIdentityName(ident *C.struct_lysc_ident) string {
 	return fmt.Sprintf("%s:%s", modName, name)
 }
 
+// LYS_ORDBY_USER shares its bit with LYS_MAND_FALSE on non-collections.
+func isUserOrderedSchema(kind uint16, flags uint32) bool {
+	return (kind == lysList || kind == lysLeafList) && flags&lysOrdByUser != 0
+}
+
 func walkSchemaSiblings(first, parent *C.struct_lysc_node) []RawSchemaNode {
 	var out []RawSchemaNode
 	cur := first
@@ -1531,7 +1536,7 @@ func walkSchemaSiblings(first, parent *C.struct_lysc_node) []RawSchemaNode {
 			DefaultValues:       defaults,
 			MinElements:         minElements,
 			MaxElements:         maxElements,
-			OrderedByUser:       (flags & lysOrdByUser) != 0,
+			OrderedByUser:       isUserOrderedSchema(nt, flags),
 			IsKey:               (flags & lysKey) != 0,
 			KeyNames:            keyNames,
 			KeyIndices:          keyIndices,

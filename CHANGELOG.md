@@ -54,6 +54,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Native schema and diff handles now report user ordering only for lists
+  and leaf-lists. An explicit `mandatory false` on a leaf, choice,
+  `anydata` or `anyxml` could previously be mistaken for `ordered-by user`.
+
 - Failed native loads no longer leave a trailing slash in diagnostic paths
   from later parses on the same thread. For an in-place upgrade, run
   `env -u CAMBIUM_BUILD_DIR bash go/internal/libyang/build.sh` from the

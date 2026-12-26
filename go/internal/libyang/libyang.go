@@ -1557,7 +1557,7 @@ func (d *RawDataDiff) collectEdits(node *C.struct_lyd_node, yangMod *C.struct_ly
 					valueOK = true
 				}
 			}
-			isUserOrdered := schema != nil && (uint32(schema.flags)&uint32(C.LYS_ORDBY_USER)) != 0
+			isUserOrdered := schema != nil && isUserOrderedSchema(uint16(schema.nodetype), uint32(schema.flags))
 			*out = append(*out, RawDiffEdit{
 				Op:            op,
 				Path:          path,
