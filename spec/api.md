@@ -88,6 +88,14 @@ Backend/data-tier fixtures where both sides have a comparable backend.
   data `ValidateMode`, and `ContextFlags` are **composable flag structs**. Schema-source
   validation strictness is a separate builder-level `ValidationMode` enum.
 
+  The native Go backend also accepts `Context.ParseAt(path, format, mode, value)`.
+  At `/` it delegates to the full document parser. At any other absolute
+  instance path it accepts one RFC 7951 object for a container or keyed
+  list entry. Each list step requires quoted equality predicates for all
+  keys. The result includes ancestors and predicate keys. Supplied keys
+  must match the typed instance or parsing fails with `CAMBIUM_E0002`.
+  Unless `ParseOnly` is set, validation covers the entire constructed document.
+
   Module loading and enumeration:
   - Go exposes `NewContextBuilder(ContextFlags)` with `SearchPath`,
     `UnsetSearchPath`, `SearchPaths`, `RegisterSourcePaths`, `SetFeatures`, `SetFeaturePolicy`, `SetValidationMode`,
