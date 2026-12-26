@@ -141,6 +141,7 @@ func BenchmarkLeafref(bm *testing.B) {
 		{"host", "inet:host;", "abcd::%x"}, {"numbers", "union {type uint32; type decimal64 {fraction-digits 1;}}", "%d"},
 		{"instance", "union {type instance-identifier; type uint32;}", "%d"},
 		{"instance last", "union {type decimal64 {fraction-digits 1;} type instance-identifier;}", "%d.0"},
+		{"almost address", "union {type inet:ipv6-address; type string;}", "abcd:%d"},
 	} {
 		bm.Run(tc.name, func(bm *testing.B) {
 			ctx := constraintContext(bm, "other", fmt.Sprintf(`module other {
@@ -258,4 +259,30 @@ func benchmarkCorpus(b *testing.B, dir string) (ctx *cambium.Context, data []byt
 	}
 	b.Logf("loaded %d modules and %d input bytes", loaded, len(data))
 	return ctx, data
+}
+
+// A predicate is evaluated once if it does not depend on the entry.
+func BenchmarkSelectNestedPredicate(bm *testing.B) {
+	ctx := constraintContext(bm, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {list l {key k; leaf k {type string;}}}
+}`)
+	tree, err := ctx.Parse(cambium.FormatJSONIETF, cambium.ParseMode{Strict: true}, []byte(`{"m:p":{"l":[{"k":"a"},{"k":"b"},{"k":"c"}]}}`))
+	if err != nil {
+		bm.Fatal(err)
+	}
+	defer tree.Close()
+	expr := "/m:p/m:l/m:k"
+	for range 10 {
+		expr = "/m:p/m:l[m:k = " + expr + "]/m:k"
+	}
+	for bm.Loop() {
+		set, err := tree.Select(expr)
+		if err != nil {
+			bm.Fatal(err)
+		}
+		if n := set.Len(); n != 3 {
+			bm.Fatalf("%d nodes", n)
+		}
+	}
 }

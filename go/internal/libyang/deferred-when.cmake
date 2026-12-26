@@ -277,7 +277,7 @@ LY_ERR cam_resolve_leafref(const struct lysc_type_leafref *lref, const struct ly
         uint32_t options);
 LY_ERR cam_union_member(const struct ly_ctx *ctx, const struct lysc_type_union *type, uint32_t index,
         const struct lyd_value_union *value, struct lyd_value *member);
-uint32_t cam_union_index(const struct lyd_value_union *value);")
+uint32_t cam_union_first(const struct lyd_value_union *value);")
 file(WRITE "${header}" "${source}")
 
 # For //name, the initial child expansion is only a traversal frontier.
@@ -685,16 +685,14 @@ cam_needs_instance(const struct lysc_type *type)
     }
 }
 
-/* Whether validation cannot give the value another type of a union. It takes
- * the next one only if it rejects the type that the value has. */
+/* Whether validation cannot give the value another type of a union, also after
+ * other nodes have changed. It takes the first type that accepts the value. */
 static ly_bool
 cam_keeps_type(const struct lysc_type *type, struct lyd_value *value)
 {
     const struct lysc_type_union *type_u = (const struct lysc_type_union *)type;
     const struct lysc_type *member;
-    struct lyd_value *used;
-    ly_bool found = 0;
-    LY_ARRAY_COUNT_TYPE u;
+    uint32_t i;
 
     if (type->basetype == LY_TYPE_LEAFREF) {
         return !((const struct lysc_type_leafref *)type)->require_instance &&
@@ -703,18 +701,17 @@ cam_keeps_type(const struct lysc_type *type, struct lyd_value *value)
         return !cam_needs_instance(type);
     }
 
-    used = &value->subvalue->value;
-    LY_ARRAY_FOR(type_u->types, u) {
-        member = type_u->types[u];
+    for (i = cam_union_first(value->subvalue); i < LY_ARRAY_COUNT(type_u->types); ++i) {
+        member = type_u->types[i];
+        LY_CHECK_RET(cam_needs_instance(member), 0);
         if (member->basetype == LY_TYPE_LEAFREF) {
             member = ((const struct lysc_type_leafref *)member)->realtype;
         }
-        if (member == used->realtype) {
-            LY_CHECK_RET(!cam_keeps_type(type_u->types[u], used), 0);
-            found = 1;
+        if (member == value->subvalue->value.realtype) {
+            return 1;
         }
     }
-    return found;
+    return 0;
 }
 
 /* What enum-value() or bit-is-set() reads from a value. */
@@ -841,11 +838,9 @@ cam_deref(struct lyxp_set *set, const struct lyd_node *node, const struct lysc_t
         return rc;
     }
 
-    /* The stored type is only a guess until the value has been validated. The
-     * type that LYB has comes first, as in the validation. */
+    /* the stored type is only a guess until the value has been validated */
     used = &value->subvalue->value;
-    for (i = (value->subvalue->format == LY_VALUE_LYB) ? 0 : 1; i <= LY_ARRAY_COUNT(type_u->types); ++i) {
-        index = i ? i - 1 : cam_union_index(value->subvalue);
+    for (index = cam_union_first(value->subvalue); index < LY_ARRAY_COUNT(type_u->types); ++index) {
         type = type_u->types[index];
         lref = (const struct lysc_type_leafref *)type;
         if (((type->basetype == LY_TYPE_LEAFREF) ? lref->realtype : type) == used->realtype) {
@@ -1052,7 +1047,8 @@ cam_real_type(const struct lysc_node *leaf)
 struct cam_key {
     const struct lysc_node *schema;
     enum {CAM_TEXT, CAM_LITERAL, CAM_NUMBER} kind;
-    char *text;             /* for a number, the only text that is equal to it, or NULL */
+    char **texts;           /* sorted, for a number the only text that is equal to it, if there is one */
+    uint32_t count;
     long double number;
 };
 
@@ -1067,9 +1063,20 @@ struct cam_search {
     void *prefix_data;
 };
 
-/* limits of a search, there is a hash for each combination of types */
+/* limits of a search, there is a hash for each combination of texts and types */
 #define CAM_MAX_HASHES 64
 #define CAM_MAX_DEPTH 4
+
+static void
+cam_free_key(struct cam_key *key)
+{
+    uint32_t i;
+
+    for (i = 0; i < key->count; ++i) {
+        free(key->texts[i]);
+    }
+    free(key->texts);
+}
 
 static void
 cam_free_search(struct cam_search *search)
@@ -1077,7 +1084,7 @@ cam_free_search(struct cam_search *search)
     uint32_t i;
 
     for (i = 0; i < search->count; ++i) {
-        free(search->keys[i].text);
+        cam_free_key(&search->keys[i]);
     }
     free(search->keys);
     free(search->hashes);
@@ -1116,27 +1123,68 @@ cam_number_text(const struct lysc_type *type, long double num, char **str)
     return *str ? LY_SUCCESS : LY_EMEM;
 }
 
-/* Add the equality of a key and @p value. LY_ENOT is returned if it is not a
- * comparison with one text or number. */
+static int
+cam_compare_texts(const void *text1, const void *text2)
+{
+    return strcmp(*(char * const *)text1, *(char * const *)text2);
+}
+
+/* Get the different texts of the nodes in a set. */
+static LY_ERR
+cam_get_texts(struct cam_key *key, const struct lyxp_set *nodes)
+{
+    struct lyxp_set item = {0};
+    uint32_t i, last = 0;
+    LY_ERR rc;
+
+    key->texts = calloc(nodes->used, sizeof *key->texts);
+    LY_CHECK_RET(!key->texts, LY_EMEM);
+    for (i = 0; i < nodes->used; ++i) {
+        rc = set_comp_cast(&item, nodes, LYXP_SET_STRING, i);
+        if (!rc) {
+            key->texts[key->count++] = item.val.str;
+            item.val.str = NULL;
+        }
+        lyxp_set_free_content(&item);
+        LY_CHECK_RET(rc);
+    }
+
+    qsort(key->texts, key->count, sizeof *key->texts, cam_compare_texts);
+    for (i = 1; i < key->count; ++i) {
+        if (strcmp(key->texts[last], key->texts[i])) {
+            key->texts[++last] = key->texts[i];
+        } else {
+            free(key->texts[i]);
+        }
+    }
+    key->count = last + 1;
+    return LY_SUCCESS;
+}
+
+/* Add the equality of a key and @p value. LY_ENOT is returned if every entry is
+ * equal to it. */
 static LY_ERR
 cam_add_key(struct cam_search *search, const struct lysc_node *schema, struct lyxp_set *value)
 {
     struct cam_key *key, new = {.schema = schema};
+    char *text = NULL;
+    LY_ERR rc = LY_SUCCESS;
 
     switch (value->type) {
     case LYXP_SET_NODE_SET:
-        if (value->used != 1) {
-            return value->used ? LY_ENOT : CAM_NO_ENTRY;
-        }
+        LY_CHECK_RET(!value->used, CAM_NO_ENTRY);
         new.kind = CAM_TEXT;
+        LY_CHECK_GOTO(rc = cam_get_texts(&new, value), cleanup);
         break;
     case LYXP_SET_STRING:
         new.kind = (value->format == LY_VALUE_CANON) ? CAM_TEXT : CAM_LITERAL;
+        text = value->val.str;
+        value->val.str = NULL;
         break;
     case LYXP_SET_NUMBER:
         new.kind = CAM_NUMBER;
         new.number = value->val.num;
-        LY_CHECK_RET(cam_number_text(cam_real_type(schema), new.number, &new.text));
+        LY_CHECK_RET(cam_number_text(cam_real_type(schema), new.number, &text));
         break;
     case LYXP_SET_BOOLEAN:
         /* every entry has a key, and a node is true */
@@ -1144,17 +1192,21 @@ cam_add_key(struct cam_search *search, const struct lysc_node *schema, struct ly
     default:
         return LY_ENOT;
     }
-    if (new.kind != CAM_NUMBER) {
-        LY_CHECK_RET(lyxp_set_cast(value, LYXP_SET_STRING));
-        new.text = value->val.str;
-        value->val.str = NULL;
+    if (text) {
+        new.texts = malloc(sizeof *new.texts);
+        LY_CHECK_ERR_GOTO(!new.texts, free(text); rc = LY_EMEM, cleanup);
+        new.texts[new.count++] = text;
     }
 
     key = realloc(search->keys, (search->count + 1) * sizeof *key);
-    LY_CHECK_ERR_RET(!key, free(new.text), LY_EMEM);
+    LY_CHECK_ERR_GOTO(!key, rc = LY_EMEM, cleanup);
     search->keys = key;
     key[search->count++] = new;
     return LY_SUCCESS;
+
+cleanup:
+    cam_free_key(&new);
+    return rc;
 }
 
 /* Whether a value was stored with the names or prefixes of modules. */
@@ -1172,29 +1224,47 @@ cam_names_modules(const struct lysc_type *type)
 }
 
 /* Whether a text that the type rejects can be the canonical form of a value. It
- * can violate a restriction that the original text satisfied. The first pattern
- * is the one of the typedef that defines the canonical form. */
+ * can violate a restriction that the original text satisfied. */
 static ly_bool
-cam_rejects_canonical(const struct ly_ctx *ctx, const struct lysc_type *type, const char *text)
+cam_rejects_canonical(const struct lysc_node *schema, const struct lysc_type *type, const char *text)
 {
-    const struct lysc_type_str *type_str = (const struct lysc_type_str *)type;
-    const struct lysc_pattern *pattern;
-    const void *code;
+    const struct ly_ctx *ctx = schema->module->ctx;
+    struct lyplg_type *type_plg = LYSC_GET_TYPE_PLG(type->plugin_ref);
+    struct lysc_type_str plain;
+    struct lyd_value value = {0};
     struct ly_err_item *err = NULL;
+    const void *code;
     LY_ERR rc;
 
-    if ((type->basetype != LY_TYPE_STRING) || cam_exact_text(type) || (!type_str->patterns && !type_str->length)) {
+    if ((type->basetype != LY_TYPE_STRING) || cam_exact_text(type)) {
         return 0;
-    } else if (!type_str->patterns || cam_names_modules(type)) {
+    }
+    plain = *(const struct lysc_type_str *)type;
+    if (!plain.patterns && !plain.length) {
+        return 0;
+    } else if (!plain.patterns || cam_names_modules(type)) {
         return 1;
     }
-    pattern = type_str->patterns[0];
-    if (ly_ctx_shared_data_pattern_get(ctx, pattern->expr, pattern->format, &code)) {
+
+    /* the first pattern is the one of the typedef that defines the canonical
+     * form, and its functions can rely on it */
+    if (ly_ctx_shared_data_pattern_get(ctx, plain.patterns[0]->expr, plain.patterns[0]->format, &code)) {
         return 1;
     }
-    rc = ly_pat_match(code, NULL, pattern->format, text, strlen(text), &err);
+    rc = ly_pat_match(code, NULL, plain.patterns[0]->format, text, strlen(text), &err);
     ly_err_free(err);
-    return rc != LY_ENOT;
+    LY_CHECK_RET(rc, rc != LY_ENOT);
+
+    plain.patterns = NULL;
+    plain.length = NULL;
+    err = NULL;
+    rc = type_plg->store(ctx, (struct lysc_type *)&plain, text, strlen(text) * 8, 0, LY_VALUE_JSON, NULL,
+            LYD_HINT_DATA, schema, &value, NULL, &err);
+    ly_err_free(err);
+    if (!rc) {
+        type_plg->free(ctx, &value);
+    }
+    return !rc || (rc == LY_EMEM);
 }
 
 static ly_bool
@@ -1242,14 +1312,16 @@ cam_keeps_hash(const struct lysc_type *first, const struct lysc_type *type, cons
     return cam_is_integer(type) && (cam_is_integer(first) || (first->basetype == LY_TYPE_DEC64));
 }
 
-/* Add the hashes of the entries whose key number @p u has the @p type, or one of
- * the types of a union. @p hash includes the keys before it. The LYB form of a
- * union value starts with the number of its type in one byte. @p index has them
- * for the @p depth unions around the type. LY_ENOT is returned if an entry that
- * matches can have another hash. */
+static LY_ERR cam_add_key_hashes(struct cam_search *search, uint32_t u, uint32_t hash);
+
+/* Add the hashes of the entries whose key number @p u has the @p text and the
+ * @p type, or one of the types of a union. @p hash includes the keys before it.
+ * The LYB form of a union value starts with the number of its type in one byte.
+ * @p index has them for the @p depth unions around the type. LY_ENOT is returned
+ * if an entry that matches can have another hash. */
 static LY_ERR
-cam_add_hashes(struct cam_search *search, uint32_t u, uint32_t hash, const struct lysc_type *type, const char *index,
-        uint32_t depth)
+cam_add_hashes(struct cam_search *search, uint32_t u, uint32_t hash, const char *text, const struct lysc_type *type,
+        const char *index, uint32_t depth)
 {
     const struct cam_key *key = &search->keys[u];
     const struct lysc_type_union *type_u;
@@ -1263,7 +1335,6 @@ cam_add_hashes(struct cam_search *search, uint32_t u, uint32_t hash, const struc
     const void *data;
     LY_ERR rc;
 
-    LY_CHECK_RET(!key->text, LY_ENOT);
     if (depth) {
         memcpy(indices, index, depth);
     }
@@ -1276,24 +1347,24 @@ cam_add_hashes(struct cam_search *search, uint32_t u, uint32_t hash, const struc
         LY_ARRAY_FOR(type_u->types, i) {
             for (j = 0; j < i; ++j) {
                 LY_CHECK_RET(cam_needs_instance(type_u->types[j]) &&
-                        !cam_keeps_hash(type_u->types[j], type_u->types[i], key->text), LY_ENOT);
+                        !cam_keeps_hash(type_u->types[j], type_u->types[i], text), LY_ENOT);
             }
             indices[depth] = (char)i;
-            LY_CHECK_RET(cam_add_hashes(search, u, hash, type_u->types[i], indices, depth + 1));
+            LY_CHECK_RET(cam_add_hashes(search, u, hash, text, type_u->types[i], indices, depth + 1));
         }
         return LY_SUCCESS;
     }
 
     /* a literal that is not valid is compared as it is */
     type_plg = LYSC_GET_TYPE_PLG(type->plugin_ref);
-    rc = type_plg->store(key->schema->module->ctx, type, key->text, strlen(key->text) * 8, 0,
+    rc = type_plg->store(key->schema->module->ctx, type, text, strlen(text) * 8, 0,
             (key->kind == CAM_LITERAL) ? search->format : LY_VALUE_JSON,
             (key->kind == CAM_LITERAL) ? search->prefix_data : NULL, LYD_HINT_DATA, key->schema, &value, NULL, &err);
     ly_err_free(err);
     if (rc && (rc != LY_EINCOMPLETE) && (rc != LY_EMEM) && (key->kind == CAM_LITERAL) && (search->format != LY_VALUE_JSON)) {
         memset(&value, 0, sizeof value);
         err = NULL;
-        rc = type_plg->store(key->schema->module->ctx, type, key->text, strlen(key->text) * 8, 0, LY_VALUE_JSON, NULL,
+        rc = type_plg->store(key->schema->module->ctx, type, text, strlen(text) * 8, 0, LY_VALUE_JSON, NULL,
                 LYD_HINT_DATA, key->schema, &value, NULL, &err);
         ly_err_free(err);
     }
@@ -1301,7 +1372,7 @@ cam_add_hashes(struct cam_search *search, uint32_t u, uint32_t hash, const struc
         return rc;
     } else if (rc && (rc != LY_EINCOMPLETE)) {
         /* no entry has this type, unless its canonical form is not valid */
-        return cam_rejects_canonical(key->schema->module->ctx, type, key->text) ? LY_ENOT : LY_SUCCESS;
+        return cam_rejects_canonical(key->schema, type, text) ? LY_ENOT : LY_SUCCESS;
     }
 
     /* the same data as in lyd_hash() */
@@ -1316,7 +1387,7 @@ cam_add_hashes(struct cam_search *search, uint32_t u, uint32_t hash, const struc
     free(form);
 
     if (u + 1 < search->count) {
-        rc = cam_add_hashes(search, u + 1, hash, cam_real_type(search->keys[u + 1].schema), NULL, 0);
+        rc = cam_add_key_hashes(search, u + 1, hash);
         goto cleanup;
     }
     hash = lyht_hash_multi(hash, NULL, 0);
@@ -1340,6 +1411,20 @@ cleanup:
     return rc;
 }
 
+/* Add the hashes of the entries that match from the key number @p u on. */
+static LY_ERR
+cam_add_key_hashes(struct cam_search *search, uint32_t u, uint32_t hash)
+{
+    const struct cam_key *key = &search->keys[u];
+    uint32_t i;
+
+    LY_CHECK_RET(!key->count, LY_ENOT);
+    for (i = 0; i < key->count; ++i) {
+        LY_CHECK_RET(cam_add_hashes(search, u, hash, key->texts[i], cam_real_type(key->schema), NULL, 0));
+    }
+    return LY_SUCCESS;
+}
+
 static LY_ERR
 cam_start_search(struct cam_search *search, const struct lysc_node *schema, const struct lyxp_set *set)
 {
@@ -1350,7 +1435,7 @@ cam_start_search(struct cam_search *search, const struct lysc_node *schema, cons
     search->prefix_data = set->prefix_data;
     hash = lyht_hash_multi(0, schema->module->name, strlen(schema->module->name));
     hash = lyht_hash_multi(hash, schema->name, strlen(schema->name));
-    rc = cam_add_hashes(search, 0, hash, cam_real_type(search->keys[0].schema), NULL, 0);
+    rc = cam_add_key_hashes(search, 0, hash);
     if (rc == LY_ENOT) {
         search->compare_all = 1;
         return LY_SUCCESS;
@@ -1387,7 +1472,7 @@ cam_match_entry(const struct cam_search *search, const struct lysc_node *schema,
             text.type = LYXP_SET_STRING;
             text.format = search->format;
             text.prefix_data = search->prefix_data;
-            text.val.str = strdup(search->keys[i].text);
+            text.val.str = strdup(search->keys[i].texts[0]);
             LY_CHECK_RET(!text.val.str, LY_EMEM);
             if (set_comp_canonize(&text, &item)) {
                 free(text.val.str);
@@ -1396,7 +1481,7 @@ cam_match_entry(const struct cam_search *search, const struct lysc_node *schema,
             equal = !strcmp(value, text.val.str);
             free(text.val.str);
         } else {
-            equal = !strcmp(value, search->keys[i].text);
+            equal = bsearch(&value, search->keys[i].texts, search->keys[i].count, sizeof value, cam_compare_texts) != NULL;
         }
         if (!equal) {
             return LY_SUCCESS;
@@ -2276,13 +2361,16 @@ replace_once([=[
 /**
  * @brief Find the first valid type for a union value.
 ]=] [=[
-/* The number of the member in the LYB form of a value. */
+/* The number of the first member that validation tries. LYB data names the one
+ * that accepted the original text. */
 uint32_t
-cam_union_index(const struct lyd_value_union *value)
+cam_union_first(const struct lyd_value_union *value)
 {
     uint32_t index = 0;
 
-    lyb_parse_union(value->original, 0, &index, NULL, NULL);
+    if (value->format == LY_VALUE_LYB) {
+        lyb_parse_union(value->original, 0, &index, NULL, NULL);
+    }
     return index;
 }
 
@@ -2308,6 +2396,12 @@ cam_union_member(const struct ly_ctx *ctx, const struct lysc_type_union *type, u
 /**
  * @brief Find the first valid type for a union value.
 ]=])
+# The members before the one in LYB data have rejected the original text. Trying
+# them with the text of the stored value turned the string "01" into a number.
+replace_once("    for (u = 0; u < LY_ARRAY_COUNT(type_u->types); ++u) {
+        ret = union_store_type("
+             "    for (u = cam_union_first(subvalue); u < LY_ARRAY_COUNT(type_u->types); ++u) {
+        ret = union_store_type(")
 file(WRITE "${union}" "${source}")
 
 # The parsers check nested nodes and queue conditions as they go, which loses

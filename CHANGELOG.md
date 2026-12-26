@@ -74,6 +74,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   reads memory after its text. Rebuild the native archives and relink with
   `go build -a` for an in-place upgrade.
 
+- Validating a union value that was parsed from LYB no longer gives it a type
+  that rejected its original text. When the target of a `leafref` in the union
+  was removed, the string `01` could turn into the number `1`. As with JSON and
+  XML, only the types after it in the union are possible now.
+
 - XPath in the native backend reads annotations by their type. Comparing an
   `identityref` or `instance-identifier` annotation uses the prefixes of the
   module, `deref()`, `enum-value()` and `bit-is-set()` accept annotations, and

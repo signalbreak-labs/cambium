@@ -683,6 +683,8 @@ func TestKeyLookupByText(t *testing.T) {
 		{"type string;", `"2"`, "1", "../l[k = ../q[id = 2]/v]", "2"},
 		{"type string;", `"2"`, "1", "../l[k = ../q[1]/v]", ""},
 		{"type string;", `"2"`, "1", "../l[k = ../q/v]", "2"},
+		{"type string;", `"3"`, "1", "../l[k = ../q/v]", ""},
+		{"type union {type uint8; type string;}", `"3"`, "1", "../l[k = ../q/v]", ""},
 		{"type union {type inet:ipv4-prefix; type string;}", `"default"`, "default", "../l[k = current()/../s]", "default"},
 		{"type union {type uint8; type boolean;}", "2", "bad", "../l[k = current()/../s]", ""},
 		{"type union {type uint8; type string;}", `"1"`, "1", "../l[k = current()/../s]", "1"},
@@ -883,6 +885,76 @@ func TestKeyChangesType(t *testing.T) {
 	defer tree.Close()
 	checkSelect(t, tree, "/m:p/m:l[m:k = 'q:red']", []string{"/m:p/l[k='q:red']"})
 	checkSelect(t, tree, "deref(/m:p/m:ref)", []string{"/m:p/l[k='q:red']/k"})
+}
+
+// An edit can give the value of a union another type.
+func TestReferenceChangesType(t *testing.T) {
+	for want, ok := range map[int]bool{7: true, 8: false} {
+		ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {
+  leaf a {type enumeration {enum up {value 7;}}}
+  leaf ref {type union {type leafref {path "../a";} type enumeration {enum up {value 8;}}}}
+  leaf gate {type string; when "enum-value(../ref) = %d";}
+ }
+}`, want))
+		tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{"m:p":{"ref":"up"}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"a", "gate"} {
+			value := "up"
+			if _, err := tree.NewPath("/m:p/"+name, &value, b.NewPathOpts{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tree.Validate(b.ValidateMode{}); (err == nil) != ok {
+			t.Errorf("enum-value(../ref) = %d: %v", want, err)
+		}
+		tree.Close()
+	}
+}
+
+// LYB data has the type that accepted the original text of a union value. If it
+// is not valid any more, the types before it are still not possible.
+func TestLYBUnionKeepsText(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {
+  leaf s {type string;}
+  list l {key k; leaf k {type union {type uint8; type leafref {path "../../s";}}}}
+  list o {key k; leaf k {type union {type uint8; type leafref {path "../../s";} type string;}}}
+ }
+}`)
+	for _, tc := range []struct {
+		list string
+		ok   bool
+	}{{"l", false}, {"o", true}} {
+		tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{"m:p":{"s":"01","`+tc.list+`":[{"k":"01"}]}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tree.Close()
+		out, err := tree.Serialize(b.FormatLYB, b.SerializeFlags{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		binary, err := ctx.Parse(b.FormatLYB, b.ParseMode{Strict: true}, out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer binary.Close()
+		for name, tree := range map[string]*b.DataTree{"json": tree, "lyb": binary} {
+			if err := tree.RemovePath("/m:p/s"); err != nil {
+				t.Fatal(err)
+			}
+			if err := tree.Validate(b.ValidateMode{}); (err == nil) != tc.ok {
+				t.Errorf("%s %s: %v", name, tc.list, err)
+			}
+			checkSelect(t, tree, "/m:p/m:"+tc.list+"[m:k = '01']", []string{"/m:p/" + tc.list + "[k='01']"})
+			checkSelect(t, tree, "/m:p/m:"+tc.list+"[m:k = '1']", nil)
+		}
+	}
 }
 
 // The value of a leafref to an identity has the name of a module. The prefix of
