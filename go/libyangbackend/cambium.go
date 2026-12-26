@@ -288,10 +288,10 @@ func NewContext() (*Context, error) {
 // LoadOptions controls how LoadModules implements dependencies.
 type LoadOptions struct {
 	// ImplementReferences implements modules referenced by schema defaults
-	// (including identityrefs), must, and when expressions. Libyang already
-	// implements leafref, augment, and deviation targets by default. Modules
-	// that supply identities used only in instance data still need to be
-	// listed by name.
+	// (including identityrefs) and modules defining nodes referenced by must
+	// and when expressions. Libyang already implements leafref, augment, and
+	// deviation targets. List modules by name when they supply identities
+	// used only in instance data or XPath string literals.
 	ImplementReferences bool
 }
 
