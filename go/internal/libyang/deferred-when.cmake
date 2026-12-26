@@ -990,6 +990,7 @@ replace_once("    enum lyxp_node_type root_type;          /**< Type of root node
              "    const struct lysc_when *when;           /**< Condition being evaluated, if any. */
     const struct lyd_node *when_node;       /**< Context node of the condition. */
     ly_bool node_text;                      /**< Literals are the text of a node, not to be converted. */
+    struct cam_operand *operand;            /**< Operand in a predicate that has one value. */
     enum lyxp_node_type root_type;          /**< Type of root node. */")
 set(eval_args [=[const struct ly_ctx *ctx, const struct lyxp_expr *exp, const struct lys_module *cur_mod,
         LY_VALUE_FORMAT format, void *prefix_data, const struct lyd_node *cur_node, const struct lyd_node *ctx_node,
@@ -1064,7 +1065,8 @@ replace_once("    new->cur_node = set->cur_node;"
              "    new->cur_node = set->cur_node;
     new->when = set->when;
     new->when_node = set->when_node;
-    new->node_text = set->node_text;")
+    new->node_text = set->node_text;
+    new->operand = set->operand;")
 replace_once("LY_ERR
 lyxp_eval(${eval_args})
 {" "LY_ERR
@@ -2573,7 +2575,11 @@ replace_range([=[
     for (i = 0; i < set->used; ++i) {
         siblings = NULL;
 
-]=] "")
+]=] [=[
+    /* the children of nested nodes are not in document order */
+    order = cam_set_nested(set);
+
+]=])
 replace_once([=[
 moveto_node_hash_child(struct lyxp_set *set, const struct lysc_node *scnode, const struct ly_path_predicate *predicates,
         uint32_t options)
@@ -3132,11 +3138,12 @@ replace_once([=[
  * @brief Move context @p set to an attribute. Result is LYXP_SET_NODE_SET.
 ]=] [=[
 static LY_ERR
-cam_set_meta(struct lyxp_set *set, const struct lys_module *mod, const char *ncname, uint32_t ncname_len)
+cam_set_meta(struct lyxp_set *set, const struct lys_module *mod, const char *ncname, uint32_t ncname_len, uint32_t options)
 {
     struct lyxp_set result;
     struct lyd_meta *sub;
     uint32_t i;
+    LY_ERR rc;
 
     set_init(&result, set);
     for (i = 0; i < set->used; ++i) {
@@ -3147,6 +3154,15 @@ cam_set_meta(struct lyxp_set *set, const struct lys_module *mod, const char *ncn
             /* the first instance of a sorted list has metadata that is never printed */
             if (!lyd_meta_is_internal(sub) && (!mod || (sub->annotation->module == mod)) &&
                     (!ncname || !ly_strncmp(sub->name, ncname, ncname_len))) {
+                if (options & CAM_CHECK_PARENTS) {
+                    rc = moveto_node_check(set->val.nodes[i].node, LYXP_NODE_ELEM, set, NULL, 0, NULL, LYXP_AXIS_SELF, options);
+                    if (rc == LY_EINCOMPLETE) {
+                        lyxp_set_free_content(&result);
+                        return rc;
+                    } else if (rc) {
+                        break;
+                    }
+                }
                 set_insert_node(&result, (struct lyd_node *)sub, set->val.nodes[i].pos, LYXP_NODE_META, result.used);
             }
         }
@@ -3169,18 +3185,19 @@ replace_range([=[
 /**
  * @brief Move context @p set1 to union with @p set2.]=] [=[
 
-    return cam_set_meta(set, mod, ncname, ncname_len);
+    return cam_set_meta(set, mod, ncname, ncname_len, options);
 }
 ]=])
 replace_range([=[
-    for (uint32_t i = 0; i < set->used; ) {
-        ly_bool replaced = 0;
+    /* can be optimized similarly to moveto_node_alldesc() and save considerable amount of memory,
 ]=]
               [=[
 /**
  * @brief Move context @p set1 single item to the result of a comparison.]=] [=[
+    /* only the conditions of the nodes with the metadata matter */
+    LY_CHECK_RET(xpath_pi_node(set, LYXP_AXIS_DESCENDANT_OR_SELF, options | LYXP_IGNORE_WHEN));
 
-    return cam_set_meta(set, mod, ncname, ncname_len);
+    return cam_set_meta(set, mod, ncname, ncname_len, options | CAM_CHECK_PARENTS);
 }
 ]=])
 replace_once([=[
@@ -3203,9 +3220,9 @@ replace_range([=[
 replace_once([=[
     struct lyd_meta *sub;
     struct lyxp_set *set_all_desc = NULL;
-]=] [=[
-    struct lyxp_set *set_all_desc = NULL;
-]=])
+    LY_ERR rc;
+
+]=] "")
 replace_once([=[
                 set->val.nodes[i].type = LYXP_NODE_TEXT;
 ]=] [=[
@@ -3220,6 +3237,1011 @@ replace_once([=[
 ]=] [=[
     set_remove_node_hash(set, set->val.nodes[idx].node, set->val.nodes[idx].type);
 ]=])
+
+# A step looked for nodes in ways that differ from XPath 1.0. Text nodes were
+# only found on the child axis and never by node(). Following and preceding
+# nodes had to start at a sibling, and ancestors counted as preceding. Children
+# of nested nodes were returned parent by parent, and "*" selected the root.
+# These options tell the search which test it runs.
+replace_once("static const struct lyd_node *moveto_axis_node_next_dfs_forward(const struct lyd_node *iter, const struct lyd_node *stop);"
+             "static const struct lyd_node *moveto_axis_node_next_dfs_forward(const struct lyd_node *iter, const struct lyd_node *stop);
+static LY_ERR moveto_attr(struct lyxp_set *set, const struct lys_module *mod, const char *ncname, uint32_t ncname_len,
+        uint32_t options);
+
+#define CAM_NODE_TEST     0x10000   /* node() */
+#define CAM_TEXT_TEST     0x20000   /* text() */
+#define CAM_CHECK_PARENTS 0x40000   /* conditions of the context nodes were not checked */
+#define CAM_LIMIT(OPTIONS) ((OPTIONS) >> 19)    /* how many nodes on the axis are needed, 0 for all */")
+replace_once([=[
+    if ((node_type == LYXP_NODE_ROOT_CONFIG) || (node_type == LYXP_NODE_ROOT)) {
+        assert(node_type == set->root_type);
+
+        if (node_name || moveto_mod) {
+            /* root will not match a specific node */
+            return LY_ENOT;
+        }
+        return LY_SUCCESS;
+    } else if (node_type != LYXP_NODE_ELEM) {
+        /* other types will not match */
+        return LY_ENOT;
+    }
+]=] [=[
+    if ((node_type != LYXP_NODE_ELEM) && (node_type != LYXP_NODE_TEXT)) {
+        assert((node_type == set->root_type) || (node_type == LYXP_NODE_META));
+
+        return (options & CAM_NODE_TEST) ? LY_SUCCESS : LY_ENOT;
+    } else if ((node_type == LYXP_NODE_ELEM) ? (options & CAM_TEXT_TEST) : !(options & (CAM_NODE_TEST | CAM_TEXT_TEST))) {
+        return LY_ENOT;
+    }
+]=])
+replace_once([=[
+    if (node != set->when_node) {
+        ly_bool pending = !(node->flags & LYD_WHEN_TRUE) && lysc_has_when(schema);
+]=] [=[
+    if ((node_type == LYXP_NODE_TEXT) && cam_when_hides(set, node)) {
+        /* a dummy context node has no value */
+        return LY_ENOT;
+    }
+    if (node != set->when_node) {
+        ly_bool pending = !(node->flags & LYD_WHEN_TRUE) && lysc_has_when(schema);
+]=])
+replace_once("                (axis == LYXP_AXIS_FOLLOWING) || (axis == LYXP_AXIS_PRECEDING)) {
+            for ("
+             "                (axis == LYXP_AXIS_FOLLOWING) || (axis == LYXP_AXIS_PRECEDING) || (options & CAM_CHECK_PARENTS)) {
+            for (")
+replace_once([=[
+    /* just like moving to a node with no restrictions */
+    return moveto_node(set, NULL, NULL, 0, axis, options);
+]=] [=[
+    if (axis == LYXP_AXIS_ATTRIBUTE) {
+        return moveto_attr(set, NULL, NULL, 0, options);
+    }
+
+    /* just like moving to a node with no restrictions */
+    return moveto_node(set, NULL, NULL, 0, axis, options | CAM_NODE_TEST);
+]=])
+# The schema has no metadata to look for.
+replace_once([=[
+    if (options & LYXP_SCNODE_ALL) {
+        return moveto_scnode(set, NULL, NULL, 0, axis, options);
+    }
+]=] [=[
+    if (options & LYXP_SCNODE_ALL) {
+        if (axis == LYXP_AXIS_ATTRIBUTE) {
+            set_scnode_clear_ctx(set, LYXP_SET_SCNODE_ATOM_NODE);
+            return LY_SUCCESS;
+        }
+        return moveto_scnode(set, NULL, NULL, 0, axis, options);
+    }
+]=])
+replace_once([=[
+    uint32_t i;
+
+    if (options & LYXP_SCNODE_ALL) {
+        set_scnode_clear_ctx(set, LYXP_SET_SCNODE_ATOM_VAL);
+        return LY_SUCCESS;
+    }
+
+    if (set->type != LYXP_SET_NODE_SET) {
+        LOGVAL_DXPATH(set, LY_VCODE_XP_INCTX, print_set_type(set), "text()");
+]=] [=[
+    if (options & LYXP_SCNODE_ALL) {
+        set_scnode_clear_ctx(set, LYXP_SET_SCNODE_ATOM_VAL);
+        return LY_SUCCESS;
+    }
+
+    if (set->type != LYXP_SET_NODE_SET) {
+        LOGVAL_DXPATH(set, LY_VCODE_XP_INCTX, print_set_type(set), "text()");
+]=])
+replace_range([=[
+    if (axis != LYXP_AXIS_CHILD) {
+        /* even following and preceding axescan return text nodes, but whatever */
+]=]
+              [=[
+/**
+ * @brief Skip prefix and return corresponding module.]=] [=[
+    if (axis == LYXP_AXIS_ATTRIBUTE) {
+        lyxp_set_free_content(set);
+        return LY_SUCCESS;
+    }
+
+    return moveto_node(set, NULL, NULL, 0, axis, options | CAM_TEXT_TEST);
+}
+]=])
+
+# Text and metadata take the position of their element. The children of the
+# element follow metadata.
+replace_once([=[
+/**
+ * @brief Get the first node on an axis for a context node.
+]=] [=[
+static const struct lyd_node *
+cam_preceding(const struct lyd_node *iter, const struct lyd_node *elem)
+{
+    do {
+        iter = moveto_axis_node_next_dfs_backward(iter, NULL);
+    } while (iter && cam_contains(iter, elem));
+    return iter;
+}
+
+/* Whether a later item of a sorted set is inside another one. */
+static ly_bool
+cam_item_contains(const struct lyxp_set_node *outer, const struct lyxp_set_node *item)
+{
+    if ((outer->type == LYXP_NODE_ROOT) || (outer->type == LYXP_NODE_ROOT_CONFIG)) {
+        return 1;
+    }
+    return (outer->type == LYXP_NODE_ELEM) && cam_contains(outer->node, cam_axis_elem(item->node, item->type));
+}
+
+/* Whether an element of a sorted set is inside another one. The first element
+ * that is directly follows the outer one, not counting text and metadata. */
+static ly_bool
+cam_set_nested(const struct lyxp_set *set)
+{
+    const struct lyxp_set_node *outer = NULL;
+    uint32_t i;
+
+    for (i = 0; i < set->used; ++i) {
+        if ((set->val.nodes[i].type == LYXP_NODE_META) || (set->val.nodes[i].type == LYXP_NODE_TEXT)) {
+            continue;
+        } else if (outer && cam_item_contains(outer, &set->val.nodes[i])) {
+            return 1;
+        }
+        outer = &set->val.nodes[i];
+    }
+    return 0;
+}
+
+/**
+ * @brief Get the first node on an axis for a context node.
+]=])
+replace_once([=[
+    case LYXP_AXIS_FOLLOWING:
+    case LYXP_AXIS_FOLLOWING_SIBLING:
+        if (node_type == LYXP_NODE_ELEM) {
+            /* first next sibling */
+            next = node->next;
+]=] [=[
+    case LYXP_AXIS_FOLLOWING:
+        next = cam_axis_elem(node, node_type);
+        if (node_type == LYXP_NODE_META) {
+            next = moveto_axis_node_next_dfs_forward(next, NULL);
+        } else {
+            while (next && !next->next) {
+                next = next->parent;
+            }
+            next = next ? next->next : NULL;
+        }
+        next_type = next ? LYXP_NODE_ELEM : 0;
+        break;
+
+    case LYXP_AXIS_FOLLOWING_SIBLING:
+        if (node_type == LYXP_NODE_ELEM) {
+            /* first next sibling */
+            next = node->next;
+]=])
+replace_once([=[
+        if ((node_type == LYXP_NODE_ELEM) && node->prev->next) {
+            /* skip ancestors */
+            next = moveto_axis_node_next_dfs_backward(node, NULL);
+            assert(next);
+            next_type = LYXP_NODE_ELEM;
+        } /* else no sibling */
+]=] [=[
+        node = cam_axis_elem(node, node_type);
+        next = node ? cam_preceding(node, node) : NULL;
+        next_type = next ? LYXP_NODE_ELEM : 0;
+]=])
+replace_once("        next = moveto_axis_node_next_dfs_backward(*iter, NULL);"
+             "        next = cam_preceding(*iter, cam_axis_elem(node, node_type));")
+
+# Evaluate a step for all the context nodes at once, visiting each part of the
+# data once even if it is on the axis of many of them.
+replace_once([=[
+/**
+ * @brief Move context @p set to a node. Result is LYXP_SET_NODE_SET. Context position aware.
+]=] [=[
+/* The function that inserts a node only logs a failure. */
+static LY_ERR
+cam_append_node(struct lyxp_set *set, const struct lyd_node *node, uint32_t pos, enum lyxp_node_type type)
+{
+    uint32_t used = set->used;
+
+    set_insert_node(set, node, pos, type, used);
+    return (set->used > used) ? LY_SUCCESS : LY_EMEM;
+}
+
+struct cam_step {
+    struct lyxp_set *set;           /* context nodes in document order */
+    struct lyxp_set result;
+    const struct lys_module *mod;
+    const char *name;
+    uint32_t name_len;
+    enum lyxp_axis axis;
+    uint32_t options;
+};
+
+static LY_ERR
+cam_step_add(struct cam_step *step, const struct lyd_node *node, enum lyxp_node_type type)
+{
+    LY_ERR rc = moveto_node_check(node, type, step->set, step->name, step->name_len, step->mod, step->axis, step->options);
+
+    if (rc) {
+        return (rc == LY_EINCOMPLETE) ? rc : LY_SUCCESS;
+    }
+    /* children are only reached from their parent */
+    if ((step->axis == LYXP_AXIS_CHILD) || !set_dup_node_check(&step->result, node, type, -1)) {
+        return cam_append_node(&step->result, node, 0, type);
+    }
+    return LY_SUCCESS;
+}
+
+/* The text of an element is a node that exists only in a set. */
+static LY_ERR
+cam_step_add_text(struct cam_step *step, const struct lyd_node *node)
+{
+    const char *value;
+
+    if (!(step->options & (CAM_NODE_TEST | CAM_TEXT_TEST)) ||
+            (node->schema ? !(node->schema->nodetype & LYD_NODE_TERM) : (lyd_child(node) != NULL))) {
+        return LY_SUCCESS;
+    }
+    value = lyd_get_value(node);
+    LY_CHECK_RET(!value, LY_EMEM);
+    return value[0] ? cam_step_add(step, node, LYXP_NODE_TEXT) : LY_SUCCESS;
+}
+
+/* Add the children of a context node. The children of a context node further
+ * down belong between the child it is in and the next one. */
+static LY_ERR
+cam_step_add_children(struct cam_step *step, uint32_t *idx)
+{
+    struct lyxp_set *set = step->set;
+    const struct lyxp_set_node *item = &set->val.nodes[*idx];
+    const struct lyd_node *iter = NULL;
+    enum lyxp_node_type iter_type = 0;
+
+    /* metadata directly follows its element and has no children */
+    do {
+        ++(*idx);
+    } while ((*idx < set->used) && (set->val.nodes[*idx].type == LYXP_NODE_META));
+
+    if (item->type == LYXP_NODE_ELEM) {
+        LY_CHECK_RET(cam_step_add_text(step, item->node));
+    }
+    while (!moveto_axis_node_next(&iter, &iter_type, item->node, item->type, LYXP_AXIS_CHILD, set)) {
+        LY_CHECK_RET(cam_step_add(step, iter, iter_type));
+        if (CAM_LIMIT(step->options) && (step->result.used >= CAM_LIMIT(step->options))) {
+            break;
+        }
+        while ((*idx < set->used) &&
+                cam_contains(iter, cam_axis_elem(set->val.nodes[*idx].node, set->val.nodes[*idx].type))) {
+            LY_CHECK_RET(cam_step_add_children(step, idx));
+        }
+    }
+    return LY_SUCCESS;
+}
+
+/* Add the nodes on any other axis of a context node. */
+static LY_ERR
+cam_step_add_axis(struct cam_step *step, const struct lyxp_set_node *item)
+{
+    enum lyxp_axis axis = step->axis;
+    const struct lyd_node *iter = NULL;
+    enum lyxp_node_type iter_type = 0;
+    ly_bool texts, chain;
+
+    texts = (axis == LYXP_AXIS_DESCENDANT) || (axis == LYXP_AXIS_DESCENDANT_OR_SELF) || (axis == LYXP_AXIS_FOLLOWING) ||
+            (axis == LYXP_AXIS_PRECEDING);
+    chain = (step->set->used > 1) && ((axis == LYXP_AXIS_ANCESTOR) || (axis == LYXP_AXIS_ANCESTOR_OR_SELF) ||
+            (axis == LYXP_AXIS_FOLLOWING_SIBLING) || (axis == LYXP_AXIS_PRECEDING_SIBLING));
+
+    if (((axis == LYXP_AXIS_DESCENDANT) && (item->type == LYXP_NODE_ELEM)) ||
+            ((axis == LYXP_AXIS_FOLLOWING) && (item->type == LYXP_NODE_META))) {
+        LY_CHECK_RET(cam_step_add_text(step, cam_axis_elem(item->node, item->type)));
+        if (CAM_LIMIT(step->options) && (step->result.used >= CAM_LIMIT(step->options))) {
+            return LY_SUCCESS;
+        }
+    }
+    while (!moveto_axis_node_next(&iter, &iter_type, item->node, item->type, axis, step->set)) {
+        if (texts && (axis == LYXP_AXIS_PRECEDING)) {
+            LY_CHECK_RET(cam_step_add_text(step, iter));
+        }
+        LY_CHECK_RET(cam_step_add(step, iter, iter_type));
+        if (texts && (axis != LYXP_AXIS_PRECEDING) && (iter_type == LYXP_NODE_ELEM)) {
+            LY_CHECK_RET(cam_step_add_text(step, iter));
+        }
+        if (CAM_LIMIT(step->options) && (step->result.used >= CAM_LIMIT(step->options))) {
+            /* a reverse axis starts with the nearest node, too */
+            break;
+        }
+        if (chain && (iter_type == LYXP_NODE_ELEM) && ((iter != item->node) || (iter_type != item->type)) &&
+                set_dup_node_check(step->set, iter, iter_type, -1)) {
+            /* the rest is on the axis of this context node, too */
+            break;
+        }
+    }
+    return LY_SUCCESS;
+}
+
+/**
+ * @brief Move context @p set to a node. Result is LYXP_SET_NODE_SET. Context position aware.
+]=])
+replace_range([=[
+    LY_ERR r, rc = LY_SUCCESS;
+    const struct lyd_node *iter;
+    enum lyxp_node_type iter_type;
+    struct lyxp_set result;
+    uint32_t i;
+
+    if (options & LYXP_SKIP_EXPR) {
+]=]
+              [=[
+/* The type that a leaf has the values of. */]=] [=[
+    LY_ERR rc = LY_SUCCESS;
+    struct cam_step step = {.set = set, .mod = moveto_mod, .name = ncname, .name_len = ncname_len, .axis = axis,
+        .options = options};
+    const struct lyxp_set_node *outer = NULL, *item;
+    uint32_t i, last = set->used;
+    ly_bool order = 0;
+
+    if (options & LYXP_SKIP_EXPR) {
+        return LY_SUCCESS;
+    }
+
+    if (set->type != LYXP_SET_NODE_SET) {
+        LOGVAL_DXPATH(set, LY_VCODE_XP_INOP_1, "path operator", print_set_type(set));
+        return LY_EVALID;
+    }
+
+    set_init(&step.result, set);
+
+    i = 0;
+    switch (axis) {
+    case LYXP_AXIS_FOLLOWING:
+        /* whatever follows any context node follows the one that ends first */
+        while ((i + 1 < last) && cam_item_contains(&set->val.nodes[i], &set->val.nodes[i + 1])) {
+            ++i;
+        }
+        last = last ? i + 1 : 0;
+        break;
+    case LYXP_AXIS_PRECEDING:
+        /* whatever precedes any context node precedes the last one */
+        i = last ? last - 1 : 0;
+        break;
+    case LYXP_AXIS_CHILD:
+    case LYXP_AXIS_DESCENDANT:
+    case LYXP_AXIS_DESCENDANT_OR_SELF:
+    case LYXP_AXIS_SELF:
+        break;
+    default:
+        order = last > 1;
+        break;
+    }
+
+    while (!rc && (i < last)) {
+        if (axis == LYXP_AXIS_CHILD) {
+            rc = cam_step_add_children(&step, &i);
+            continue;
+        }
+
+        item = &set->val.nodes[i++];
+        if ((axis == LYXP_AXIS_DESCENDANT) || (axis == LYXP_AXIS_DESCENDANT_OR_SELF)) {
+            if (outer && cam_item_contains(outer, item)) {
+                if (item->type != LYXP_NODE_META) {
+                    continue;
+                }
+                /* not a descendant, but its position is between them */
+                order = 1;
+            } else if (item->type != LYXP_NODE_META) {
+                outer = item;
+            }
+        }
+        rc = cam_step_add_axis(&step, item);
+    }
+    if (rc) {
+        lyxp_set_free_content(&step.result);
+        return rc;
+    }
+
+    /* move result to the set */
+    lyxp_set_free_content(set);
+    *set = step.result;
+    if (order) {
+        cam_set_order(set);
+    } else if ((axis == LYXP_AXIS_ANCESTOR) || (axis == LYXP_AXIS_ANCESTOR_OR_SELF) ||
+            (axis == LYXP_AXIS_PRECEDING) || (axis == LYXP_AXIS_PRECEDING_SIBLING)) {
+        for (i = 0; i < set->used / 2; ++i) {
+            struct lyxp_set_node node = set->val.nodes[i];
+
+            set->val.nodes[i] = set->val.nodes[set->used - 1 - i];
+            set->val.nodes[set->used - 1 - i] = node;
+        }
+    }
+    assert(!set_sort(set));
+
+    return LY_SUCCESS;
+}
+]=])
+
+# The schema does not tell which children an anydata or opaque node has.
+replace_once([=[
+    } else if (node->schema && (!*found || (lysc_data_parent(*found) != node->schema))) {
+]=] [=[
+    } else if ((!node->schema || (node->schema->nodetype & LYD_NODE_ANY)) && lyd_child_any(node)) {
+        return LY_ENOT;
+    } else if (node->schema && (!*found || (lysc_data_parent(*found) != node->schema))) {
+]=])
+# At schema level, "self::name" kept nodes with any name. A module was rejected
+# if one of them had the condition with the step.
+replace_once([=[
+    case LYXP_AXIS_SELF:
+        if ((*in_ctx == LYXP_SET_SCNODE_START) || (*in_ctx == LYXP_SET_SCNODE_ATOM_CTX)) {
+            /* additionally put the start node into context */
+            *in_ctx = LYXP_SET_SCNODE_ATOM_CTX;
+            return LY_SUCCESS;
+        }
+        break;
+    case LYXP_AXIS_PARENT:
+]=] [=[
+    case LYXP_AXIS_SELF:
+        /* a node that passes the test is put into context again */
+    case LYXP_AXIS_PARENT:
+]=])
+# The search below a node went on with the top-level nodes of its module.
+replace_once([=[
+            next_type = LYXP_NODE_ELEM;
+            break;
+        } /* else get next top-level node just like a child */
+]=] [=[
+            next_type = LYXP_NODE_ELEM;
+            break;
+        } else if (scnode && ((axis == LYXP_AXIS_DESCENDANT) || (axis == LYXP_AXIS_DESCENDANT_OR_SELF))) {
+            break;
+        } /* else get next top-level node just like a child */
+]=])
+# "//" added a nested node both below its parent and on its own.
+replace_once("    rc = xpath_pi_node(set, LYXP_AXIS_CHILD, options | LYXP_IGNORE_WHEN);"
+             "    rc = moveto_node(set, NULL, NULL, 0, LYXP_AXIS_CHILD, options | LYXP_IGNORE_WHEN);")
+replace_once([=[
+        /* TREE DFS */
+        start = set->val.nodes[i].node;
+]=] [=[
+        /* TREE DFS */
+        if (start && cam_contains(start, set->val.nodes[i].node)) {
+            continue;
+        }
+        start = set->val.nodes[i].node;
+]=])
+replace_once([=[
+    uint32_t i;
+    const struct lyd_node *next, *elem, *start;
+    struct lyxp_set ret_set;
+    LY_ERR rc;
+
+    if (options & LYXP_SKIP_EXPR) {
+        return LY_SUCCESS;
+    }
+
+    if (set->type != LYXP_SET_NODE_SET) {
+        LOGVAL_DXPATH(set, LY_VCODE_XP_INOP_1, "path operator", print_set_type(set));
+        return LY_EVALID;
+    }
+
+    /* replace the original nodes (and throws away all text and meta nodes, root is replaced by a child) */
+]=] [=[
+    uint32_t i;
+    const struct lyd_node *next, *elem, *start = NULL;
+    struct lyxp_set ret_set;
+    LY_ERR rc;
+
+    if (options & LYXP_SKIP_EXPR) {
+        return LY_SUCCESS;
+    }
+
+    if (set->type != LYXP_SET_NODE_SET) {
+        LOGVAL_DXPATH(set, LY_VCODE_XP_INOP_1, "path operator", print_set_type(set));
+        return LY_EVALID;
+    }
+
+    /* replace the original nodes (and throws away all text and meta nodes, root is replaced by a child) */
+]=])
+replace_once([=[
+                if (set_dup_node_check(set, elem, LYXP_NODE_ELEM, i)) {
+                    /* the node is a duplicate, we'll process it later in the set */
+                    goto skip_children;
+                }
+]=] "")
+# At schema level, "//self::name" must not refer to nodes with another name.
+replace_once([=[
+                if (all_desc) {
+                    /* "//" == "/descendant-or-self::node()/" */
+                    rc = xpath_pi_node(set, LYXP_AXIS_DESCENDANT_OR_SELF, options);
+                    LY_CHECK_GOTO(rc, cleanup);
+                }
+                rc = moveto_scnode(]=] [=[
+                if (all_desc && cam_desc_axis(axis)) {
+                    axis = cam_desc_axis(axis);
+                } else if (all_desc) {
+                    /* "//" == "/descendant-or-self::node()/" */
+                    rc = xpath_pi_node(set, LYXP_AXIS_DESCENDANT_OR_SELF, options);
+                    LY_CHECK_GOTO(rc, cleanup);
+                }
+                rc = moveto_scnode(]=])
+# "//" in front of node() and text() was read as "/". It selected all the nodes
+# below the context first, which waits for the conditions of nodes that the step
+# does not select.
+replace_once([=[
+/**
+ * @brief Evaluate NameTest and any following Predicates. Logs directly on error.
+]=] [=[
+/* The axis that leads to the same nodes as "//" in front of a step on @p axis. */
+static enum lyxp_axis
+cam_desc_axis(enum lyxp_axis axis)
+{
+    switch (axis) {
+    case LYXP_AXIS_CHILD:
+    case LYXP_AXIS_DESCENDANT:
+        return LYXP_AXIS_DESCENDANT;
+    case LYXP_AXIS_SELF:
+    case LYXP_AXIS_DESCENDANT_OR_SELF:
+        return LYXP_AXIS_DESCENDANT_OR_SELF;
+    default:
+        return 0;
+    }
+}
+
+static ly_bool
+cam_text_test(const struct lyxp_expr *exp, uint32_t idx)
+{
+    return (exp->tokens[idx] == LYXP_TOKEN_NODETYPE) && (exp->expr[exp->tok_pos[idx]] == 't');
+}
+
+/* Whether a step is "text()" on an axis without text nodes. A text node has no
+ * siblings, as no element has both a value and children. */
+static ly_bool
+cam_no_text(const struct lyxp_expr *exp, uint32_t idx, enum lyxp_axis axis)
+{
+    if (!cam_text_test(exp, idx)) {
+        return 0;
+    }
+    return (axis == LYXP_AXIS_ATTRIBUTE) || (axis == LYXP_AXIS_PARENT) || (axis == LYXP_AXIS_ANCESTOR) ||
+           (axis == LYXP_AXIS_FOLLOWING_SIBLING) || (axis == LYXP_AXIS_PRECEDING_SIBLING);
+}
+
+/**
+ * @brief Evaluate NameTest and any following Predicates. Logs directly on error.
+]=])
+replace_once([=[
+                if (all_desc) {
+                    /* "//" == "/descendant-or-self::node()/" */
+                    rc = xpath_pi_node(set, LYXP_AXIS_DESCENDANT_OR_SELF, options);
+                    LY_CHECK_GOTO(rc, cleanup);
+                }
+                rc = moveto_node(set, moveto_mod, ncname, ncname_len, axis, options);
+]=] [=[
+                if (all_desc && cam_desc_axis(axis)) {
+                    axis = cam_desc_axis(axis);
+                } else if (all_desc) {
+                    /* "//" == "/descendant-or-self::node()/" */
+                    rc = xpath_pi_node(set, LYXP_AXIS_DESCENDANT_OR_SELF, options);
+                    LY_CHECK_GOTO(rc, cleanup);
+                }
+                rc = moveto_node(set, moveto_mod, ncname, ncname_len, axis, options);
+]=])
+replace_once([=[
+    LY_ERR rc;
+
+    (void)all_desc;
+
+    if (!(options & LYXP_SKIP_EXPR)) {
+]=] [=[
+    LY_ERR rc;
+
+    if (!(options & LYXP_SKIP_EXPR)) {
+        if (all_desc && (set->type == LYXP_SET_NODE_SET)) {
+            if (cam_desc_axis(axis)) {
+                axis = cam_desc_axis(axis);
+            } else if (cam_no_text(exp, *tok_idx, axis)) {
+                struct lyxp_set result;
+
+                set_init(&result, set);
+                lyxp_set_free_content(set);
+                *set = result;
+            } else if (axis == LYXP_AXIS_ATTRIBUTE) {
+                LY_CHECK_RET(xpath_pi_node(set, LYXP_AXIS_DESCENDANT_OR_SELF, options | LYXP_IGNORE_WHEN));
+                options |= CAM_CHECK_PARENTS;
+            } else {
+                rc = xpath_pi_node(set, LYXP_AXIS_DESCENDANT_OR_SELF, options);
+                LY_CHECK_RET(rc);
+            }
+        }
+]=])
+
+# A predicate filters the nodes found from one context node. Positions counted
+# through the nodes of all of them. Evaluate the step for each context node if
+# its predicates can use a position, which most of them do not.
+replace_once([=[
+/**
+ * @brief Evaluate RelativeLocationPath. Logs directly on error.
+]=] [=[
+static ly_bool
+cam_number_function(const char *name, uint32_t len)
+{
+    static const char *names[] = {"count", "sum", "number", "floor", "ceiling", "round", "string-length", "enum-value"};
+
+    for (uint32_t i = 0; i < sizeof names / sizeof *names; ++i) {
+        if (!ly_strncmp(names[i], name, len)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Whether the value of the expression in tokens @p i to @p end is a number, or
+ * depends on the position of the context node. */
+static ly_bool
+cam_positional_expr(const struct lyxp_expr *exp, uint32_t i, uint32_t end)
+{
+    uint32_t start = i, depth = 0, brackets = 0, closed = 0;
+    ly_bool number = 0, boolean = 0;
+
+    for ( ; i < end; ++i) {
+        const char *str = exp->expr + exp->tok_pos[i];
+
+        if (exp->tokens[i] == LYXP_TOKEN_BRACK1) {
+            ++brackets;
+        } else if (exp->tokens[i] == LYXP_TOKEN_BRACK2) {
+            --brackets;
+        }
+        if (brackets) {
+            /* a predicate has a position of its own */
+            continue;
+        }
+
+        switch (exp->tokens[i]) {
+        case LYXP_TOKEN_PAR1:
+            ++depth;
+            break;
+        case LYXP_TOKEN_PAR2:
+            if (!--depth && !closed) {
+                closed = i;
+            }
+            break;
+        case LYXP_TOKEN_FUNCNAME:
+            if (!ly_strncmp("position", str, exp->tok_len[i]) || !ly_strncmp("last", str, exp->tok_len[i])) {
+                return 1;
+            }
+            break;
+        case LYXP_TOKEN_OPER_MATH:
+            number |= !depth;
+            break;
+        case LYXP_TOKEN_OPER_LOG:
+        case LYXP_TOKEN_OPER_EQUAL:
+        case LYXP_TOKEN_OPER_NEQUAL:
+        case LYXP_TOKEN_OPER_COMP:
+            boolean |= !depth;
+            break;
+        default:
+            break;
+        }
+    }
+    if (boolean || number) {
+        return !boolean;
+    }
+
+    switch (exp->tokens[start]) {
+    case LYXP_TOKEN_NUMBER:
+    case LYXP_TOKEN_VARREF:
+        return 1;
+    case LYXP_TOKEN_FUNCNAME:
+        return cam_number_function(exp->expr + exp->tok_pos[start], exp->tok_len[start]);
+    case LYXP_TOKEN_PAR1:
+        /* anything after the parentheses makes it a path */
+        return (closed == end - 1) && cam_positional_expr(exp, start + 1, closed);
+    default:
+        return 0;
+    }
+}
+
+/* Whether any of the predicates at @p idx can depend on the position of a node. */
+static ly_bool
+cam_positional(const struct lyxp_expr *exp, uint32_t idx)
+{
+    uint32_t start, depth;
+
+    while ((idx < exp->used) && (exp->tokens[idx] == LYXP_TOKEN_BRACK1)) {
+        start = ++idx;
+        for (depth = 1; depth; ++idx) {
+            if (exp->tokens[idx] == LYXP_TOKEN_BRACK1) {
+                ++depth;
+            } else if (exp->tokens[idx] == LYXP_TOKEN_BRACK2) {
+                --depth;
+            }
+        }
+        if (cam_positional_expr(exp, start, idx - 1)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static LY_ERR
+cam_eval_step(const struct lyxp_expr *exp, uint32_t *tok_idx, enum lyxp_axis axis, ly_bool all_desc, struct lyxp_set *set,
+        uint32_t options)
+{
+    LY_ERR (*eval)(const struct lyxp_expr *, uint32_t *, enum lyxp_axis, ly_bool, struct lyxp_set *, uint32_t);
+    LY_ERR rc = LY_SUCCESS;
+    struct lyxp_set result, single;
+    uint32_t i, j, start = *tok_idx, predicate, limit = 0;
+    ly_bool order;
+
+    if (exp->tokens[start] == LYXP_TOKEN_NAMETEST) {
+        eval = eval_name_test_with_predicate;
+        predicate = start + 1;
+    } else {
+        /* the test has parentheses */
+        eval = eval_node_type_with_predicate;
+        predicate = start + 3;
+        if (cam_text_test(exp, start) && (axis == LYXP_AXIS_ANCESTOR_OR_SELF)) {
+            /* only the context node can be a text node */
+            axis = LYXP_AXIS_SELF;
+        }
+    }
+
+    if ((options & (LYXP_SKIP_EXPR | LYXP_SCNODE_ALL)) || (set->type != LYXP_SET_NODE_SET) ||
+            !cam_positional(exp, predicate) || cam_no_text(exp, start, axis)) {
+        return eval(exp, tok_idx, axis, all_desc, set, options);
+    }
+
+    /* [N] needs only the first nodes on the axis */
+    if ((exp->tokens[predicate + 1] == LYXP_TOKEN_NUMBER) && (exp->tokens[predicate + 2] == LYXP_TOKEN_BRACK2)) {
+        for (i = 0; (i < exp->tok_len[predicate + 1]) && (limit < 400); ++i) {
+            char c = exp->expr[exp->tok_pos[predicate + 1] + i];
+
+            if (!isdigit(c)) {
+                break;
+            }
+            limit = limit * 10 + (c - '0');
+        }
+        if (i < exp->tok_len[predicate + 1]) {
+            limit = 0;
+        }
+    }
+
+    if ((set->used < 2) && !all_desc) {
+        return eval(exp, tok_idx, axis, 0, set, options | (limit << 19));
+    }
+
+    if (all_desc) {
+        if (cam_desc_axis(axis) || (axis == LYXP_AXIS_ATTRIBUTE)) {
+            /* as for other predicates, only the conditions of the selected nodes matter */
+            LY_CHECK_RET(xpath_pi_node(set, LYXP_AXIS_DESCENDANT_OR_SELF, options | LYXP_IGNORE_WHEN));
+            options |= CAM_CHECK_PARENTS;
+        } else {
+            LY_CHECK_RET(xpath_pi_node(set, LYXP_AXIS_DESCENDANT_OR_SELF, options));
+        }
+        if (!set->used) {
+            return eval(exp, tok_idx, axis, 0, set, options);
+        }
+    }
+
+    order = ((axis != LYXP_AXIS_CHILD) && (axis != LYXP_AXIS_SELF) && (axis != LYXP_AXIS_ATTRIBUTE)) || cam_set_nested(set);
+    options |= limit << 19;
+    set_init(&result, set);
+    for (i = 0; !rc && (i < set->used); ++i) {
+        set_init(&single, set);
+        *tok_idx = start;
+        rc = cam_append_node(&single, set->val.nodes[i].node, set->val.nodes[i].pos, set->val.nodes[i].type);
+        if (!rc) {
+            rc = eval(exp, tok_idx, axis, 0, &single, options);
+        }
+        for (j = 0; !rc && (j < single.used); ++j) {
+            struct lyxp_set_node *item = &single.val.nodes[j];
+
+            if (!order || !set_dup_node_check(&result, item->node, item->type, -1)) {
+                rc = cam_append_node(&result, item->node, item->pos, item->type);
+            }
+        }
+        result.not_found |= single.not_found;
+        lyxp_set_free_content(&single);
+    }
+    if (rc) {
+        lyxp_set_free_content(&result);
+        return rc;
+    }
+    lyxp_set_free_content(set);
+    *set = result;
+    if (order) {
+        cam_set_order(set);
+    }
+    assert(!set_sort(set));
+
+    return LY_SUCCESS;
+}
+
+/**
+ * @brief Evaluate RelativeLocationPath. Logs directly on error.
+]=])
+replace_once("            rc = eval_name_test_with_predicate(exp, tok_idx, axis, all_desc, set, options);"
+             "            rc = cam_eval_step(exp, tok_idx, axis, all_desc, set, options);")
+replace_once("            rc = eval_node_type_with_predicate(exp, tok_idx, axis, all_desc, set, options);"
+             "            rc = cam_eval_step(exp, tok_idx, axis, all_desc, set, options);")
+# The options are for the step, not for the paths inside its predicates. Paths
+# there search top-level nodes one by one, so evaluate a value that is the same
+# for every node only once.
+replace_once([=[
+/**
+ * @brief Evaluate Predicate. Logs directly on error.
+]=] [=[
+struct cam_operand {
+    const struct lyxp_expr *exp;
+    uint32_t start;         /**< first token of the operand, 0 if there is none */
+    uint32_t end;           /**< token after the operand, 0 until it was evaluated */
+    struct lyxp_set value;
+};
+
+static ly_bool cam_uses_context(const struct lyxp_expr *exp, uint32_t i, uint32_t end, ly_bool one_parent);
+
+static ly_bool
+cam_one_parent(const struct lyxp_set *set)
+{
+    uint32_t i;
+
+    for (i = 0; i < set->used; ++i) {
+        if ((set->val.nodes[i].type != LYXP_NODE_ELEM) || (set->val.nodes[i].node->parent != set->val.nodes[0].node->parent)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Find the right operand of the first equality in a predicate, if its value is
+ * the same for all the nodes in @p set. */
+static uint32_t
+cam_fixed_operand(const struct lyxp_expr *exp, uint32_t idx, const struct lyxp_set *set)
+{
+    uint32_t depth = 0, start = 0;
+
+    for ( ; ; ++idx) {
+        switch (exp->tokens[idx]) {
+        case LYXP_TOKEN_BRACK1:
+        case LYXP_TOKEN_PAR1:
+            ++depth;
+            continue;
+        case LYXP_TOKEN_OPER_LOG:
+        case LYXP_TOKEN_OPER_EQUAL:
+        case LYXP_TOKEN_OPER_NEQUAL:
+            if (!depth) {
+                break;
+            }
+            continue;
+        case LYXP_TOKEN_BRACK2:
+        case LYXP_TOKEN_PAR2:
+            if (!depth) {
+                break;
+            }
+            --depth;
+            continue;
+        default:
+            continue;
+        }
+
+        if (start) {
+            return cam_uses_context(exp, start, idx, cam_one_parent(set)) ? 0 : start;
+        } else if (exp->tokens[idx] == LYXP_TOKEN_BRACK2) {
+            return 0;
+        } else if (exp->tokens[idx] != LYXP_TOKEN_OPER_LOG) {
+            start = idx + 1;
+        }
+    }
+}
+
+static LY_ERR
+cam_copy_set(struct lyxp_set *trg, const struct lyxp_set *src)
+{
+    ly_bool text = (src->type == LYXP_SET_STRING);
+
+    if (!text || src->val.str) {
+        set_fill_set(trg, src);
+    }
+    if ((trg->type != src->type) || (text && !trg->val.str) ||
+            ((src->type == LYXP_SET_NODE_SET) && ((trg->used != src->used) || (src->ht && !trg->ht)))) {
+        LOGMEM(src->ctx);
+        return LY_EMEM;
+    }
+    return LY_SUCCESS;
+}
+
+static LY_ERR
+cam_eval_operand(const struct lyxp_expr *exp, uint32_t *tok_idx, const struct lyxp_set *context, struct lyxp_set *set,
+        uint32_t options)
+{
+    struct cam_operand *operand = context->operand;
+
+    /* the value of a variable is evaluated with the same set */
+    if (!operand || (operand->exp != exp) || (operand->start != *tok_idx)) {
+        LY_CHECK_RET(cam_copy_set(set, context));
+        return eval_expr_select(exp, tok_idx, LYXP_EXPR_EQUALITY, set, options);
+    }
+
+    if (!operand->end) {
+        LY_CHECK_RET(cam_copy_set(set, context));
+        LY_CHECK_RET(eval_expr_select(exp, tok_idx, LYXP_EXPR_EQUALITY, set, options));
+        LY_CHECK_RET(cam_copy_set(&operand->value, set));
+        operand->end = *tok_idx;
+        return LY_SUCCESS;
+    }
+    *tok_idx = operand->end;
+    return cam_copy_set(set, &operand->value);
+}
+
+/**
+ * @brief Evaluate Predicate. Logs directly on error.
+]=])
+replace_once([=[
+        for (i = 0; i < set->used; ++i) {
+            set_init(&set2, set);
+]=] [=[
+        struct cam_operand operand = {.exp = exp, .start = (set->used > 1) ? cam_fixed_operand(exp, orig_exp, set) : 0};
+
+        for (i = 0; i < set->used; ++i) {
+            set_init(&set2, set);
+            set2.operand = operand.start ? &operand : NULL;
+]=])
+replace_once([=[
+            if (rc) {
+                lyxp_set_free_content(&set2);
+                return rc;
+            }
+
+            /* number is a proximity position */
+]=] [=[
+            if (rc) {
+                lyxp_set_free_content(&set2);
+                lyxp_set_free_content(&operand.value);
+                return rc;
+            }
+
+            /* number is a proximity position */
+]=])
+replace_once([=[
+        set_remove_nodes_none(set);
+
+    } else if (set->type == LYXP_SET_SCNODE_SET) {
+]=] [=[
+        set_remove_nodes_none(set);
+        lyxp_set_free_content(&operand.value);
+
+    } else if (set->type == LYXP_SET_SCNODE_SET) {
+]=])
+replace_once([=[
+        set_fill_set(&set2, &orig_set);
+        rc = eval_expr_select(exp, tok_idx, LYXP_EXPR_EQUALITY, &set2, options);
+        LY_CHECK_GOTO(rc, cleanup);
+]=] [=[
+        rc = cam_eval_operand(exp, tok_idx, &orig_set, &set2, options);
+        LY_CHECK_GOTO(rc, cleanup);
+]=])
+replace_once([=[
+    ly_bool reverse_axis = 0;
+    struct lyxp_set set2 = {0};
+
+    /* '[' */
+]=] [=[
+    ly_bool reverse_axis = 0;
+    struct lyxp_set set2 = {0};
+
+    options &= CAM_NODE_TEST - 1;
+
+    /* '[' */
+]=])
+# The search by hash checks the condition of the child only.
+replace_once("(axis == LYXP_AXIS_CHILD) && !all_desc &&
+            (set->type == LYXP_SET_NODE_SET)) {"
+             "(axis == LYXP_AXIS_CHILD) && !all_desc &&
+            (set->type == LYXP_SET_NODE_SET) && !(options & CAM_CHECK_PARENTS)) {")
 file(WRITE "${xpath}" "${source}")
 
 # Implicit nodes were added, and their conditions resolved, for each module and
