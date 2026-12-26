@@ -383,9 +383,10 @@ func TestValidateModuleNestedForeignWhen(t *testing.T) {
 	}
 }
 
-// A query that skips over parents must agree with full validation, whether it
-// ends in another module or below a parent of the selected module. That parent
-// comes first, so its condition is still pending when near is evaluated.
+// A query that skips over parents must agree with full validation while the
+// other module's conditions are current. A stale one there may differ, so it is
+// not tested. In the selected module, gate comes first so that its condition is
+// still pending when near is evaluated.
 func TestValidateModuleDescendantWhen(t *testing.T) {
 	ctx := constraintContext(t,
 		"peer", `module peer {
@@ -432,20 +433,25 @@ func TestValidateModuleDescendantWhen(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer full.Close()
-			for name, err := range map[string]error{
-				"module": tree.ValidateModule("local", b.ValidateMode{}),
-				"full":   full.Validate(b.ValidateMode{}),
+			for _, check := range []struct {
+				name string
+				err  error
+			}{
+				{"module", tree.ValidateModule("local", b.ValidateMode{})},
+				{"full", full.Validate(b.ValidateMode{})},
 			} {
-				if tc.valid {
-					if err != nil {
-						t.Errorf("%s: %v", name, err)
+				t.Run(check.name, func(t *testing.T) {
+					if tc.valid {
+						if check.err != nil {
+							t.Error(check.err)
+						}
+						return
 					}
-					continue
-				}
-				d := moduleDiagnostics(t, err)
-				if d[0].ValidationCode != b.ValidationWhen || d[0].DataPath != "/local:own/"+tc.leaf {
-					t.Errorf("%s: wrong error %+v", name, d)
-				}
+					d := moduleDiagnostics(t, check.err)
+					if d[0].ValidationCode != b.ValidationWhen || d[0].DataPath != "/local:own/"+tc.leaf {
+						t.Errorf("wrong error %+v", d)
+					}
+				})
 			}
 		})
 	}

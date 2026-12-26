@@ -126,8 +126,9 @@ func (t *DataTree) Validate(mode ValidateMode) error {
 // descendants and existing data under those roots. The module must be implemented
 // and define top-level data. Other modules supply their current values only.
 // The tree must contain ordinary datastore nodes in module order. The call
-// rejects unevaluated when conditions on nodes under other modules' roots.
-// Present is unsupported. NoState and MultiError apply to the selected scope.
+// rejects unevaluated when conditions on nodes under other modules' roots,
+// except inside anydata. Present is unsupported. NoState and MultiError apply
+// to the selected scope.
 //
 // This is a diagnostic preflight. Foreign defaults and when conditions may be
 // stale, and constraints in other roots can depend on the change. For an
