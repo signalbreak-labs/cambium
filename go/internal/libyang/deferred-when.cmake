@@ -299,14 +299,10 @@ replace_once([=[
 # RFC 7950 section 7.21.5 hides every node whose existence depends on the
 # condition being evaluated. Waiting for such a node would never finish.
 # If the condition belongs to the context node itself, that node remains as
-# a dummy without children.
-#
-# Descendant, following and preceding axes can also bypass a conditional
-# parent without selecting it. Stop at an ancestor shared with the context.
-# Removing that ancestor removes the context as well.
+# a dummy without a value or children.
 replace_once([=[
 /**
- * @brief Check @p node as a part of NameTest processing.
+ * @brief Cast nodes recursively to one string @p str.
 ]=] [=[
 static ly_bool
 cam_when_governs(const struct lysc_when *when, const struct lysc_node *schema)
@@ -351,8 +347,53 @@ cam_when_hides(const struct lyxp_set *set, const struct lyd_node *node, const st
 }
 
 /**
- * @brief Check @p node as a part of NameTest processing.
+ * @brief Cast nodes recursively to one string @p str.
 ]=])
+replace_once([=[
+    if ((set->root_type == LYXP_NODE_ROOT_CONFIG) && node && node->schema && (node->schema->flags & LYS_CONFIG_R)) {
+        return LY_SUCCESS;
+    }
+
+    if (!node) {
+        /* fake container */
+]=] [=[
+    if ((set->root_type == LYXP_NODE_ROOT_CONFIG) && node && node->schema && (node->schema->flags & LYS_CONFIG_R)) {
+        return LY_SUCCESS;
+    }
+    if (node && node->schema && cam_when_hides(set, node, node->schema)) {
+        return LY_SUCCESS;
+    }
+
+    if (!node) {
+        /* fake container */
+]=])
+# These functions read the stored value without casting it to a string.
+replace_once("    if (args[0]->used && (args[0]->val.nodes[0].node->schema->nodetype & LYD_NODE_TERM)) {"
+             "    if (args[0]->used && (args[0]->val.nodes[0].node->schema->nodetype & LYD_NODE_TERM) &&
+            !cam_when_hides(set, args[0]->val.nodes[0].node, args[0]->val.nodes[0].node->schema)) {")
+replace_once([=[
+    lyxp_set_free_content(set);
+    if (args[0]->used) {
+        leaf = (struct lyd_node_term *)args[0]->val.nodes[0].node;
+        sleaf = (struct lysc_node_leaf *)leaf->schema;
+        ret = xpath_deref_type(]=] [=[
+    lyxp_set_free_content(set);
+    if (args[0]->used && !cam_when_hides(set, args[0]->val.nodes[0].node, args[0]->val.nodes[0].node->schema)) {
+        leaf = (struct lyd_node_term *)args[0]->val.nodes[0].node;
+        sleaf = (struct lysc_node_leaf *)leaf->schema;
+        ret = xpath_deref_type(]=])
+replace_once("            if (!sleaf || !(sleaf->nodetype & LYD_NODE_TERM)) {"
+             "            if (!sleaf || !(sleaf->nodetype & LYD_NODE_TERM) || cam_when_hides(set, &leaf->node, leaf->schema)) {")
+replace_once("        if ((sleaf->nodetype & (LYS_LEAF | LYS_LEAFLIST)) && (sleaf->type->basetype == LY_TYPE_ENUM)) {"
+             "        if ((sleaf->nodetype & (LYS_LEAF | LYS_LEAFLIST)) && (sleaf->type->basetype == LY_TYPE_ENUM) &&
+                !cam_when_hides(set, &leaf->node, leaf->schema)) {")
+replace_once("            if (!set->val.nodes[i].node->schema || (set->val.nodes[i].node->schema->nodetype & (LYS_LEAF | LYS_LEAFLIST))) {"
+             "            if (!set->val.nodes[i].node->schema || ((set->val.nodes[i].node->schema->nodetype & (LYS_LEAF | LYS_LEAFLIST)) &&
+                    !cam_when_hides(set, set->val.nodes[i].node, set->val.nodes[i].node->schema))) {")
+
+# Descendant, following and preceding axes can also bypass a conditional
+# parent without selecting it. Stop at an ancestor shared with the context.
+# Removing that ancestor removes the context as well.
 replace_once([=[
         const char *node_name, uint32_t node_name_len, const struct lys_module *moveto_mod, uint32_t options)
 ]=] [=[
