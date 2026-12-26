@@ -132,6 +132,18 @@ if err := ctx.LoadModule("late-module"); errors.Is(err, cambium.ErrContextFrozen
 }
 ```
 
+For large model sets, [load a batch](./batch-loading.md) to create a new
+context and compile all requested modules together.
+`LoadOptions.ImplementReferences` follows node references in `must` and
+`when`. An identity in an XPath string literal can still need its defining
+module listed explicitly. For example, include `openconfig-platform-types`
+when a model compares a leaf to `'oc-platform-types:STORAGE'`.
+
+Use [`ModuleNames()`](./schema-memory.md) to list implemented modules and
+[`Constraints()`](./constraint-census.md) to inspect the checks that apply
+after augments and deviations. Both return snapshots that survive closure.
+Neither call freezes the context.
+
 The concurrency contract is explicit:
 
 - A **frozen `Context` is safe to share for reads** across goroutines — load all

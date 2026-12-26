@@ -370,6 +370,20 @@ Backend/data-tier fixtures where both sides have a comparable backend.
     module in the context, including any modules auto-loaded as dependencies.
     The returned order is stable for a materialized context snapshot but is not a
     semantic ordering contract.
+  - In the optional backend, `LoadModules` builds a fresh context. It adds
+    search paths and requests roots in their respective input orders, then
+    compiles once. Failure returns a context error and no usable context.
+    A successful batch restores eager compilation for subsequent loads.
+    Creating the first data tree freezes the module set.
+    `LoadOptions.ImplementReferences` also implements modules referenced by
+    schema defaults and modules defining nodes referenced by `must` and
+    `when`. Callers must request the modules defining identities used only
+    in instance data or XPath string literals.
+  - The backend's `Context.ModuleNames()` returns an owned snapshot of the
+    implemented names in the same order as `Modules()` without building the
+    schema mirror. Dependency discovery can affect this order. Reading names
+    leaves the freeze state unchanged. The snapshot survives later loads
+    and context closure.
 - **B · Schema introspection.** `Module` and `SchemaNodeRef` are borrowed handles with goyang-grade
   metadata (module namespace/prefix/revision/header text, node name, kind,
   config, status, mandatory, presence, description, units, default, min/max

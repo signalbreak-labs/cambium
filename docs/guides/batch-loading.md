@@ -33,11 +33,16 @@ includes through the search paths as it reads the roots. Dependency discovery
 can affect the order returned by `Context.Modules()`.
 
 `ImplementReferences` enables libyang's `LY_CTX_REF_IMPLEMENTED`. It
-additionally implements modules referenced by schema defaults and by
-`must` and `when` expressions. Ordinary libyang processing already
-implements leafref, augment, and deviation targets. If an identity such as
-`openconfig-platform-types:STORAGE` appears only in incoming data, list its
-defining module explicitly. A plain typedef import can remain unimplemented.
+additionally implements modules referenced by schema defaults and modules
+that define nodes referenced by `must` and `when` expressions. Libyang
+already implements leafref, augment, and deviation targets.
+
+List the defining module explicitly when an identity appears only in
+instance data or an XPath string literal. For example, a comparison with
+`'oc-platform-types:STORAGE'` can produce a libyang warning about an
+unimplemented module even when the batch succeeds. Include
+`openconfig-platform-types` in the requested names to make that identity
+available. A plain typedef import can remain unimplemented.
 
 Module-name lookup and feature selection follow `Context.LoadModule`.
 Newly loaded modules start with their features disabled. An empty list of
