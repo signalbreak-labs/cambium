@@ -686,16 +686,7 @@ func (c *Context) loadModuleByName(name string, revision *string, implemented, r
 		c.restore(snap)
 		return wrap("load module", err)
 	}
-	ok, err := c.moduleFileDeclaresModule(path, name)
-	if err != nil {
-		c.restore(snap)
-		return wrap("load module", err)
-	}
-	if !ok {
-		c.restore(snap)
-		return wrap("load module", fmt.Errorf("YANG file %q does not declare module %q", path, name))
-	}
-	if _, err := c.loadModulePath(path, implemented, requested); err != nil {
+	if _, err := c.loadNamedModulePath(path, name, implemented, requested); err != nil {
 		c.restore(snap)
 		return wrap("load module", err)
 	}
@@ -912,18 +903,11 @@ func revisionString(revision *string) string {
 	return *revision
 }
 
+func moduleStatementDeclaresName(stmt *yangparse.Statement, name string) bool {
+	return stmt.Keyword == "module" && stmt.Argument == name
+}
+
 func moduleFileDeclaresName(path, name string, mode ValidationMode) (bool, error) {
-	return moduleFileDeclaresKeywordName(path, name, "", mode)
-}
-
-func (c *Context) moduleFileDeclaresModule(path, name string) (bool, error) {
-	if s, ok := c.correctedModule(name); ok {
-		return s.path == path, nil
-	}
-	return moduleFileDeclaresKeywordName(path, name, "module", c.validationMode)
-}
-
-func moduleFileDeclaresKeywordName(path, name, keyword string, mode ValidationMode) (bool, error) {
 	raw, err := yangparse.ReadFile(path)
 	if err != nil {
 		return false, err
@@ -937,9 +921,6 @@ func moduleFileDeclaresKeywordName(path, name, keyword string, mode ValidationMo
 	}
 	stmt := stmts[0]
 	if stmt.Keyword != "module" && stmt.Keyword != "submodule" {
-		return false, nil
-	}
-	if keyword != "" && stmt.Keyword != keyword {
 		return false, nil
 	}
 	return stmt.Argument == name, nil
@@ -998,6 +979,12 @@ func moduleDeclaresRevision(stmt *yangparse.Statement, revision string) bool {
 }
 
 func (c *Context) loadModulePath(path string, implemented, requested bool) (*moduleData, error) {
+	return c.loadNamedModulePath(path, "", implemented, requested)
+}
+
+// Name-based requests must check the exact tree being loaded. Direct path
+// loads pass an empty name because they may also load a submodule.
+func (c *Context) loadNamedModulePath(path, name string, implemented, requested bool) (*moduleData, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
@@ -1006,9 +993,23 @@ func (c *Context) loadModulePath(path string, implemented, requested bool) (*mod
 	if err != nil {
 		return nil, err
 	}
+	stmt, warnings, err := c.parseModuleSource(raw, abs)
+	if err != nil {
+		if name != "" && path != abs {
+			// The former name check reported the search path spelling.
+			// Preserve that diagnostic without changing successful locations.
+			if _, _, relErr := c.parseModuleSource(raw, path); relErr != nil {
+				return nil, relErr
+			}
+		}
+		return nil, err
+	}
+	if name != "" && !moduleStatementDeclaresName(stmt, name) {
+		return nil, fmt.Errorf("YANG file %q does not declare module %q", path, name)
+	}
 	dir := moduleSourceDirectory(abs)
 	addedSearchPath := c.addSearchPathIfMissing(dir)
-	mod, err := c.loadModuleSource(raw, abs, implemented, requested)
+	mod, err := c.loadParsedModuleSource(stmt, warnings, abs, implemented, requested)
 	if err != nil && addedSearchPath {
 		c.removeSearchPath(dir)
 	}
@@ -1082,18 +1083,29 @@ func patternEscapeDiagnostics(module string, warnings []yangparse.Warning) []Dia
 	return diagnostics
 }
 
-func (c *Context) loadModuleSource(source, sourceName string, implemented, requested bool) (*moduleData, error) {
-	if c.allImplemented {
-		implemented = true
+func (c *Context) parseModuleSource(source, sourceName string) (*yangparse.Statement, []yangparse.Warning, error) {
+	stmts, warnings, err := yangparse.ParseWithOptions(source, sourceName, c.parseOptions())
+	if err != nil {
+		return nil, nil, err
 	}
-	stmts, parseWarnings, err := yangparse.ParseWithOptions(source, sourceName, c.parseOptions())
+	if len(stmts) != 1 {
+		return nil, nil, fmt.Errorf("%s: expected one module or submodule statement, got %d", sourceName, len(stmts))
+	}
+	return stmts[0], warnings, nil
+}
+
+func (c *Context) loadModuleSource(source, sourceName string, implemented, requested bool) (*moduleData, error) {
+	stmt, warnings, err := c.parseModuleSource(source, sourceName)
 	if err != nil {
 		return nil, err
 	}
-	if len(stmts) != 1 {
-		return nil, fmt.Errorf("%s: expected one module or submodule statement, got %d", sourceName, len(stmts))
+	return c.loadParsedModuleSource(stmt, warnings, sourceName, implemented, requested)
+}
+
+func (c *Context) loadParsedModuleSource(stmt *yangparse.Statement, parseWarnings []yangparse.Warning, sourceName string, implemented, requested bool) (*moduleData, error) {
+	if c.allImplemented {
+		implemented = true
 	}
-	stmt := stmts[0]
 	parseDiagnostics := patternEscapeDiagnostics(stmt.Argument, parseWarnings)
 	if stmt.Keyword == "submodule" {
 		if c.validationMode == ValidationVendorCompatible {
@@ -1933,15 +1945,8 @@ func (c *Context) loadImports(mod *moduleData) error {
 				if err != nil {
 					return err
 				}
-				ok, err := c.moduleFileDeclaresModule(path, targetName)
-				if err != nil {
-					return err
-				}
-				if !ok {
-					return fmt.Errorf("YANG file %q does not declare module %q", path, targetName)
-				}
 				var loadErr error
-				target, loadErr = c.loadModulePath(path, c.allImplemented, false)
+				target, loadErr = c.loadNamedModulePath(path, targetName, c.allImplemented, false)
 				if loadErr != nil {
 					return loadErr
 				}
