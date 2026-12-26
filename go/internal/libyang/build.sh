@@ -97,7 +97,9 @@ STAGED="$STAGE/source"
 # A symlinked source or plugin must become a private copy before editing.
 cp -RL "$LIBYANG_SRC" "$STAGED"
 chmod u+w "$STAGED/$XPATH_SRC" "$STAGED/$AMEND_SRC" "$STAGED/src/validation.c" \
-    "$STAGED/src/xpath.c" "$STAGED/src/xpath.h" "$STAGED/src/tree_data.c"
+    "$STAGED/src/xpath.c" "$STAGED/src/xpath.h" "$STAGED/src/tree_data.c" \
+    "$STAGED/src/parser_lyb.c" "$STAGED/src/plugins_types.c" \
+    "$STAGED/src/plugins_types/leafref.c" "$STAGED/src/plugins_types/union.c"
 # Validation must revisit conditions blocked on later modules.
 cmake -DSOURCE="$STAGED/src/validation.c" -P "$HERE/deferred-when.cmake"
 sed -e 's/ly_temp_log_options(&temp_lo);/uint32_t *prev_lo = &/' \

@@ -63,6 +63,62 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- XPath in the native backend no longer crashes the process, hangs or reads
+  invalid memory in several cases. They include `DataTree.Select`, `must` or
+  `when` with an `ancestor`, `preceding` or `preceding-sibling` step, or with
+  nodes inside `anydata`, `string()` of an empty `anydata`, functions applied
+  to the document root, `deref()` of a union with an `instance-identifier`
+  member, and steps, comparisons or `@*` on annotations. Data
+  using an annotation with a `leafref` type is now rejected instead of
+  crashing the parser. Parsing a `date-and-time` value of a union no longer
+  reads memory after its text. Rebuild the native archives and relink with
+  `go build -a` for an in-place upgrade.
+
+- Validating a union value that was parsed from LYB no longer gives it a type
+  that rejected its original text. When the target of a `leafref` in the union
+  was removed, the string `01` could turn into the number `1`. As with JSON and
+  XML, only the types after it in the union are possible now.
+
+- XPath in the native backend reads annotations by their type. Comparing an
+  `identityref` or `instance-identifier` annotation uses the prefixes of the
+  module, `deref()`, `enum-value()` and `bit-is-set()` accept annotations, and
+  `@*` leaves out metadata that the engine keeps for itself. The string value
+  of an `anydata` node no longer contains the rest of the document.
+
+- `deref()` in the native backend returns an empty node set, not an error, if
+  the target does not exist, as RFC 7950 requires. It returns the targets of a
+  `leafref` in document order and finds the target of a `leafref` that is not
+  the first member of a union, also in a `when` and after a union value was
+  read from LYB. It neither returns nor uses nodes that the expression cannot
+  access, such as state data in a constraint on configuration.
+
+- `enum-value()` in the native backend also returns the number of an enum in a
+  union or behind a `leafref`. It returned `NaN`. Both it and `bit-is-set()`
+  accept a union that refers to another union, also in a `when`. A text node,
+  as in `deref(x/text())`, no longer counts as the leaf that contains it in
+  `deref()`, `enum-value()` and `bit-is-set()`.
+
+- XPath in the native backend compares the values of two nodes as text, as
+  XPath 1.0 requires, and no longer converts one to the type of the other. A
+  `uint8` with the value `1` is not equal to a string `01` or a `decimal64`
+  `1.0`, but still equal to `'01'` written in the expression. The same holds
+  for `string()` of a node and for a predicate on a list key, where a node that
+  does not exist no longer matches an empty key. Use `number()` to compare such
+  nodes as numbers. Text in the expression now also has the canonical form of
+  an IP address or another string type that has one.
+
+- XPath in the native backend finds a list entry by the text of a key with a
+  union type, whatever type of the union it has. In JSON, the number `1` and
+  the string `"1"` can have different types, and a predicate or `leafref` with
+  the text `1` found only one of them. A predicate on a key, such as
+  `l[k = 1]`, compares numbers, booleans and several nodes like any other
+  predicate, and `.` and `@name` in it refer to the entry. They referred to the
+  first one. A second comparison, as in `l[k = 1 != 2]`, is no longer ignored.
+
+- Native validation no longer rejects a valid `leafref` to an `identityref` or
+  `instance-identifier` if the module imports another one with a prefix that is
+  the name of the module in the value.
+
 - Native validation now resolves `when` conditions after adding defaults in
   the selected modules and before checking leafrefs. Validation during
   parsing uses the same rules as `DataTree.Validate`, including for LYB.

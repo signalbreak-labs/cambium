@@ -6,8 +6,10 @@
 package libyangbackend_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	cambium "github.com/signalbreak-labs/cambium/go/libyangbackend"
@@ -82,6 +84,111 @@ func BenchmarkBackendParseValidateSerialize(b *testing.B) {
 	}
 }
 
+// BenchmarkConstraintOnEveryEntry validates a constraint on every entry of a
+// list next to a large subtree that the constraint does not use.
+func BenchmarkConstraintOnEveryEntry(bm *testing.B) {
+	const entries, values = 400, 16000
+	for _, bc := range []struct{ name, expr, before, after string }{
+		{"union/state", "count(k | v) = 2", "<st>", "</st>"},
+		{"union/anydata", "count(k | v) = 2", "<any><q>", "</q></any>"},
+		{"ancestors/state", "count(*/ancestor::m:*) = 2", "<st>", "</st>"},
+		{"ancestor/state", "count(v/ancestor::m:*) = 2", "<st>", "</st>"},
+		{"ancestors/siblings", "count(*/ancestor::m:*) = 2", "", ""},
+		{"parent/siblings", "count(. | ..) = 2", "", ""},
+		{"children/siblings", "count(. | k | v) = 3", "", ""},
+	} {
+		bm.Run(bc.name, func(bm *testing.B) {
+			ctx := constraintContext(bm, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {
+  anydata any;
+  container st {config false; leaf-list x {type string;}}
+  leaf-list x {config false; type string;}
+  list l {key k; must %q; leaf k {type string;} leaf v {type string;}}
+ }
+ container q {leaf-list x {type string;}}
+}`, bc.expr))
+			var doc strings.Builder
+			doc.WriteString(`<p xmlns="urn:m">` + bc.before)
+			for i := range values {
+				fmt.Fprintf(&doc, "<x>%d</x>", i)
+			}
+			doc.WriteString(bc.after)
+			for i := range entries {
+				fmt.Fprintf(&doc, "<l><k>%d</k><v>v</v></l>", i)
+			}
+			doc.WriteString("</p>")
+			tree, err := ctx.Parse(cambium.FormatXML, cambium.ParseMode{Strict: true, ParseOnly: true}, []byte(doc.String()))
+			if err != nil {
+				bm.Fatal(err)
+			}
+			defer tree.Close()
+			for bm.Loop() {
+				if err := tree.Validate(cambium.ValidateMode{}); err != nil {
+					bm.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkLeafref resolves references to keys. Some start with the prefix of an
+// import, like a value with a module name. A key can have a union type.
+func BenchmarkLeafref(bm *testing.B) {
+	const entries = 1000
+	for _, tc := range []struct{ name, keyType, value string }{
+		{"prefix", "string;", "abcd:%d"}, {"other", "string;", "zz:%d"}, {"address", "inet:ipv6-address;", "abcd::%x"},
+		{"host", "inet:host;", "abcd::%x"}, {"numbers", "union {type uint32; type decimal64 {fraction-digits 1;}}", "%d"},
+		{"instance", "union {type instance-identifier; type uint32;}", "%d"},
+		{"instance last", "union {type decimal64 {fraction-digits 1;} type instance-identifier;}", "%d.0"},
+		{"almost address", "union {type inet:ipv6-address; type string;}", "abcd:%d"},
+	} {
+		bm.Run(tc.name, func(bm *testing.B) {
+			ctx := constraintContext(bm, "other", fmt.Sprintf(`module other {
+ yang-version 1.1; namespace "urn:other"; prefix o; import ietf-inet-types {prefix inet;}
+ container c {list l {key k; leaf k {type %s}}}
+}`, tc.keyType), "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m; import other {prefix abcd;}
+ leaf-list ref {type leafref {path "/abcd:c/abcd:l/abcd:k";}}
+}`)
+			var list, refs strings.Builder
+			for i := range entries {
+				value := fmt.Sprintf(tc.value, i)
+				fmt.Fprintf(&list, "<l><k>%s</k></l>", value)
+				fmt.Fprintf(&refs, `<ref xmlns="urn:m">%s</ref>`, value)
+			}
+			doc := []byte(`<c xmlns="urn:other">` + list.String() + `</c>` + refs.String())
+			for bm.Loop() {
+				tree, err := ctx.Parse(cambium.FormatXML, cambium.ParseMode{Strict: true}, doc)
+				if err != nil {
+					bm.Fatal(err)
+				}
+				tree.Close()
+			}
+		})
+	}
+}
+
+// BenchmarkSelectRepeatedValue finds all the entries of a leaf-list that has one
+// value many times. They have the same hash.
+func BenchmarkSelectRepeatedValue(bm *testing.B) {
+	ctx := constraintContext(bm, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {leaf-list x {config false; type uint8;}}
+}`)
+	tree, err := ctx.Parse(cambium.FormatXML, cambium.ParseMode{Strict: true},
+		[]byte(`<p xmlns="urn:m">`+strings.Repeat("<x>1</x>", 8000)+`</p>`))
+	if err != nil {
+		bm.Fatal(err)
+	}
+	defer tree.Close()
+	for bm.Loop() {
+		if set, err := tree.Select("/m:p[count(m:x[. = '1']) = 8000]"); err != nil || set.Len() != 1 {
+			bm.Fatal(set.Len(), err)
+		}
+	}
+}
+
 // BenchmarkValidateParallel measures one parse, validation and close per
 // request on a shared context. Set CAMBIUM_BENCH_DIR to use a larger corpus
 // with implemented modules in models/, dependencies in imports/ and a valid
@@ -152,4 +259,30 @@ func benchmarkCorpus(b *testing.B, dir string) (ctx *cambium.Context, data []byt
 	}
 	b.Logf("loaded %d modules and %d input bytes", loaded, len(data))
 	return ctx, data
+}
+
+// A predicate is evaluated once if it does not depend on the entry.
+func BenchmarkSelectNestedPredicate(bm *testing.B) {
+	ctx := constraintContext(bm, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {list l {key k; leaf k {type string;}}}
+}`)
+	tree, err := ctx.Parse(cambium.FormatJSONIETF, cambium.ParseMode{Strict: true}, []byte(`{"m:p":{"l":[{"k":"a"},{"k":"b"},{"k":"c"}]}}`))
+	if err != nil {
+		bm.Fatal(err)
+	}
+	defer tree.Close()
+	expr := "/m:p/m:l/m:k"
+	for range 10 {
+		expr = "/m:p/m:l[m:k = " + expr + "]/m:k"
+	}
+	for bm.Loop() {
+		set, err := tree.Select(expr)
+		if err != nil {
+			bm.Fatal(err)
+		}
+		if n := set.Len(); n != 3 {
+			bm.Fatalf("%d nodes", n)
+		}
+	}
 }
