@@ -468,39 +468,93 @@ func TestValidateDescendantPendingParent(t *testing.T) {
 	}
 }
 
-// A relative query below a failed parent still has a complete local
-// context. In MultiError mode both independent must checks can run.
+// RFC 7950 section 7.21.5 hides the nodes added by a uses, augment, choice or
+// case while its own when is evaluated. A match below one of them must be
+// skipped. Waiting for it would make the condition depend on itself.
+func TestDescendantWhenIgnoresOwnNodes(t *testing.T) {
+	const added = `container a {container r {leaf x {type string;}}} container e {container r {leaf x {type string;}}}`
+	const outside = `container c {leaf x {type string;}}`
+	for _, tc := range []struct{ name, body string }{
+		{"uses", `grouping g {` + added + `} container p {` + outside + ` uses g {when "%s";}}`},
+		{"augment", `container p {` + outside + `} augment "/m:p" {when "%s"; ` + added + `}`},
+		{"choice", `container p {` + outside + ` choice h {when "%s"; case k {` + added + `}}}`},
+		{"case", `container p {` + outside + ` choice h {case k {when "%s"; ` + added + `}}}`},
+	} {
+		for _, selector := range []string{"descendant::m:x", ".//m:x", "//m:x", "/descendant::m:x"} {
+			t.Run(tc.name+"/"+selector, func(t *testing.T) {
+				ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m; `+fmt.Sprintf(tc.body, selector+" = 'on'")+`}`)
+				for _, mode := range []string{"on", "off"} {
+					// The added leaves always hold "on". Only c/x may satisfy the condition.
+					doc := []byte(fmt.Sprintf(`{"m:p":{"c":{"x":%q},"a":{"r":{"x":"on"}},"e":{"r":{"x":"on"}}}}`, mode))
+					parsed, parseErr := ctx.ParseWithValidation(b.FormatJSONIETF, b.ParseMode{Strict: true}, b.ValidateMode{}, doc)
+					if parsed != nil {
+						parsed.Close()
+					}
+					tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, doc)
+					if err != nil {
+						t.Fatal(err)
+					}
+					validateErr := tree.Validate(b.ValidateMode{})
+					tree.Close()
+					for op, err := range map[string]error{"parse": parseErr, "validate": validateErr} {
+						if mode == "on" {
+							if err != nil {
+								t.Errorf("%s rejected valid data: %v", op, err)
+							}
+							continue
+						}
+						var ve *b.ValidationErrors
+						if !errors.As(err, &ve) {
+							t.Errorf("%s: want a failed when condition, got %v", op, err)
+						} else if d, ok := ve.Primary(); !ok || d.ValidationCode != b.ValidationWhen {
+							t.Errorf("%s: wrong error: %+v", op, ve.Diagnostics())
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+// A failed parent shared by the match and the context cannot remove one
+// without the other. In MultiError mode both independent must checks can run.
 func TestValidateDescendantLocalMustMultiError(t *testing.T) {
-	ctx := constraintContext(t, "m", `module m {
+	for _, must := range []string{".//m:x != 'bad'", "not(preceding::m:w = 'bad')", "not(//m:x = 'bad')"} {
+		t.Run(must, func(t *testing.T) {
+			ctx := constraintContext(t, "m", `module m {
  yang-version 1.1; namespace "urn:m"; prefix m;
  leaf on {type boolean;}
  container p {
   when "/m:on = 'true'";
+  container v {leaf w {type string;}}
   container q {
-   must ".//m:x != 'bad'";
+   must "`+must+`";
    container r {leaf x {type string;}}
   }
   leaf z {type string; must ". != 'bad'";}
  }
  }`)
-	doc := []byte(`{"m:on":false,"m:p":{"q":{"r":{"x":"bad"}},"z":"bad"}}`)
-	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, doc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tree.Close()
-	var ve *b.ValidationErrors
-	if err := tree.Validate(b.ValidateMode{MultiError: true}); !errors.As(err, &ve) {
-		t.Fatalf("expected validation diagnostics: %v", err)
-	}
-	var parent, q, z bool
-	for _, d := range ve.Diagnostics() {
-		parent = parent || d.DataPath == "/m:p" && d.ValidationCode == b.ValidationWhen
-		q = q || d.DataPath == "/m:p/q" && d.ValidationCode == b.ValidationMust
-		z = z || d.DataPath == "/m:p/z" && d.ValidationCode == b.ValidationMust
-	}
-	if !parent || !q || !z {
-		t.Fatalf("want the parent condition and both must diagnostics, got %+v", ve.Diagnostics())
+			doc := []byte(`{"m:on":false,"m:p":{"v":{"w":"bad"},"q":{"r":{"x":"bad"}},"z":"bad"}}`)
+			tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tree.Close()
+			var ve *b.ValidationErrors
+			if err := tree.Validate(b.ValidateMode{MultiError: true}); !errors.As(err, &ve) {
+				t.Fatalf("expected validation diagnostics: %v", err)
+			}
+			var parent, q, z bool
+			for _, d := range ve.Diagnostics() {
+				parent = parent || d.DataPath == "/m:p" && d.ValidationCode == b.ValidationWhen
+				q = q || d.DataPath == "/m:p/q" && d.ValidationCode == b.ValidationMust
+				z = z || d.DataPath == "/m:p/z" && d.ValidationCode == b.ValidationMust
+			}
+			if !parent || !q || !z {
+				t.Fatalf("want the parent condition and both must diagnostics, got %+v", ve.Diagnostics())
+			}
+		})
 	}
 }
 

@@ -294,8 +294,10 @@ early if a later constraint depends on an invalid node.
 Validation during parsing uses a separate engine path. Both paths check
 the conditions of matching nodes and any intervening ancestors when an
 XPath query skips over a parent. This applies to `//m:mode` and to the
-`descendant`, `descendant-or-self`, `preceding`, and `following` axes. A
-circular dependency that leaves conditions unresolved fails validation.
+`descendant`, `descendant-or-self`, `preceding`, and `following` axes.
+A condition never sees the nodes added by its own `uses`, `augment`,
+`choice`, or `case` through these queries. A circular dependency between
+different conditions that leaves them unresolved fails validation.
 To check an assembled candidate with standalone validation, parse with
 `ParseOnly`, finish editing the tree, then call `Validate`.
 

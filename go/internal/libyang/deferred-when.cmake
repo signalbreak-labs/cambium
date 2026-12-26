@@ -229,12 +229,39 @@ replace_once([=[
             }
             LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
 ]=])
+# The XPath evaluator needs to know which condition it is resolving.
+replace_once([=[
+            r = lyxp_eval(LYD_CTX(node), when->cond, schema->module, LY_VALUE_SCHEMA_RESOLVED, when->prefixes,
+                    ctx_node, ctx_node, tree, NULL, &xp_set, LYXP_SCHEMA | xpath_opts);
+]=] [=[
+            r = cam_xpath_eval(LYD_CTX(node), when->cond, schema->module, LY_VALUE_SCHEMA_RESOLVED, when->prefixes,
+                    ctx_node, ctx_node, tree, NULL, &xp_set, LYXP_SCHEMA | xpath_opts, when);
+]=])
 file(WRITE "${SOURCE}" "${source}")
+
+# Carry the evaluated when with the rest of the XPath context.
+get_filename_component(directory "${SOURCE}" DIRECTORY)
+set(header "${directory}/xpath.h")
+file(SHA256 "${header}" digest)
+if(NOT digest STREQUAL "03b9b29aa0632250dbccf69e40e3ef119225bc680c6ac8b2f2e34f5c04101c03")
+    message(FATAL_ERROR "Review the libyang XPath context workaround for this version")
+endif()
+file(READ "${header}" source)
+replace_once("    enum lyxp_node_type root_type;          /**< Type of root node. */"
+             "    const struct lysc_when *when;           /**< Condition being evaluated, if any. */
+    enum lyxp_node_type root_type;          /**< Type of root node. */")
+set(eval_args [=[const struct ly_ctx *ctx, const struct lyxp_expr *exp, const struct lys_module *cur_mod,
+        LY_VALUE_FORMAT format, void *prefix_data, const struct lyd_node *cur_node, const struct lyd_node *ctx_node,
+        const struct lyd_node *tree, const struct lyxp_var *vars, struct lyxp_set *set, uint32_t options]=])
+replace_once("LY_ERR lyxp_eval(${eval_args});" "LY_ERR lyxp_eval(${eval_args});
+
+LY_ERR cam_xpath_eval(${eval_args},
+        const struct lysc_when *when);")
+file(WRITE "${header}" "${source}")
 
 # For //name, the initial child expansion is only a traversal frontier.
 # Wait on conditions of actual matches and their ancestors. An unrelated
 # conditional sibling must not prevent the expression from resolving.
-get_filename_component(directory "${SOURCE}" DIRECTORY)
 set(xpath "${directory}/xpath.c")
 file(SHA256 "${xpath}" digest)
 if(NOT digest STREQUAL "fc5b382e7510a25a11f6b002fc9d74ec44dec55ff1d91fc32af535adbe8e4310")
@@ -243,9 +270,76 @@ endif()
 file(READ "${xpath}" source)
 replace_once("    rc = xpath_pi_node(set, LYXP_AXIS_CHILD, options);"
              "    rc = xpath_pi_node(set, LYXP_AXIS_CHILD, options | LYXP_IGNORE_WHEN);")
-# Descendant, following and preceding axes can bypass a conditional parent
-# without selecting it. Stop at the expression context, whose ancestors
-# cannot remove the match without removing the context as well.
+replace_once("    new->cur_node = set->cur_node;"
+             "    new->cur_node = set->cur_node;
+    new->when = set->when;")
+replace_once("LY_ERR
+lyxp_eval(${eval_args})
+{" "LY_ERR
+lyxp_eval(${eval_args})
+{
+    return cam_xpath_eval(ctx, exp, cur_mod, format, prefix_data, cur_node, ctx_node, tree, vars, set, options, NULL);
+}
+
+LY_ERR
+cam_xpath_eval(${eval_args},
+        const struct lysc_when *when)
+{")
+replace_once("    set->cur_node = cur_node;"
+             "    set->cur_node = cur_node;
+    set->when = when;")
+replace_once([=[
+    LY_CHECK_GOTO(rc = lyxp_eval(set->ctx, val_exp, set->cur_mod, set->format, set->prefix_data, set->cur_node,
+            ctx_node, set->tree, NULL, &set2, 0), cleanup);
+]=] [=[
+    LY_CHECK_GOTO(rc = cam_xpath_eval(set->ctx, val_exp, set->cur_mod, set->format, set->prefix_data, set->cur_node,
+            ctx_node, set->tree, NULL, &set2, 0, set->when), cleanup);
+]=])
+
+# RFC 7950 section 7.21.5 hides every node whose existence depends on the
+# condition being evaluated. Waiting for such a node would never finish.
+#
+# Descendant, following and preceding axes can also bypass a conditional
+# parent without selecting it. Stop at an ancestor shared with the context.
+# Removing that ancestor removes the context as well.
+replace_once([=[
+/**
+ * @brief Check @p node as a part of NameTest processing.
+]=] [=[
+static ly_bool
+cam_when_governs(const struct lysc_when *when, const struct lysc_node *schema)
+{
+    struct lysc_when **list;
+    LY_ARRAY_COUNT_TYPE u;
+
+    if (!when) {
+        return 0;
+    }
+    do {
+        list = lysc_node_when(schema);
+        LY_ARRAY_FOR(list, u) {
+            if (list[u] == when) {
+                return 1;
+            }
+        }
+        schema = schema->parent;
+    } while (schema && (schema->nodetype & (LYS_CASE | LYS_CHOICE)));
+
+    return 0;
+}
+
+static ly_bool
+cam_contains(const struct lyd_node *parent, const struct lyd_node *node)
+{
+    while (node && (node != parent)) {
+        node = node->parent;
+    }
+    return node ? 1 : 0;
+}
+
+/**
+ * @brief Check @p node as a part of NameTest processing.
+]=])
 replace_once([=[
         const char *node_name, uint32_t node_name_len, const struct lys_module *moveto_mod, uint32_t options)
 ]=] [=[
@@ -263,16 +357,27 @@ replace_once([=[
     }
 ]=] [=[
     if (!(options & LYXP_IGNORE_WHEN) && (node != set->cur_node)) {
-        if (!(node->flags & LYD_WHEN_TRUE) && lysc_has_when(schema)) {
-            return LY_EINCOMPLETE;
+        ly_bool pending = !(node->flags & LYD_WHEN_TRUE) && lysc_has_when(schema);
+
+        if (cam_when_governs(set->when, schema)) {
+            return LY_ENOT;
         }
         if ((axis == LYXP_AXIS_DESCENDANT) || (axis == LYXP_AXIS_DESCENDANT_OR_SELF) ||
                 (axis == LYXP_AXIS_FOLLOWING) || (axis == LYXP_AXIS_PRECEDING)) {
-            for (const struct lyd_node *p = node->parent; p && (p != set->cur_node); p = p->parent) {
-                if (p->schema && !(p->flags & LYD_WHEN_TRUE) && lysc_has_when(p->schema)) {
-                    return LY_EINCOMPLETE;
+            for (const struct lyd_node *p = node->parent; p && !cam_contains(p, set->cur_node); p = p->parent) {
+                if (!p->schema) {
+                    continue;
+                }
+                if (cam_when_governs(set->when, p->schema)) {
+                    return LY_ENOT;
+                }
+                if (!(p->flags & LYD_WHEN_TRUE) && lysc_has_when(p->schema)) {
+                    pending = 1;
                 }
             }
+        }
+        if (pending) {
+            return LY_EINCOMPLETE;
         }
     }
 ]=])
