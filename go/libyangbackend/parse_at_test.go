@@ -24,6 +24,7 @@ func parseAtContext(t *testing.T) *cambium.Context {
 		"base": `module base {
 			yang-version 1.1; namespace "urn:base"; prefix b;
 			container root {
+                anydata blob; anyxml raw;
 				list device { key name; leaf name { type string; } }
 				list sample { config false; leaf v { type string; } }
 			}
@@ -137,6 +138,8 @@ func TestParseAtInvalid(t *testing.T) {
 		{"wrong module", "/other:root", `{}`},
 		{"leaf target", parseAtUnit + "/enabled", `{}`},
 		{"keyless list", "/base:root/sample", `{}`},
+		{"anydata ancestor", "/base:root/blob/ext:second", `{"value":"x"}`},
+		{"anyxml ancestor", "/base:root/raw/ext:second", `{"value":"x"}`},
 		{"rpc ancestor", "/ext:reset/request", `{}`},
 		{"keyless ancestor", "/base:root/sample[1]", `{}`},
 		{"wrong leaf in strict mode", parseAtSystem, `{"typo":1}`},

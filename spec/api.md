@@ -92,7 +92,8 @@ Backend/data-tier fixtures where both sides have a comparable backend.
   At `/` it delegates to the full document parser. At any other absolute
   instance path it accepts one RFC 7951 object for a container or keyed
   list entry. Each list step requires quoted equality predicates for all
-  keys. The result includes ancestors and predicate keys. Supplied keys
+  keys. A path cannot descend into `anydata` or `anyxml` content.
+  The result includes ancestors and predicate keys. Supplied keys
   must match the typed instance or parsing fails with `CAMBIUM_E0002`.
   Unless `ParseOnly` is set, validation covers the entire constructed document.
 

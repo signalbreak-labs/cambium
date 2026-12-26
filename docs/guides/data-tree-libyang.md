@@ -225,6 +225,7 @@ that produces a key mismatch, supply the original value explicitly.
 At `/`, pass a complete document in any format supported by `Parse`.
 Other paths accept `FormatJSON` and `FormatJSONIETF` only. Leaf values,
 keyless lists, operations and XPath expressions are outside this API.
+Paths cannot descend into `anydata` or `anyxml` content.
 A malformed fragment or conflicting key returns `CAMBIUM_E0002`.
 
 The example checks structure and types. With `ParseOnly` set to false,

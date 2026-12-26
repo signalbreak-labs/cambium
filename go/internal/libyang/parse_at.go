@@ -11,16 +11,24 @@ package libyang
 
 // Print only the requested branch. The native JSON printer knows the module
 // boundaries and the RFC 7951 encoding of every list key, including unions.
-static LY_ERR cam_parse_at_branch(const struct ly_ctx *ctx, const char *path,
+static LY_ERR cam_parse_at_branch(const struct ly_ctx *ctx, const char *path, size_t steps,
         char **branch, const char **module) {
     const struct lysc_node *target = lys_find_path(ctx, NULL, path, 0);
     if (!target) {
         return LY_EVALID;
     }
+    // Lookup can restart at a top-level schema node inside anydata or
+    // anyxml. Such a target is missing the outer steps in its parent chain.
+    size_t depth = 0;
     for (const struct lysc_node *n = target; n; n = lysc_data_parent(n)) {
+        ++depth;
         if ((n->nodetype != LYS_CONTAINER) && ((n->nodetype != LYS_LIST) || (n->flags & LYS_KEYLESS))) {
             return LY_ENOT;
         }
+    }
+
+    if (depth != steps) {
+        return LY_ENOT;
     }
 
     struct lyd_node *root = NULL;
@@ -79,7 +87,7 @@ const pathID = `[a-zA-Z_][a-zA-Z0-9_.-]*`
 const pathName = `(?:` + pathID + `:)?` + pathID
 const pathKey = `\[\s*` + pathName + `\s*=\s*(?:'[^']*'|"[^"]*")\s*\]`
 
-var parseAtPath = regexp.MustCompile(`^(?:/` + pathName + `(?:` + pathKey + `)*)+$`)
+var parseAtStep = regexp.MustCompile(`^/` + pathName + `(?:` + pathKey + `)*`)
 
 // ParseAt parses a JSON object at a container or keyed-list instance.
 func (c *RawContext) ParseAt(path string, opts uint32, value []byte) (*RawDataTree, error) {
@@ -89,14 +97,23 @@ func (c *RawContext) ParseAt(path string, opts uint32, value []byte) (*RawDataTr
 	}
 	defer c.release()
 	defer c.holdSchema()()
-	if !utf8.ValidString(path) || strings.IndexByte(path, 0) >= 0 || !parseAtPath.MatchString(path) {
+	if !utf8.ValidString(path) || strings.IndexByte(path, 0) >= 0 || path == "" {
 		return nil, fmt.Errorf("invalid absolute instance path %q", path)
+	}
+	var steps C.size_t
+	for rest := path; rest != ""; {
+		step := parseAtStep.FindString(rest)
+		if step == "" {
+			return nil, fmt.Errorf("invalid absolute instance path %q", path)
+		}
+		steps++
+		rest = rest[len(step):]
 	}
 	cpath := C.CString(path)
 	defer C.free(unsafe.Pointer(cpath))
 	var branch *C.char
 	var module *C.char
-	rc := C.cam_parse_at_branch(c.ctx, cpath, &branch, &module) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+	rc := C.cam_parse_at_branch(c.ctx, cpath, steps, &branch, &module) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
 	defer C.free(unsafe.Pointer(branch))
 	if rc == C.LY_ENOT {
 		return nil, fmt.Errorf("path %q must identify a container or keyed-list entry using only data ancestors", path)
