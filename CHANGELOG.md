@@ -98,12 +98,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `1.0`, but still equal to `'01'` written in the expression. The same holds
   for `string()` of a node and for a predicate on a list key, where a node that
   does not exist no longer matches an empty key. Use `number()` to compare such
-  nodes as numbers.
+  nodes as numbers. Text in the expression now also has the canonical form of
+  an IP address or another string type that has one.
 
 - XPath in the native backend finds a list entry by the text of a key with a
   union type, whatever type of the union it has. In JSON, the number `1` and
   the string `"1"` can have different types, and a predicate or `leafref` with
-  the text `1` found only one of them.
+  the text `1` found only one of them. A predicate on a key, such as `l[k = 1]`,
+  compares numbers, booleans and several nodes like any other predicate, and
+  `position()`, `last()`, `.` and `@name` in it refer to the entry. They
+  referred to the first one.
 
 - Native validation no longer rejects a valid `leafref` to an `identityref` or
   `instance-identifier` if the module imports another one with a prefix that is

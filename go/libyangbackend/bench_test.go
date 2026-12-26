@@ -132,17 +132,18 @@ func BenchmarkConstraintOnEveryEntry(bm *testing.B) {
 	}
 }
 
-// BenchmarkLeafrefPrefix resolves references to keys that start with the prefix
-// of an import, like a value with a module name.
-func BenchmarkLeafrefPrefix(bm *testing.B) {
+// BenchmarkLeafref resolves references to keys. Some start with the prefix of an
+// import, like a value with a module name. A key can have a union type.
+func BenchmarkLeafref(bm *testing.B) {
 	const entries = 1000
 	for _, tc := range []struct{ name, keyType, value string }{
-		{"prefix", "string", "abcd:%d"}, {"other", "string", "zz:%d"}, {"address", "inet:ipv6-address", "abcd::%x"},
+		{"prefix", "string;", "abcd:%d"}, {"other", "string;", "zz:%d"}, {"address", "inet:ipv6-address;", "abcd::%x"},
+		{"host", "inet:host;", "abcd::%x"}, {"numbers", "union {type uint32; type decimal64 {fraction-digits 1;}}", "%d"},
 	} {
 		bm.Run(tc.name, func(bm *testing.B) {
 			ctx := constraintContext(bm, "other", fmt.Sprintf(`module other {
  yang-version 1.1; namespace "urn:other"; prefix o; import ietf-inet-types {prefix inet;}
- container c {list l {key k; leaf k {type %s;}}}
+ container c {list l {key k; leaf k {type %s}}}
 }`, tc.keyType), "m", `module m {
  yang-version 1.1; namespace "urn:m"; prefix m; import other {prefix abcd;}
  leaf-list ref {type leafref {path "/abcd:c/abcd:l/abcd:k";}}
