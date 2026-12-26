@@ -243,20 +243,49 @@ endif()
 file(READ "${xpath}" source)
 replace_once("    rc = xpath_pi_node(set, LYXP_AXIS_CHILD, options);"
              "    rc = xpath_pi_node(set, LYXP_AXIS_CHILD, options | LYXP_IGNORE_WHEN);")
+# Descendant, following and preceding axes can bypass a conditional parent
+# without selecting it. Stop at the expression context, whose ancestors
+# cannot remove the match without removing the context as well.
 replace_once([=[
-            rc = moveto_node_check(elem, LYXP_NODE_ELEM, set, ncname, ncname_len, moveto_mod, options);
+        const char *node_name, uint32_t node_name_len, const struct lys_module *moveto_mod, uint32_t options)
 ]=] [=[
-            rc = moveto_node_check(elem, LYXP_NODE_ELEM, set, ncname, ncname_len, moveto_mod, options);
-            if (!rc && !(options & LYXP_IGNORE_WHEN)) {
-                for (const struct lyd_node *p = elem->parent; p; p = p->parent) {
-                    if (p->schema && (p != set->cur_node) && !(p->flags & LYD_WHEN_TRUE) && lysc_has_when(p->schema)) {
-                        rc = LY_EINCOMPLETE;
-                        break;
-                    }
+        const char *node_name, uint32_t node_name_len, const struct lys_module *moveto_mod, enum lyxp_axis axis,
+        uint32_t options)
+]=])
+replace_once("moveto_node_check(iter, iter_type, set, ncname, ncname_len, moveto_mod, options);"
+             "moveto_node_check(iter, iter_type, set, ncname, ncname_len, moveto_mod, axis, options);")
+replace_once("moveto_node_check(elem, LYXP_NODE_ELEM, set, ncname, ncname_len, moveto_mod, options);"
+             "moveto_node_check(elem, LYXP_NODE_ELEM, set, ncname, ncname_len, moveto_mod, LYXP_AXIS_DESCENDANT, options);")
+replace_once([=[
+    if (!(options & LYXP_IGNORE_WHEN) && lysc_has_when(schema) && !(node->flags & LYD_WHEN_TRUE) &&
+            (node != set->cur_node)) {
+        return LY_EINCOMPLETE;
+    }
+]=] [=[
+    if (!(options & LYXP_IGNORE_WHEN) && (node != set->cur_node)) {
+        if (!(node->flags & LYD_WHEN_TRUE) && lysc_has_when(schema)) {
+            return LY_EINCOMPLETE;
+        }
+        if ((axis == LYXP_AXIS_DESCENDANT) || (axis == LYXP_AXIS_DESCENDANT_OR_SELF) ||
+                (axis == LYXP_AXIS_FOLLOWING) || (axis == LYXP_AXIS_PRECEDING)) {
+            for (const struct lyd_node *p = node->parent; p && (p != set->cur_node); p = p->parent) {
+                if (p->schema && !(p->flags & LYD_WHEN_TRUE) && lysc_has_when(p->schema)) {
+                    return LY_EINCOMPLETE;
                 }
             }
-            if (rc == LY_EINCOMPLETE) {
+        }
+    }
+]=])
+replace_once([=[
+            } else if (rc == LY_EINCOMPLETE) {
+                return rc;
+            } else if (rc == LY_EINVAL) {
+                goto skip_children;
+]=] [=[
+            } else if (rc == LY_EINCOMPLETE) {
                 lyxp_set_free_content(&ret_set);
-            }
+                return rc;
+            } else if (rc == LY_EINVAL) {
+                goto skip_children;
 ]=])
 file(WRITE "${xpath}" "${source}")
