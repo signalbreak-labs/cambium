@@ -54,13 +54,14 @@ func (m *moduleData) buildAugmentChildren(aug *yangparse.Statement, target *sche
 			instantiatingModule: child.instantiatingModule,
 			parent:              target,
 			children:            []*schemaNodeData{child},
-			ifFeatures:          slices.Clone(child.ifFeatures),
-			ownIfFeatures:       slices.Clone(child.ownIfFeatures),
 			status:              StatusCurrent,
 			config:              target.config,
 			orderedBy:           OrderedBySystem,
 			choiceDesc:          true,
 			groupOrigin:         child.groupOrigin,
+		}
+		if p := child.properties; p != nil && len(p.ifFeatures) > 0 {
+			implicit.properties = &schemaNodeProperties{ifFeatures: slices.Clone(p.ifFeatures), hasOwnIfFeatures: p.hasOwnIfFeatures}
 		}
 		child.parent = implicit
 		children[i] = implicit
@@ -81,16 +82,17 @@ func applyRefine(source *moduleData, n *schemaNodeData, refine *yangparse.Statem
 		n.description = description.Argument
 	}
 	if reference := n.singletonProperty(refine, "reference"); reference != nil && n.textMetadataPropertyAllowed(reference) {
-		n.reference = reference.Argument
+		n.ensureProperties().reference = reference.Argument
 	}
-	refineIfFeatures := ifFeatureArgs(refine)
-	n.ifFeatures = append(n.ifFeatures, refineIfFeatures...)
-	n.ownIfFeatures = append(n.ownIfFeatures, refineIfFeatures...)
+	n.addOwnIfFeatures(ifFeatureArgs(refine))
 	n.applyMandatoryProperty(n.singletonProperty(refine, "mandatory"))
 	n.applyConfigProperty(n.singletonProperty(refine, "config"))
 	n.applyPresenceProperty(n.singletonProperty(refine, "presence"))
 	n.applyCardinalityStatements(refine, true)
-	n.musts = append(n.musts, n.mustsFrom(source, refine)...)
+	if musts := n.mustsFrom(source, refine); len(musts) > 0 {
+		p := n.ensureProperties()
+		p.musts = append(p.musts, musts...)
+	}
 }
 
 // augmentJob is one top-level augment statement. rank is its position in
@@ -373,14 +375,14 @@ func propagateChoiceCaseWhens(n *schemaNodeData) {
 	if n == nil {
 		return
 	}
-	for _, when := range n.whens {
+	for _, when := range n.whenConstraints() {
 		propagateWhenToDataDescendants(n.children, when.withExcludedSubtrees(n.children), 1)
 	}
 	for _, child := range n.children {
 		if child == nil || child.kind != SchemaNodeKindCase {
 			continue
 		}
-		for _, when := range child.whens {
+		for _, when := range child.whenConstraints() {
 			propagateWhenToDataDescendants(child.children, when.withExcludedSubtrees([]*schemaNodeData{child}), 1)
 		}
 	}
@@ -424,7 +426,8 @@ func appendInheritedWhen(n *schemaNodeData, when WhenConstraint) {
 	if n == nil || n.listKey {
 		return
 	}
-	n.whens = append(n.whens, when)
+	p := n.ensureProperties()
+	p.whens = append(p.whens, when)
 }
 
 func (m *moduleData) collectDeviations() {
@@ -503,7 +506,8 @@ func (m *moduleData) collectDeviations() {
 				}
 				m.deviations = append(m.deviations, one)
 				if target != nil {
-					target.devs = append(target.devs, one)
+					p := target.ensureProperties()
+					p.devs = append(p.devs, one)
 				}
 				if !one.ignored {
 					m.applyDeviation(targetMod, target, d.Argument, nil)
@@ -525,7 +529,8 @@ func (m *moduleData) collectDeviations() {
 				}
 				m.deviations = append(m.deviations, one)
 				if target != nil {
-					target.devs = append(target.devs, one)
+					p := target.ensureProperties()
+					p.devs = append(p.devs, one)
 				}
 				if !one.ignored {
 					m.applyDeviation(targetMod, target, d.Argument, prop)
@@ -617,6 +622,7 @@ func (m *moduleData) applyDeviation(targetMod *moduleData, target *schemaNodeDat
 }
 
 func (m *moduleData) addDeviationProperty(target *schemaNodeData, prop *yangparse.Statement) {
+	p := target.ensureProperties()
 	switch prop.Keyword {
 	case "default":
 		if containsDefaultValue(target.defaults, prop.Argument) {
@@ -628,11 +634,11 @@ func (m *moduleData) addDeviationProperty(target *schemaNodeData, prop *yangpars
 		if !target.unitsPropertyAllowed(prop) {
 			return
 		}
-		if target.units != "" {
+		if p.units != "" {
 			target.recordSchemaError(fmt.Errorf("deviate add units for %q already exists at %s", target.name, prop.Location()))
 			return
 		}
-		target.units = prop.Argument
+		p.units = prop.Argument
 	case "must":
 		if !target.mustPropertyAllowed(prop) {
 			return
@@ -646,7 +652,7 @@ func (m *moduleData) addDeviationProperty(target *schemaNodeData, prop *yangpars
 			target.recordSchemaError(err)
 			return
 		}
-		target.musts = append(target.musts, constraint.withSourceModule(m))
+		p.musts = append(p.musts, constraint.withSourceModule(m))
 	case "unique":
 		target.applyDeviationUniqueProperty(prop, false)
 	case "min-elements":
@@ -675,6 +681,7 @@ func (m *moduleData) addDeviationProperty(target *schemaNodeData, prop *yangpars
 }
 
 func (m *moduleData) replaceDeviationProperty(target *schemaNodeData, prop *yangparse.Statement) {
+	p := target.ensureProperties()
 	switch prop.Keyword {
 	case "type":
 		target.typeStmt = prop
@@ -690,11 +697,11 @@ func (m *moduleData) replaceDeviationProperty(target *schemaNodeData, prop *yang
 		if !target.unitsPropertyAllowed(prop) {
 			return
 		}
-		if target.units == "" {
+		if p.units == "" {
 			target.recordSchemaError(fmt.Errorf("deviate replace units for %q has no existing units at %s", target.name, prop.Location()))
 			return
 		}
-		target.units = prop.Argument
+		p.units = prop.Argument
 	case "config":
 		target.applyConfigProperty(prop)
 	case "mandatory":
@@ -712,7 +719,7 @@ func (m *moduleData) replaceDeviationProperty(target *schemaNodeData, prop *yang
 		}
 		target.applyCardinalityProperty(prop, true)
 	case "must":
-		if len(target.musts) == 0 {
+		if len(p.musts) == 0 {
 			target.recordSchemaError(fmt.Errorf("deviate replace must for %q has no existing must at %s", target.name, prop.Location()))
 			return
 		}
@@ -728,9 +735,9 @@ func (m *moduleData) replaceDeviationProperty(target *schemaNodeData, prop *yang
 			target.recordSchemaError(err)
 			return
 		}
-		target.musts = []MustConstraint{constraint.withSourceModule(m)}
+		p.musts = []MustConstraint{constraint.withSourceModule(m)}
 	case "unique":
-		if target.kind == SchemaNodeKindList && len(target.uniqueSpecs) == 0 {
+		if target.kind == SchemaNodeKindList && len(p.uniqueSpecs) == 0 {
 			target.recordSchemaError(fmt.Errorf("deviate replace unique for %q has no existing unique at %s", target.name, prop.Location()))
 			return
 		}
@@ -739,6 +746,7 @@ func (m *moduleData) replaceDeviationProperty(target *schemaNodeData, prop *yang
 }
 
 func deleteDeviationProperty(target *schemaNodeData, prop *yangparse.Statement) {
+	p := target.ensureProperties()
 	switch prop.Keyword {
 	case "default":
 		before := len(target.defaults)
@@ -747,22 +755,22 @@ func deleteDeviationProperty(target *schemaNodeData, prop *yangparse.Statement) 
 			target.recordSchemaError(fmt.Errorf("deviate delete default %q for %q does not exist at %s", prop.Argument, target.name, prop.Location()))
 		}
 	case "units":
-		if target.units == "" || target.units != prop.Argument {
+		if p.units == "" || p.units != prop.Argument {
 			target.recordSchemaError(fmt.Errorf("deviate delete units %q for %q does not exist at %s", prop.Argument, target.name, prop.Location()))
 			return
 		}
-		target.units = ""
+		p.units = ""
 	case "must":
 		cond := prop.Argument
-		before := len(target.musts)
-		out := target.musts[:0]
-		for _, m := range target.musts {
+		before := len(p.musts)
+		out := p.musts[:0]
+		for _, m := range p.musts {
 			if m.cond != cond {
 				out = append(out, m)
 			}
 		}
-		target.musts = out
-		if len(target.musts) == before {
+		p.musts = out
+		if len(p.musts) == before {
 			target.recordSchemaError(fmt.Errorf("deviate delete must %q for %q does not exist at %s", prop.Argument, target.name, prop.Location()))
 		}
 	case "unique":
@@ -772,16 +780,16 @@ func deleteDeviationProperty(target *schemaNodeData, prop *yangparse.Statement) 
 			return
 		}
 		want := strings.Join(names, "\x00")
-		before := len(target.uniqueSpecs)
-		out := target.uniqueSpecs[:0]
-		for _, spec := range target.uniqueSpecs {
+		before := len(p.uniqueSpecs)
+		out := p.uniqueSpecs[:0]
+		for _, spec := range p.uniqueSpecs {
 			if strings.Join(spec.names, "\x00") != want {
 				out = append(out, spec)
 			}
 		}
-		target.uniqueSpecs = out
+		p.uniqueSpecs = out
 		target.resolveUniqueConstraints()
-		if len(target.uniqueSpecs) == before {
+		if len(p.uniqueSpecs) == before {
 			target.recordSchemaError(fmt.Errorf("deviate delete unique %q for %q does not exist at %s", prop.Argument, target.name, prop.Location()))
 		}
 	case "min-elements":
@@ -866,10 +874,10 @@ func (m Module) Deviations() []Deviation {
 // order. Deviations suppressed by DeviationPolicy are listed with Applied()
 // == false when their targets exist in the effective schema.
 func (n SchemaNodeRef) DeviationProvenance() []Deviation {
-	if n.node == nil {
+	if n.node == nil || n.node.properties == nil {
 		return nil
 	}
-	return append([]Deviation(nil), n.node.devs...)
+	return append([]Deviation(nil), n.node.properties.devs...)
 }
 func (n *schemaNodeData) applyDeviationUniqueProperty(prop *yangparse.Statement, replace bool) {
 	if n == nil || prop == nil {
@@ -888,10 +896,11 @@ func (n *schemaNodeData) applyDeviationUniqueProperty(prop *yangparse.Statement,
 		n.recordSchemaError(fmt.Errorf("list %q unique statement is empty at %s", n.name, prop.Location()))
 		return
 	}
+	p := n.ensureProperties()
 	if replace {
-		n.uniqueSpecs = []uniqueSpec{{expression: prop.Argument, names: names}}
+		p.uniqueSpecs = []uniqueSpec{{expression: prop.Argument, names: names}}
 	} else {
-		n.uniqueSpecs = append(n.uniqueSpecs, uniqueSpec{expression: prop.Argument, names: names})
+		p.uniqueSpecs = append(p.uniqueSpecs, uniqueSpec{expression: prop.Argument, names: names})
 	}
 	n.resolveUniqueConstraints()
 }

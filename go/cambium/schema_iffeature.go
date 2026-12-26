@@ -47,7 +47,8 @@ func prependIfFeatures(roots []*schemaNodeData, features []string) {
 			return
 		}
 		prefix := append([]string(nil), features...)
-		n.ifFeatures = append(prefix, n.ifFeatures...)
+		p := n.ensureProperties()
+		p.ifFeatures = append(prefix, p.ifFeatures...)
 		for _, child := range n.children {
 			walk(child)
 		}
