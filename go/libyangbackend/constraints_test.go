@@ -236,3 +236,12 @@ func TestConstraintCensusAllModules(t *testing.T) {
 		t.Fatal("unfiltered scan changed policy constraints or their order")
 	}
 }
+
+func TestConstraintCensusNilContext(t *testing.T) {
+	for _, ctx := range []*b.Context{nil, {}} {
+		set, err := ctx.Constraints()
+		if !errors.Is(err, b.ErrContextClosed) || set.Census() != (b.ConstraintCounts{}) {
+			t.Fatalf("unavailable context: census %+v, err %v", set.Census(), err)
+		}
+	}
+}

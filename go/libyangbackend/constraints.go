@@ -106,6 +106,9 @@ func expressionScope(scope, expr string) ConstraintScope {
 // mirror. Supplying module names restricts results to nodes owned by those
 // modules, including nodes they augment into other modules' trees.
 func (c *Context) Constraints(modules ...string) (ConstraintSet, error) {
+	if c == nil {
+		return ConstraintSet{}, wrap("schema tree", ErrContextClosed)
+	}
 	rows, err := c.raw.Constraints(modules)
 	if err != nil {
 		return ConstraintSet{}, wrap("schema tree", err)
