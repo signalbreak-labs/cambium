@@ -681,12 +681,12 @@ func (c *Context) loadModuleByName(name string, revision *string, implemented, r
 		return wrap("load module", fmt.Errorf("invalid revision %q", revisionValue))
 	}
 	snap := c.snapshot()
-	path, err := c.findModulePathRevision(name, revisionValue)
+	candidate, err := c.findModuleCandidate(name, revisionValue)
 	if err != nil {
 		c.restore(snap)
 		return wrap("load module", err)
 	}
-	if _, err := c.loadNamedModulePath(path, name, implemented, requested); err != nil {
+	if _, err := c.loadNamedModuleCandidate(candidate, name, implemented, requested); err != nil {
 		c.restore(snap)
 		return wrap("load module", err)
 	}
@@ -697,7 +697,24 @@ func (c *Context) findModulePathRevision(name, revision string) (string, error) 
 	return c.findSourcePathRevision("module", name, revision)
 }
 
+type moduleCandidate struct {
+	path, abs, source string
+	stmt              *yangparse.Statement
+	warnings          []yangparse.Warning
+}
+
+func (c *Context) findModuleCandidate(name, revision string) (moduleCandidate, error) {
+	var candidate moduleCandidate
+	path, err := c.findSourcePathRevisionCandidate("module", name, revision, &candidate)
+	candidate.path = path
+	return candidate, err
+}
+
 func (c *Context) findSourcePathRevision(kind, name, revision string) (string, error) {
+	return c.findSourcePathRevisionCandidate(kind, name, revision, nil)
+}
+
+func (c *Context) findSourcePathRevisionCandidate(kind, name, revision string, selected *moduleCandidate) (string, error) {
 	if kind == "module" && revision != "" {
 		if s, ok := c.correctedModule(name); ok && revision != s.revision {
 			return "", fmt.Errorf("corrected module %q revision %q does not match requested %q", name, s.revision, revision)
@@ -707,7 +724,7 @@ func (c *Context) findSourcePathRevision(kind, name, revision string) (string, e
 		return path, nil
 	}
 	for _, dir := range c.moduleSearchDirs() {
-		path, ok, err := findModuleInSearchDir(dir, name, revision, c.sourceValidation)
+		path, ok, err := findModuleInSearchDir(dir, name, revision, c.sourceValidation, selected)
 		if err != nil {
 			return "", err
 		}
@@ -721,21 +738,21 @@ func (c *Context) findSourcePathRevision(kind, name, revision string) (string, e
 	return "", fmt.Errorf("module %q not found in search path", name)
 }
 
-func findModuleInSearchDir(dir, name, revision string, validation sourceValidation) (file string, found bool, err error) {
+func findModuleInSearchDir(dir, name, revision string, validation sourceValidation, selected *moduleCandidate) (file string, found bool, err error) {
 	clean := filepath.Clean(dir)
 	if filepath.Base(clean) == "..." {
-		return findModuleRecursive(moduleSourceDirectory(clean), name, revision, validation)
+		return findModuleRecursive(moduleSourceDirectory(clean), name, revision, validation, selected)
 	}
-	return findModuleDirect(clean, name, revision, validation)
+	return findModuleDirect(clean, name, revision, validation, selected)
 }
 
-func findModuleDirect(dir, name, revision string, validation sourceValidation) (file string, found bool, err error) {
+func findModuleDirect(dir, name, revision string, validation sourceValidation, selected *moduleCandidate) (file string, found bool, err error) {
 	if revision != "" {
 		revisioned := filepath.Join(dir, name+"@"+revision+".yang")
 		if ok, err := fileExists(revisioned); err != nil {
 			return "", false, err
 		} else if ok {
-			if moduleFileMatchesRevision(revisioned, name, revision, validation) {
+			if moduleFileMatchesRevisionCandidate(revisioned, name, revision, validation, selected) {
 				return revisioned, true, nil
 			}
 			return "", false, filenameRevisionError(revisioned, revision, validation)
@@ -743,14 +760,14 @@ func findModuleDirect(dir, name, revision string, validation sourceValidation) (
 		candidate := filepath.Join(dir, name+".yang")
 		if ok, err := fileExists(candidate); err != nil {
 			return "", false, err
-		} else if ok && moduleFileMatchesRevision(candidate, name, revision, validation) {
+		} else if ok && moduleFileMatchesRevisionCandidate(candidate, name, revision, validation, selected) {
 			return candidate, true, nil
 		}
 		return "", false, nil
 	}
 	candidate := filepath.Join(dir, name+".yang")
 	if _, err := os.Stat(candidate); err == nil {
-		ok, err := moduleFileDeclaresName(candidate, name, validation.validationMode)
+		ok, err := moduleFileDeclaresNameCandidate(candidate, name, validation.validationMode, selected)
 		if err != nil {
 			return "", false, err
 		}
@@ -772,7 +789,10 @@ func findModuleDirect(dir, name, revision string, validation sourceValidation) (
 		if !ok {
 			continue
 		}
-		if moduleFileMatchesRevision(match, name, revision, validation) {
+		if selected != nil {
+			*selected = moduleCandidate{}
+		}
+		if moduleFileMatchesRevisionCandidate(match, name, revision, validation, selected) {
 			valid = append(valid, match)
 			continue
 		}
@@ -784,7 +804,7 @@ func findModuleDirect(dir, name, revision string, validation sourceValidation) (
 	return "", false, nil
 }
 
-func findModuleRecursive(dir, name, revision string, validation sourceValidation) (file string, found bool, err error) {
+func findModuleRecursive(dir, name, revision string, validation sourceValidation, selected *moduleCandidate) (file string, found bool, err error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -806,12 +826,12 @@ func findModuleRecursive(dir, name, revision string, validation sourceValidation
 			}
 			switch entryName {
 			case revisionedFile:
-				if moduleFileMatchesRevision(path, name, revision, validation) {
+				if moduleFileMatchesRevisionCandidate(path, name, revision, validation, selected) {
 					return path, true, nil
 				}
 				return "", false, filenameRevisionError(path, revision, validation)
 			case moduleFile:
-				if moduleFileMatchesRevision(path, name, revision, validation) {
+				if moduleFileMatchesRevisionCandidate(path, name, revision, validation, selected) {
 					fallback = path
 				}
 			}
@@ -820,7 +840,7 @@ func findModuleRecursive(dir, name, revision string, validation sourceValidation
 			return fallback, true, nil
 		}
 		for _, dirPath := range dirs {
-			subFile, ok, err := findModuleRecursive(dirPath, name, revision, validation)
+			subFile, ok, err := findModuleRecursive(dirPath, name, revision, validation, selected)
 			if err != nil || ok {
 				return subFile, ok, err
 			}
@@ -838,7 +858,7 @@ func findModuleRecursive(dir, name, revision string, validation sourceValidation
 			continue
 		}
 		if entryName == moduleFile {
-			ok, err := moduleFileDeclaresName(path, name, validation.validationMode)
+			ok, err := moduleFileDeclaresNameCandidate(path, name, validation.validationMode, selected)
 			if err != nil {
 				return "", false, err
 			}
@@ -848,7 +868,10 @@ func findModuleRecursive(dir, name, revision string, validation sourceValidation
 			return path, true, nil
 		}
 		if filenameRevision, ok := moduleFilenameRevision(entryName, name); ok {
-			if moduleFileMatchesRevision(path, name, filenameRevision, validation) {
+			if selected != nil {
+				*selected = moduleCandidate{}
+			}
+			if moduleFileMatchesRevisionCandidate(path, name, filenameRevision, validation, selected) {
 				revisions = append(revisions, path)
 				continue
 			}
@@ -859,7 +882,7 @@ func findModuleRecursive(dir, name, revision string, validation sourceValidation
 		return revisions[len(revisions)-1], true, nil
 	}
 	for _, dirPath := range dirs {
-		subFile, ok, err := findModuleRecursive(dirPath, name, revision, validation)
+		subFile, ok, err := findModuleRecursive(dirPath, name, revision, validation, selected)
 		if err != nil || ok {
 			return subFile, ok, err
 		}
@@ -907,35 +930,56 @@ func moduleStatementDeclaresName(stmt *yangparse.Statement, name string) bool {
 	return stmt.Keyword == "module" && stmt.Argument == name
 }
 
-func moduleFileDeclaresName(path, name string, mode ValidationMode) (bool, error) {
+// parseDiscoverySource uses absolute locations on success, while preserving
+// the search path spelling in errors from discovery.
+func parseDiscoverySource(path string, mode ValidationMode, relativeErrors bool) (moduleCandidate, error) {
 	raw, err := yangparse.ReadFile(path)
 	if err != nil {
-		return false, err
+		return moduleCandidate{}, err
 	}
-	stmts, _, err := yangparse.ParseWithOptions(raw, path, parseOptionsForMode(mode))
+	abs, err := filepath.Abs(path)
 	if err != nil {
-		return false, err
+		// Discovery only needs the declared name and revision. Preserve
+		// those checks and let the load report the path error. A relative
+		// position cannot match the absolute path required for reuse.
+		abs = path
+	}
+	stmts, warnings, err := yangparse.ParseWithOptions(raw, abs, parseOptionsForMode(mode))
+	if err != nil {
+		if relativeErrors && path != abs {
+			if _, _, relErr := yangparse.ParseWithOptions(raw, path, parseOptionsForMode(mode)); relErr != nil {
+				err = relErr
+			}
+		}
+		return moduleCandidate{}, err
 	}
 	if len(stmts) != 1 {
-		return false, fmt.Errorf("%s: expected one module or submodule statement, got %d", path, len(stmts))
+		return moduleCandidate{}, fmt.Errorf("%s: expected one module or submodule statement, got %d", path, len(stmts))
 	}
-	stmt := stmts[0]
-	if stmt.Keyword != "module" && stmt.Keyword != "submodule" {
-		return false, nil
-	}
-	return stmt.Argument == name, nil
+	return moduleCandidate{path: path, abs: abs, source: raw, stmt: stmts[0], warnings: warnings}, nil
 }
 
-func moduleFileMatchesRevision(path, name, revision string, validation sourceValidation) bool {
-	raw, err := yangparse.ReadFile(path)
+func moduleFileDeclaresNameCandidate(path, name string, mode ValidationMode, selected *moduleCandidate) (bool, error) {
+	candidate, err := parseDiscoverySource(path, mode, true)
+	if err != nil {
+		return false, err
+	}
+	stmt := candidate.stmt
+	if (stmt.Keyword != "module" && stmt.Keyword != "submodule") || stmt.Argument != name {
+		return false, nil
+	}
+	if selected != nil {
+		*selected = candidate
+	}
+	return true, nil
+}
+
+func moduleFileMatchesRevisionCandidate(path, name, revision string, validation sourceValidation, selected *moduleCandidate) bool {
+	candidate, err := parseDiscoverySource(path, validation.validationMode, false)
 	if err != nil {
 		return false
 	}
-	stmts, _, err := yangparse.ParseWithOptions(raw, path, parseOptionsForMode(validation.validationMode))
-	if err != nil || len(stmts) != 1 {
-		return false
-	}
-	stmt := stmts[0]
+	stmt := candidate.stmt
 	if (stmt.Keyword != "module" && stmt.Keyword != "submodule") || stmt.Argument != name {
 		return false
 	}
@@ -943,14 +987,18 @@ func moduleFileMatchesRevision(path, name, revision string, validation sourceVal
 	if err != nil {
 		return false
 	}
+	matches := effectiveRevision == revision
 	if validation.validationMode == ValidationVendorCompatible {
-		return moduleDeclaresRevision(stmt, revision)
+		matches = moduleDeclaresRevision(stmt, revision)
 	}
-	return effectiveRevision == revision
+	if matches && selected != nil {
+		*selected = candidate
+	}
+	return matches
 }
 
 // filenameRevisionError explains why the file at path failed
-// moduleFileMatchesRevision: its own read, parse or revision error when it
+// moduleFileMatchesRevisionCandidate: its own read, parse or revision error when it
 // has one, rather than a claim about its revision statements.
 func filenameRevisionError(path, revision string, validation sourceValidation) error {
 	raw, err := yangparse.ReadFile(path)
@@ -985,6 +1033,11 @@ func (c *Context) loadModulePath(path string, implemented, requested bool) (*mod
 // Name-based requests must check the exact tree being loaded. Direct path
 // loads pass an empty name because they may also load a submodule.
 func (c *Context) loadNamedModulePath(path, name string, implemented, requested bool) (*moduleData, error) {
+	return c.loadNamedModuleCandidate(moduleCandidate{path: path}, name, implemented, requested)
+}
+
+func (c *Context) loadNamedModuleCandidate(candidate moduleCandidate, name string, implemented, requested bool) (*moduleData, error) {
+	path := candidate.path
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
@@ -993,7 +1046,10 @@ func (c *Context) loadNamedModulePath(path, name string, implemented, requested 
 	if err != nil {
 		return nil, err
 	}
-	stmt, warnings, err := c.parseModuleSource(raw, abs)
+	stmt, warnings := candidate.stmt, candidate.warnings
+	if stmt == nil || candidate.abs != abs || candidate.source != raw {
+		stmt, warnings, err = c.parseModuleSource(raw, abs)
+	}
 	if err != nil {
 		if name != "" && path != abs {
 			// The former name check reported the search path spelling.
@@ -1941,12 +1997,12 @@ func (c *Context) loadImports(mod *moduleData) error {
 				}
 			}
 			if target == nil || target.stmt == nil || targetRevision != "" && target.revision != targetRevision {
-				path, err := c.findModulePathRevision(targetName, targetRevision)
+				candidate, err := c.findModuleCandidate(targetName, targetRevision)
 				if err != nil {
 					return err
 				}
 				var loadErr error
-				target, loadErr = c.loadNamedModulePath(path, targetName, c.allImplemented, false)
+				target, loadErr = c.loadNamedModuleCandidate(candidate, targetName, c.allImplemented, false)
 				if loadErr != nil {
 					return loadErr
 				}
