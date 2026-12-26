@@ -930,30 +930,32 @@ func TestLYBUnionKeepsText(t *testing.T) {
 		list string
 		ok   bool
 	}{{"l", false}, {"o", true}} {
-		tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{"m:p":{"s":"01","`+tc.list+`":[{"k":"01"}]}}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tree.Close()
-		out, err := tree.Serialize(b.FormatLYB, b.SerializeFlags{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		binary, err := ctx.Parse(b.FormatLYB, b.ParseMode{Strict: true}, out)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer binary.Close()
-		for name, tree := range map[string]*b.DataTree{"json": tree, "lyb": binary} {
-			if err := tree.RemovePath("/m:p/s"); err != nil {
+		t.Run(tc.list, func(t *testing.T) {
+			tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{"m:p":{"s":"01","`+tc.list+`":[{"k":"01"}]}}`))
+			if err != nil {
 				t.Fatal(err)
 			}
-			if err := tree.Validate(b.ValidateMode{}); (err == nil) != tc.ok {
-				t.Errorf("%s %s: %v", name, tc.list, err)
+			defer tree.Close()
+			out, err := tree.Serialize(b.FormatLYB, b.SerializeFlags{})
+			if err != nil {
+				t.Fatal(err)
 			}
-			checkSelect(t, tree, "/m:p/m:"+tc.list+"[m:k = '01']", []string{"/m:p/" + tc.list + "[k='01']"})
-			checkSelect(t, tree, "/m:p/m:"+tc.list+"[m:k = '1']", nil)
-		}
+			binary, err := ctx.Parse(b.FormatLYB, b.ParseMode{Strict: true}, out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer binary.Close()
+			for name, tree := range map[string]*b.DataTree{"json": tree, "lyb": binary} {
+				if err := tree.RemovePath("/m:p/s"); err != nil {
+					t.Fatal(err)
+				}
+				if err := tree.Validate(b.ValidateMode{}); (err == nil) != tc.ok {
+					t.Errorf("%s %s: %v", name, tc.list, err)
+				}
+				checkSelect(t, tree, "/m:p/m:"+tc.list+"[m:k = '01']", []string{"/m:p/" + tc.list + "[k='01']"})
+				checkSelect(t, tree, "/m:p/m:"+tc.list+"[m:k = '1']", nil)
+			}
+		})
 	}
 }
 
