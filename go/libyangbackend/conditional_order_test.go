@@ -591,6 +591,136 @@ func TestWhenIgnoresOwnValue(t *testing.T) {
 	}
 }
 
+// The engine checks whether a mandatory node is required by evaluating its
+// condition against a placeholder. The placeholder has no value either.
+func TestWhenIgnoresMissingMandatoryNode(t *testing.T) {
+	for _, tc := range []struct{ name, body, when string }{
+		{"uses", "uses g {when %q;}", "not(/m:p/m:a)"},
+		{"leaf", "leaf a {type string; mandatory true; when %q;}", "/m:p/m:a and not(contains(/m:p/m:a, 'x')) and not(text())"},
+		{"enum", "leaf a {type enumeration {enum x {value 7;}} mandatory true; when %q;}", "not(enum-value(/m:p/m:a) = 7)"},
+		{"identity", "leaf a {type identityref {base m:i;} mandatory true; when %q;}", "not(derived-from(/m:p/m:a, 'm:i'))"},
+		{"bits", "leaf a {type bits {bit x;} mandatory true; when %q;}", "not(bit-is-set(/m:p/m:a, 'x'))"},
+		{"leafref", "leaf a {type leafref {path '/m:target';} mandatory true; when %q;}", "not(deref(/m:p/m:a))"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ identity i; identity x {base i;} leaf target {type string;}
+ grouping g {leaf a {type string; mandatory true;}}
+ container p {leaf o {type string;} `+fmt.Sprintf(tc.body, tc.when+" and /m:p/m:o = 'on'")+`}}`)
+			checkCondition(t, ctx, `{"m:p":{"o":"off"}}`, true)
+			doc := []byte(`{"m:p":{"o":"on"}}`)
+			_, parseErr := ctx.ParseWithValidation(b.FormatJSONIETF, b.ParseMode{Strict: true}, b.ValidateMode{}, doc)
+			tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tree.Close()
+			for _, err := range []error{parseErr, tree.Validate(b.ValidateMode{})} {
+				var ve *b.ValidationErrors
+				if !errors.As(err, &ve) {
+					t.Fatalf("want a missing mandatory node, got %v", err)
+				}
+				if d, ok := ve.Primary(); !ok || d.ValidationCode != b.ValidationMandatory {
+					t.Errorf("wrong error: %+v", ve.Diagnostics())
+				}
+			}
+		})
+	}
+}
+
+// Defaults are added module by module, and a conditional default is
+// provisional until its own condition is checked. No condition may read
+// either too early.
+func TestParseConditionsWaitForDefaults(t *testing.T) {
+	const mode = `
+ leaf mode {type string; default "on";}
+ leaf a {type string; when "%s = 'on'";}
+ leaf b {type string; when "%[1]s = 'on'";}
+ leaf c {type string; when "not(%[1]s = 'on')";}`
+	const provisional = `
+ leaf on {type boolean;}
+ leaf gate {type string; when "/m:on = 'true'";}
+ container p {leaf d {type string; default "v"; when "/m:on = 'false'";}}
+ leaf x {type string; when "%s";}`
+	for _, tc := range []struct {
+		name, schema, doc string
+		valid             bool
+	}{
+		{"descendant-default", fmt.Sprintf(mode, "//m:mode"), `{"m:a":"1","m:b":"2"}`, true},
+		{"descendant-default-off", fmt.Sprintf(mode, "//m:mode"), `{"m:c":"1"}`, false},
+		{"path-default", fmt.Sprintf(mode, "/m:mode"), `{"m:a":"1","m:b":"2"}`, true},
+		{"path-default-off", fmt.Sprintf(mode, "/m:mode"), `{"m:c":"1"}`, false},
+		{"descendant-provisional", fmt.Sprintf(provisional, "//m:d"), `{"m:on":true,"m:gate":"g","m:p":{},"m:x":"1"}`, false},
+		{"descendant-confirmed", fmt.Sprintf(provisional, "//m:d"), `{"m:on":false,"m:p":{},"m:x":"1"}`, true},
+		{"path-provisional", fmt.Sprintf(provisional, "/m:p/m:d"), `{"m:on":true,"m:gate":"g","m:p":{},"m:x":"1"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;`+tc.schema+`}`)
+			checkCondition(t, ctx, tc.doc, tc.valid)
+		})
+	}
+}
+
+// LYB carries no record of an unevaluated condition when it is shrunk or
+// comes from a tree that was only parsed.
+func TestParseLYBConditions(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container interface {
+  leaf type {type string;}
+  container ethernet {when "../type = 'eth'"; presence p; leaf speed {type string;}}
+  leaf mtu {type uint16; default 1500; when "../ethernet/speed";}
+ }}`)
+	for _, tc := range []struct {
+		name              string
+		kind              string
+		parseOnly, shrink bool
+		valid             bool
+	}{
+		{"validated", "eth", false, false, true},
+		{"validated-shrunk", "eth", false, true, true},
+		{"parsed", "eth", true, false, true},
+		{"parsed-shrunk", "eth", true, true, true},
+		{"parsed-invalid", "ppp", true, false, false},
+		{"parsed-invalid-shrunk", "ppp", true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := fmt.Sprintf(`{"m:interface":{"type":%q,"ethernet":{"speed":"1g"}}}`, tc.kind)
+			source, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: tc.parseOnly}, []byte(doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer source.Close()
+			lyb, err := source.Serialize(b.FormatLYB, b.SerializeFlags{Siblings: true, Shrink: tc.shrink})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tree, err := ctx.ParseWithValidation(b.FormatLYB, b.ParseMode{Strict: true}, b.ValidateMode{}, lyb)
+			if tree != nil {
+				defer tree.Close()
+			}
+			if !tc.valid {
+				var ve *b.ValidationErrors
+				if !errors.As(err, &ve) {
+					t.Fatalf("want a failed when condition, got %v", err)
+				}
+				if d, ok := ve.Primary(); !ok || d.ValidationCode != b.ValidationWhen || d.DataPath != "/m:interface/ethernet" {
+					t.Fatalf("wrong error: %+v", ve.Diagnostics())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, found := tree.TryGet("/m:interface/mtu"); !found {
+				t.Error("conditional default is missing")
+			}
+		})
+	}
+}
+
 // checkCondition runs doc through parse-time and standalone validation. An
 // invalid document must fail on a false when, never on an unresolved one.
 func checkCondition(t *testing.T, ctx *b.Context, doc string, valid bool) {

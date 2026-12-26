@@ -60,14 +60,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- Native `DataTree.Validate` now resolves cross-module `when` conditions
-  after adding defaults in the selected modules and before checking leafrefs.
+- Native validation now resolves `when` conditions after adding defaults in
+  the selected modules and before checking leafrefs. Validation during
+  parsing uses the same rules as `DataTree.Validate`, including for LYB.
   Native XPath queries using the descendant, preceding, or following axes
   now wait for pending conditions on the parents of a match. Element steps
   in a `when` skip the nodes it controls, and a node cannot read its own
-  value or children. Explicit nodes whose conditions wait on each other are
-  rejected, including conditional siblings that select each other through
-  `*` or `node()`.
+  value or children. Conditions that wait on each other are rejected,
+  including conditional siblings that select each other through `*` or
+  `node()`. A missing mandatory node whose own `when` calls `enum-value()`,
+  `bit-is-set()` or `deref()` on it no longer crashes the process.
   This can reject invalid data that previously passed, accept valid data
   that previously failed, and change which error is reported first. Rebuild
   the native archives and relink with `go build -a` for an in-place upgrade.

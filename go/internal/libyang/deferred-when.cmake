@@ -32,8 +32,8 @@ replace_once("            if ((iter->schema->nodetype & LYD_NODE_TERM) &&"
              "            if (iter->schema && (iter->schema->nodetype & LYD_NODE_TERM) &&")
 
 # The pinned engine uses LYD_WHEN_TRUE both for XPath visibility and as
-# permission to remove a default or previously valid node. During the whole
-# tree pass save the latter separately using a private, unused node flag.
+# permission to remove a default or previously valid node. While conditions
+# are pending save the latter separately using a private, unused node flag.
 replace_once([=[
 static LY_ERR
 lyd_validate_unres_when(struct lyd_node **tree, const struct lys_module *mod, struct ly_set *node_when,
@@ -81,30 +81,7 @@ replace_once("                node->flags |= LYD_WHEN_TRUE;"
 replace_once("node_when, val_opts, when_xp_opts, node_types, diff);"
              "node_when, val_opts, when_xp_opts, node_types, meta_types, diff);")
 
-# In MultiError mode a default may depend on a failed condition from a
-# previous module. Carry that result into the next pass so it can still check
-# types and independent constraints. Keep other callers' entry point intact.
-set(unres_args [=[struct lyd_node **tree, const struct lys_module *mod, enum lyd_type data_type,
-        struct ly_set *node_when, uint32_t when_xp_opts, struct ly_set *node_types, struct ly_set *meta_types,
-        struct ly_set *ext_val, uint32_t val_opts, struct lyd_node **diff]=])
-replace_once("LY_ERR
-lyd_validate_unres(${unres_args})
-{
-    LY_ERR r, rc = LY_SUCCESS;" "static LY_ERR cam_validate_unres(LY_ERR rc, ${unres_args});
-
-LY_ERR
-lyd_validate_unres(${unres_args})
-{
-    return cam_validate_unres(LY_SUCCESS, tree, mod, data_type, node_when, when_xp_opts, node_types, meta_types,
-            ext_val, val_opts, diff);
-}
-
-static LY_ERR
-cam_validate_unres(LY_ERR rc, ${unres_args})
-{
-    LY_ERR r;")
-
-# Parse-time queues can also stop making progress. A cycle through a
+# Operation queues can also stop making progress. A cycle through a
 # descendant selector need not have been caught by the schema compiler.
 replace_once([=[
             /* there could have been no cyclic when dependencies, checked during compilation */
@@ -121,11 +98,9 @@ replace_once([=[
             }
 ]=])
 
-# Only lyd_validate_all owns these queues for a whole datastore. Parser,
-# operation, and module validation retain their original resolution scope.
-replace_once("    uint32_t i = 0, impl_opts;" [=[
-    uint32_t i = 0, impl_opts;
-    ly_bool whole = validate_subtree && !module && !node_when_p;]=])
+# The pinned engine resolves conditions after each module, before later modules
+# add their defaults. Resolve them once, after every selected module. Parsing
+# comes through here too (see lyd_parse below), so no caller supplies queues.
 replace_once([=[
         /* finish incompletely validated terminal values/attributes and when conditions */
         r = lyd_validate_unres(first2, mod, LYD_TYPE_DATA_YANG, node_when_p, 0, node_types_p, meta_types_p,
@@ -133,47 +108,40 @@ replace_once([=[
         LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
     }
 ]=] [=[
-        if (whole) {
-            /* Keep extension callbacks in their original module. Resolve conditions
-             * and references only once all modules have contributed defaults. */
-            r = lyd_validate_unres(first2, mod, LYD_TYPE_DATA_YANG, NULL, 0, NULL, NULL, ext_val_p, val_opts, diff);
-            if (!(val_opts & LYD_VALIDATE_PRESENT)) {
-                next = *tree;
-            }
-        } else {
-            r = cam_validate_unres(rc, first2, mod, LYD_TYPE_DATA_YANG, node_when_p, 0, node_types_p,
-                    meta_types_p, ext_val_p, val_opts, diff);
-        }
+        /* Keep extension callbacks in their original module. Resolve conditions
+         * and references only once all modules have contributed defaults. */
+        r = lyd_validate_unres(first2, mod, LYD_TYPE_DATA_YANG, NULL, 0, NULL, NULL, ext_val_p, val_opts, diff);
         LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+        if (!(val_opts & LYD_VALIDATE_PRESENT)) {
+            next = *tree;
+        }
     }
 
-    if (whole) {
-        if (*tree) {
-            *tree = lyd_first_sibling(*tree);
-        }
-        for (i = 0; i < node_when.count; ++i) {
-            iter = node_when.dnodes[i];
-            if (iter->flags & LYD_WHEN_TRUE) {
-                iter->flags = (iter->flags & ~LYD_WHEN_TRUE) | CAM_PREVIOUS_WHEN;
-            }
-        }
-
-        uint32_t before;
-        do {
-            before = node_when.count;
-            r = lyd_validate_unres_when(tree, NULL, &node_when, val_opts, 0, &node_types, &meta_types, diff);
-            LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
-        } while (node_when.count && (node_when.count < before));
-
-        if (node_when.count && !rc && !(val_opts & LYD_VALIDATE_OPERATIONAL)) {
-            LOGERR(ctx, LY_EINCOMPLETE, "Unresolved when condition on %s.", node_when.dnodes[0]->schema->name);
-            rc = LY_EINCOMPLETE;
-            goto cleanup;
-        }
-        ly_set_clean(&node_when, cam_restore_when);
-        r = lyd_validate_unres(tree, NULL, LYD_TYPE_DATA_YANG, NULL, 0, &node_types, &meta_types, NULL, val_opts, diff);
-        LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+    if (*tree) {
+        *tree = lyd_first_sibling(*tree);
     }
+    for (i = 0; i < node_when.count; ++i) {
+        iter = node_when.dnodes[i];
+        if (iter->flags & LYD_WHEN_TRUE) {
+            iter->flags = (iter->flags & ~LYD_WHEN_TRUE) | CAM_PREVIOUS_WHEN;
+        }
+    }
+
+    uint32_t before;
+    do {
+        before = node_when.count;
+        r = lyd_validate_unres_when(tree, NULL, &node_when, val_opts, 0, &node_types, &meta_types, diff);
+        LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+    } while (node_when.count && (node_when.count < before));
+
+    if (node_when.count && !rc && !(val_opts & LYD_VALIDATE_OPERATIONAL)) {
+        LOGERR(ctx, LY_EINCOMPLETE, "Unresolved when condition on %s.", node_when.dnodes[0]->schema->name);
+        rc = LY_EINCOMPLETE;
+        goto cleanup;
+    }
+    ly_set_clean(&node_when, cam_restore_when);
+    r = lyd_validate_unres(tree, NULL, LYD_TYPE_DATA_YANG, NULL, 0, &node_types, &meta_types, NULL, val_opts, diff);
+    LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
 ]=])
 # Restore provisional visibility before continuing after recoverable errors,
 # and also on every early exit. Only unresolved nodes remain in the set.
@@ -201,7 +169,7 @@ replace_once([=[
     ly_set_erase(&ext_val, free);
     ly_set_erase(&mod_set, NULL);
 ]=] [=[
-    ly_set_erase(&node_when, whole ? cam_restore_when : NULL);
+    ly_set_erase(&node_when, cam_restore_when);
     ly_set_erase(&node_types, NULL);
     ly_set_erase(&meta_types, NULL);
     ly_set_erase(&ext_val, free);
@@ -333,17 +301,21 @@ cam_contains(const struct lyd_node *parent, const struct lyd_node *node)
 }
 
 static ly_bool
-cam_when_hides(const struct lyxp_set *set, const struct lyd_node *node, const struct lysc_node *schema)
+cam_when_hides(const struct lyxp_set *set, const struct lyd_node *node)
 {
+    const struct lysc_node *schema;
+
     if (!set->when) {
         return 0;
     }
-    if (cam_when_governs(set->when, schema)) {
+
+    /* A missing mandatory node is represented by an opaque dummy. */
+    schema = lyd_node_schema(node);
+    if (schema && cam_when_governs(set->when, schema)) {
         return 1;
     }
-    /* The context of a missing node is a detached dummy without a schema. */
-    return set->cur_node && set->cur_node->schema && (node != set->cur_node) &&
-            cam_when_governs(set->when, set->cur_node->schema) && cam_contains(set->cur_node, node);
+    schema = lyd_node_schema(set->cur_node);
+    return schema && (node != set->cur_node) && cam_when_governs(set->when, schema) && cam_contains(set->cur_node, node);
 }
 
 /**
@@ -360,7 +332,7 @@ replace_once([=[
     if ((set->root_type == LYXP_NODE_ROOT_CONFIG) && node && node->schema && (node->schema->flags & LYS_CONFIG_R)) {
         return LY_SUCCESS;
     }
-    if (node && node->schema && cam_when_hides(set, node, node->schema)) {
+    if (node && cam_when_hides(set, node)) {
         return LY_SUCCESS;
     }
 
@@ -369,8 +341,8 @@ replace_once([=[
 ]=])
 # These functions read the stored value without casting it to a string.
 replace_once("    if (args[0]->used && (args[0]->val.nodes[0].node->schema->nodetype & LYD_NODE_TERM)) {"
-             "    if (args[0]->used && (args[0]->val.nodes[0].node->schema->nodetype & LYD_NODE_TERM) &&
-            !cam_when_hides(set, args[0]->val.nodes[0].node, args[0]->val.nodes[0].node->schema)) {")
+             "    if (args[0]->used && !cam_when_hides(set, args[0]->val.nodes[0].node) &&
+            (args[0]->val.nodes[0].node->schema->nodetype & LYD_NODE_TERM)) {")
 replace_once([=[
     lyxp_set_free_content(set);
     if (args[0]->used) {
@@ -378,18 +350,18 @@ replace_once([=[
         sleaf = (struct lysc_node_leaf *)leaf->schema;
         ret = xpath_deref_type(]=] [=[
     lyxp_set_free_content(set);
-    if (args[0]->used && !cam_when_hides(set, args[0]->val.nodes[0].node, args[0]->val.nodes[0].node->schema)) {
+    if (args[0]->used && !cam_when_hides(set, args[0]->val.nodes[0].node)) {
         leaf = (struct lyd_node_term *)args[0]->val.nodes[0].node;
         sleaf = (struct lysc_node_leaf *)leaf->schema;
         ret = xpath_deref_type(]=])
 replace_once("            if (!sleaf || !(sleaf->nodetype & LYD_NODE_TERM)) {"
-             "            if (!sleaf || !(sleaf->nodetype & LYD_NODE_TERM) || cam_when_hides(set, &leaf->node, leaf->schema)) {")
+             "            if (!sleaf || !(sleaf->nodetype & LYD_NODE_TERM) || cam_when_hides(set, &leaf->node)) {")
 replace_once("        if ((sleaf->nodetype & (LYS_LEAF | LYS_LEAFLIST)) && (sleaf->type->basetype == LY_TYPE_ENUM)) {"
-             "        if ((sleaf->nodetype & (LYS_LEAF | LYS_LEAFLIST)) && (sleaf->type->basetype == LY_TYPE_ENUM) &&
-                !cam_when_hides(set, &leaf->node, leaf->schema)) {")
+             "        if (!cam_when_hides(set, &leaf->node) && (sleaf->nodetype & (LYS_LEAF | LYS_LEAFLIST)) &&
+                (sleaf->type->basetype == LY_TYPE_ENUM)) {")
 replace_once("            if (!set->val.nodes[i].node->schema || (set->val.nodes[i].node->schema->nodetype & (LYS_LEAF | LYS_LEAFLIST))) {"
-             "            if (!set->val.nodes[i].node->schema || ((set->val.nodes[i].node->schema->nodetype & (LYS_LEAF | LYS_LEAFLIST)) &&
-                    !cam_when_hides(set, set->val.nodes[i].node, set->val.nodes[i].node->schema))) {")
+             "            if (!cam_when_hides(set, set->val.nodes[i].node) && (!set->val.nodes[i].node->schema ||
+                    (set->val.nodes[i].node->schema->nodetype & (LYS_LEAF | LYS_LEAFLIST)))) {")
 
 # Descendant, following and preceding axes can also bypass a conditional
 # parent without selecting it. Stop at an ancestor shared with the context.
@@ -413,7 +385,7 @@ replace_once([=[
     if (!(options & LYXP_IGNORE_WHEN) && (node != set->cur_node)) {
         ly_bool pending = !(node->flags & LYD_WHEN_TRUE) && lysc_has_when(schema);
 
-        if (cam_when_hides(set, node, schema)) {
+        if (cam_when_hides(set, node)) {
             return LY_ENOT;
         }
         if ((axis == LYXP_AXIS_DESCENDANT) || (axis == LYXP_AXIS_DESCENDANT_OR_SELF) ||
@@ -422,7 +394,7 @@ replace_once([=[
                 if (!p->schema) {
                     continue;
                 }
-                if (cam_when_hides(set, p, p->schema)) {
+                if (cam_when_hides(set, p)) {
                     return LY_ENOT;
                 }
                 if (!(p->flags & LYD_WHEN_TRUE) && lysc_has_when(p->schema)) {
@@ -444,11 +416,11 @@ replace_once([=[
             goto cleanup;
         }
 ]=] [=[
-        if (!(options & LYXP_IGNORE_WHEN) && sub && sub->schema && (inst || (sub != set->cur_node))) {
-            if (cam_when_hides(set, sub, sub->schema)) {
+        if (!(options & LYXP_IGNORE_WHEN) && sub && (inst || (sub != set->cur_node))) {
+            if (cam_when_hides(set, sub)) {
                 continue;
             }
-            if ((sub != set->cur_node) && lysc_has_when(sub->schema) && !(sub->flags & LYD_WHEN_TRUE)) {
+            if ((sub != set->cur_node) && sub->schema && lysc_has_when(sub->schema) && !(sub->flags & LYD_WHEN_TRUE)) {
                 ret = LY_EINCOMPLETE;
                 goto cleanup;
             }
@@ -468,6 +440,9 @@ replace_once([=[
 ]=])
 file(WRITE "${xpath}" "${source}")
 
+# The parsers check nested nodes and queue conditions as they go, which loses
+# conditions from LYB and can leave the queue pointing at replaced defaults.
+# Parse only, then validate the finished tree like any other datastore.
 # MultiError can record an invalid value before the validation pass even
 # starts. Preserve that result if a later condition cannot be resolved.
 set(parser "${directory}/tree_data.c")
@@ -476,11 +451,16 @@ if(NOT digest STREQUAL "50faf280f5b59eeb128d4cecc897caf24d74f7894565503ad0174a9e
     message(FATAL_ERROR "Review the libyang parse diagnostics workaround for this version")
 endif()
 file(READ "${parser}" source)
+foreach(call IN ITEMS "lyd_parse_xml(ctx, parent" "lyd_parse_json(ctx, parent, NULL" "lyd_parse_lyb(ctx, parent")
+    replace_once("${call}, first_p, in, parse_opts, val_opts, int_opts, &parsed, &lydctx);"
+                 "${call}, first_p, in, parse_opts | LYD_PARSE_ONLY, val_opts, int_opts, &parsed, &lydctx);")
+endforeach()
 replace_once([=[
+        r = lyd_validate(first_p, NULL, ctx, val_opts, 0, &lydctx->node_when, &lydctx->node_types, &lydctx->meta_types,
                 &lydctx->ext_val, NULL);
         LY_CHECK_ERR_GOTO(r, rc = r, cleanup);
 ]=] [=[
-                &lydctx->ext_val, NULL);
+        r = lyd_validate(first_p, NULL, ctx, val_opts, 1, NULL, NULL, NULL, NULL, NULL);
         if ((rc == LY_EVALID) && (r == LY_EINCOMPLETE)) {
             goto cleanup;
         }

@@ -282,7 +282,7 @@ To validate an already parsed or edited tree, use `Validate`. It runs full
 RFC 7950 semantic validation. Use `errors.As` to recover a `*ValidationErrors`
 from a validation failure and inspect the structured diagnostics.
 
-Standalone validation collects defaults across the selected modules, resolves
+Validation collects defaults across the selected modules, resolves
 `when` dependencies, then checks references against the resulting data.
 A conditional default can disappear during this process. So can a previously
 validated node whose condition has become false, along with its descendants.
@@ -297,6 +297,7 @@ and to the `descendant`, `descendant-or-self`, `preceding`, and `following`
 axes. While a `when` is evaluated, element steps skip the nodes it controls,
 as RFC 7950 section 7.21.5 requires. A `when` written directly on a data node
 still sees that node, but not its value, its children, or its other instances.
+Use `must` to check a node's own value.
 
 Conditions that wait on each other fail with an unresolved condition. Two
 conditional siblings can cause this by selecting each other through `*` or
@@ -305,11 +306,9 @@ same if its condition uses `//` to find a name that also occurs inside it. Give
 the full path instead. Unless an earlier validation error was collected, this
 failure has no `*ValidationErrors` to recover.
 
-Validation during parsing uses a separate engine path. It can evaluate a
-condition before the defaults it depends on are added or removed, and give a
-different answer from `Validate`. When conditions depend on defaults, or to
-check an assembled candidate, parse with `ParseOnly`, finish editing the
-tree, then call `Validate`.
+Validation during parsing follows the same rules. It parses the document,
+then validates the result as a whole. To check an assembled candidate, parse
+with `ParseOnly`, finish editing the tree, then call `Validate`.
 
 ```go
 if err := tree.Validate(cambium.ValidateMode{Present: true, MultiError: true}); err != nil {
