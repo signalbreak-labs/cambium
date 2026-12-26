@@ -1196,13 +1196,8 @@ type featureExcludedName struct {
 }
 
 type schemaNodeData struct {
-	name string
-	// featureExcluded holds the schema children whose declaring statement
-	// (or the uses or augment that would instantiate them) was dropped by the
-	// enabled feature set. It lets augment/deviation resolution tell a target
-	// excluded by feature policy apart from a typo or missing dependency. It
-	// is a lookup list only, never a traversal source.
-	featureExcluded     []featureExcludedName
+	name                string
+	properties          *schemaNodeProperties
 	kind                SchemaNodeKind
 	module              *moduleData
 	sourceModule        *moduleData
@@ -1212,41 +1207,81 @@ type schemaNodeData struct {
 	children            []*schemaNodeData
 	pathLen             int // zero until attached to the assembled schema
 	description         string
-	reference           string
-	ifFeatures          []string
-	ownIfFeatures       []string
 	status              Status
 	config              Config
 	configProp          *yangparse.Statement
-	mandatory           bool
 	mandatoryProp       *yangparse.Statement
-	presence            bool
 	presenceText        string
 	orderedBy           OrderedBy
 	defaults            []DefaultValue
-	units               string
 	minElements         *uint32
 	maxElements         *uint32
-	maxElementsSet      bool
 	typeInfo            *TypeInfo
 	typeStmt            *yangparse.Statement
 	typeModule          *moduleData
-	listKey             bool
 	keyNames            []string
 	keys                []*schemaNodeData
-	extensions          []Extension
-	musts               []MustConstraint
-	whens               []WhenConstraint
-	uniques             []UniqueConstraint
-	uniqueSpecs         []uniqueSpec
-	choiceDesc          bool
 	groupOrigin         string
-	devs                []Deviation
 	// augmentRank is the rank of the top-level augment that placed this node
 	// on its parent (module-load order, then augment source order), or 0 for
 	// a node declared or expanded in place. It orders augment contributions
 	// to one target; see insertAugmentChildren.
-	augmentRank int
+	augmentRank    int
+	mandatory      bool
+	presence       bool
+	maxElementsSet bool
+	listKey        bool
+	choiceDesc     bool
+}
+
+// schemaNodeProperties holds infrequent metadata. Each schema instance owns its
+// record so grouping refinements, augments and deviations can change it independently.
+type schemaNodeProperties struct {
+	// featureExcluded holds the schema children whose declaring statement
+	// (or the uses or augment that would instantiate them) was dropped by the
+	// enabled feature set. It lets augment/deviation resolution tell a target
+	// excluded by feature policy apart from a typo or missing dependency. It
+	// is a lookup list only, never a traversal source.
+	featureExcluded  []featureExcludedName
+	ifFeatures       []string
+	hasOwnIfFeatures bool
+	reference        string
+	units            string
+	extensions       []Extension
+	musts            []MustConstraint
+	whens            []WhenConstraint
+	uniqueSpecs      []uniqueSpec
+	uniques          []UniqueConstraint
+	devs             []Deviation
+}
+
+func (n *schemaNodeData) ensureProperties() *schemaNodeProperties {
+	if n.properties == nil {
+		n.properties = new(schemaNodeProperties)
+	}
+	return n.properties
+}
+
+func (n *schemaNodeData) addOwnIfFeatures(features []string) {
+	if len(features) != 0 {
+		p := n.ensureProperties()
+		p.ifFeatures = append(p.ifFeatures, features...)
+		p.hasOwnIfFeatures = true
+	}
+}
+
+func (n *schemaNodeData) mustConstraints() []MustConstraint {
+	if n.properties == nil {
+		return nil
+	}
+	return n.properties.musts
+}
+
+func (n *schemaNodeData) whenConstraints() []WhenConstraint {
+	if n.properties == nil {
+		return nil
+	}
+	return n.properties.whens
 }
 
 type identityData struct {
@@ -2279,7 +2314,6 @@ func (m *moduleData) buildNodeSeen(st *yangparse.Statement, parent *schemaNodeDa
 	if parent != nil {
 		config = parent.config
 	}
-	ifFeatures := ifFeatureArgs(st)
 	n := &schemaNodeData{
 		name:                name,
 		kind:                kindForKeyword(st.Keyword),
@@ -2288,8 +2322,6 @@ func (m *moduleData) buildNodeSeen(st *yangparse.Statement, parent *schemaNodeDa
 		instantiatingModule: schemaNodeInstantiatingModule(parent, owner),
 		stmt:                st,
 		parent:              parent,
-		ifFeatures:          append([]string(nil), ifFeatures...),
-		ownIfFeatures:       append([]string(nil), ifFeatures...),
 		status:              StatusCurrent,
 		config:              config,
 		orderedBy:           OrderedBySystem,
@@ -2298,6 +2330,7 @@ func (m *moduleData) buildNodeSeen(st *yangparse.Statement, parent *schemaNodeDa
 		choiceDesc:          choiceDesc || parent != nil && (parent.kind == SchemaNodeKindChoice || parent.kind == SchemaNodeKindCase || parent.choiceDesc),
 		groupOrigin:         groupOrigin,
 	}
+	n.addOwnIfFeatures(ifFeatureArgs(st))
 	if description := n.singletonProperty(st, "description"); description != nil && n.textMetadataPropertyAllowed(description) {
 		n.description = description.Argument
 	}
@@ -2308,10 +2341,10 @@ func (m *moduleData) buildNodeSeen(st *yangparse.Statement, parent *schemaNodeDa
 	n.validateDataNodeParent()
 	n.validateOperationIOCardinality()
 	if reference := n.singletonProperty(st, "reference"); reference != nil && n.textMetadataPropertyAllowed(reference) {
-		n.reference = reference.Argument
+		n.ensureProperties().reference = reference.Argument
 	}
 	if units := n.singletonProperty(st, "units"); units != nil && n.unitsPropertyAllowed(units) {
-		n.units = units.Argument
+		n.ensureProperties().units = units.Argument
 	}
 	n.applyStatusProperty(n.singletonProperty(st, "status"))
 	n.applyConfigProperty(n.singletonProperty(st, "config"))
@@ -2322,8 +2355,12 @@ func (m *moduleData) buildNodeSeen(st *yangparse.Statement, parent *schemaNodeDa
 	n.defaults = defaultValuesFor(m, st)
 	// Extension prefixes belong to the declaration's scope, even when uses
 	// instantiates the node in another module (RFC 7950 section 7.12).
-	n.extensions = m.extensionInstances(st)
-	n.musts = n.mustsFrom(m, st)
+	if extensions := m.extensionInstances(st); len(extensions) > 0 {
+		n.ensureProperties().extensions = extensions
+	}
+	if musts := n.mustsFrom(m, st); len(musts) > 0 {
+		n.ensureProperties().musts = musts
+	}
 	if when := n.singletonProperty(st, "when"); when != nil {
 		if !n.whenPropertyAllowed(when) {
 			// Error recorded by whenPropertyAllowed.
@@ -2332,7 +2369,7 @@ func (m *moduleData) buildNodeSeen(st *yangparse.Statement, parent *schemaNodeDa
 		} else if constraint, err := whenFromValidated(when); err != nil {
 			n.recordSchemaError(err)
 		} else {
-			n.whens = []WhenConstraint{constraint.withSourceModule(m)}
+			n.ensureProperties().whens = []WhenConstraint{constraint.withSourceModule(m)}
 		}
 	}
 	uniqueStatements := direct(st, "unique")
@@ -2349,7 +2386,8 @@ func (m *moduleData) buildNodeSeen(st *yangparse.Statement, parent *schemaNodeDa
 				n.recordSchemaError(fmt.Errorf("list %q unique statement is empty at %s", n.name, u.Location()))
 				continue
 			}
-			n.uniqueSpecs = append(n.uniqueSpecs, uniqueSpec{expression: u.Argument, names: names})
+			p := n.ensureProperties()
+			p.uniqueSpecs = append(p.uniqueSpecs, uniqueSpec{expression: u.Argument, names: names})
 		}
 	}
 	if key := n.singletonProperty(st, "key"); key != nil {
@@ -2419,7 +2457,6 @@ func (m *moduleData) buildChoiceSeen(st *yangparse.Statement, parent *schemaNode
 		case child.Keyword == "uses":
 			n.recordSchemaError(fmt.Errorf("uses at %s is not valid directly under choice nodes", child.Location()))
 		case isSchemaChildKeyword(child.Keyword):
-			ifFeatures := ifFeatureArgs(child)
 			implicit := &schemaNodeData{
 				name:                child.Argument,
 				kind:                SchemaNodeKindCase,
@@ -2427,13 +2464,12 @@ func (m *moduleData) buildChoiceSeen(st *yangparse.Statement, parent *schemaNode
 				sourceModule:        m,
 				instantiatingModule: schemaNodeInstantiatingModule(n, owner),
 				parent:              n,
-				ifFeatures:          append([]string(nil), ifFeatures...),
-				ownIfFeatures:       append([]string(nil), ifFeatures...),
 				status:              StatusCurrent,
 				config:              n.config,
 				orderedBy:           OrderedBySystem,
 				choiceDesc:          true,
 			}
+			implicit.addOwnIfFeatures(ifFeatureArgs(child))
 			implicit.children = []*schemaNodeData{m.buildNodeSeen(child, implicit, owner, true, groupOrigin, groupingStack)}
 			children = append(children, implicit)
 		}
@@ -2483,10 +2519,14 @@ func (m *moduleData) collectFeatureExcludedNames(parent *schemaNodeData, st *yan
 }
 
 func addFeatureExcludedName(parent *schemaNodeData, name featureExcludedName) {
-	if parent == nil || slices.Contains(parent.featureExcluded, name) {
+	if parent == nil {
 		return
 	}
-	parent.featureExcluded = append(parent.featureExcluded, name)
+	p := parent.ensureProperties()
+	if slices.Contains(p.featureExcluded, name) {
+		return
+	}
+	p.featureExcluded = append(p.featureExcluded, name)
 }
 
 func validateUsesParent(uses *yangparse.Statement, parent *schemaNodeData) error {
@@ -3120,8 +3160,8 @@ func validateListConstraintTypesFrom(root *schemaNodeData) error {
 		if n == nil {
 			return nil
 		}
-		if n.kind == SchemaNodeKindList {
-			for _, unique := range n.uniques {
+		if n.kind == SchemaNodeKindList && n.properties != nil {
+			for _, unique := range n.properties.uniques {
 				for _, leaf := range unique.leafs {
 					if leaf.node != nil && leaf.node.typeInfo != nil && leaf.node.typeInfo.base == BaseTypeEmpty {
 						return fmt.Errorf("unique leaf %q cannot have type empty", leaf.node.name)
@@ -3592,14 +3632,14 @@ func (m *moduleData) applyRefImplementedPolicy() {
 		if source == nil {
 			source = m
 		}
-		for _, must := range n.musts {
+		for _, must := range n.mustConstraints() {
 			constraintSource := must.sourceModule
 			if constraintSource == nil {
 				constraintSource = source
 			}
 			constraintSource.markImplementedPrefixes(must.Expression())
 		}
-		for _, when := range n.whens {
+		for _, when := range n.whenConstraints() {
 			constraintSource := when.sourceModule
 			if constraintSource == nil {
 				constraintSource = source
@@ -3845,7 +3885,7 @@ func (c *Context) featureExcludedSchemaPathStep(source *moduleData, path string,
 // matches the step the way path resolution does: a prefixed step names one
 // module's node, an unprefixed step matches by local name.
 func (m *moduleData) featureExcludedChild(from *schemaNodeData, qname string, fromStmt *yangparse.Statement) (string, bool) {
-	if from == nil {
+	if from == nil || from.properties == nil {
 		return "", false
 	}
 	name := localName(qname)
@@ -3855,7 +3895,7 @@ func (m *moduleData) featureExcludedChild(from *schemaNodeData, qname string, fr
 			return "", false
 		}
 	}
-	for _, excluded := range from.featureExcluded {
+	for _, excluded := range from.properties.featureExcluded {
 		if excluded.name == name && (want == nil || excluded.module == want) {
 			return name, true
 		}
@@ -4552,10 +4592,10 @@ func (n SchemaNodeRef) Description() (string, bool) {
 
 // Reference returns the reference and whether one was present.
 func (n SchemaNodeRef) Reference() (string, bool) {
-	if n.node == nil {
+	if n.node == nil || n.node.properties == nil {
 		return "", false
 	}
-	return optional(n.node.reference)
+	return optional(n.node.properties.reference)
 }
 
 // Status returns the node status, defaulting to StatusCurrent.
@@ -4669,10 +4709,10 @@ func (n SchemaNodeRef) Namespace() string {
 
 // IfFeatures returns the if-feature expressions guarding the node.
 func (n SchemaNodeRef) IfFeatures() []string {
-	if n.node == nil {
+	if n.node == nil || n.node.properties == nil {
 		return nil
 	}
-	return append([]string(nil), n.node.ifFeatures...)
+	return append([]string(nil), n.node.properties.ifFeatures...)
 }
 
 // ListKeys returns a list node's key leaves in key-statement order. Encoders
@@ -4718,10 +4758,10 @@ func (n SchemaNodeRef) LeafType() (TypeInfo, bool) {
 
 // Units returns the units string and whether one was present.
 func (n SchemaNodeRef) Units() (string, bool) {
-	if n.node == nil {
+	if n.node == nil || n.node.properties == nil {
 		return "", false
 	}
-	return optional(n.node.units)
+	return optional(n.node.properties.units)
 }
 
 // DataChildren returns this node's data child nodes in effective schema
@@ -4939,10 +4979,10 @@ func (n SchemaNodeRef) TypeDefaultValue() (string, bool) {
 
 // Extensions returns the extension instances attached to the node, in order.
 func (n SchemaNodeRef) Extensions() []Extension {
-	if n.node == nil {
+	if n.node == nil || n.node.properties == nil {
 		return nil
 	}
-	return append([]Extension(nil), n.node.extensions...)
+	return append([]Extension(nil), n.node.properties.extensions...)
 }
 
 // MatchingExtensions returns the node's extensions matching the given defining
@@ -4954,10 +4994,10 @@ func (n SchemaNodeRef) MatchingExtensions(module, name string) []Extension {
 // Extension returns the first extension with the given keyword name and whether
 // one was found.
 func (n SchemaNodeRef) Extension(name string) (Extension, bool) {
-	if n.node == nil {
+	if n.node == nil || n.node.properties == nil {
 		return Extension{}, false
 	}
-	for _, e := range n.node.extensions {
+	for _, e := range n.node.properties.extensions {
 		if e.name == name {
 			return e, true
 		}
@@ -4970,7 +5010,7 @@ func (n SchemaNodeRef) Musts() []MustConstraint {
 	if n.node == nil {
 		return nil
 	}
-	return append([]MustConstraint(nil), n.node.musts...)
+	return append([]MustConstraint(nil), n.node.mustConstraints()...)
 }
 
 // Whens returns the node's when constraints in declaration order.
@@ -4978,15 +5018,15 @@ func (n SchemaNodeRef) Whens() []WhenConstraint {
 	if n.node == nil {
 		return nil
 	}
-	return append([]WhenConstraint(nil), n.node.whens...)
+	return append([]WhenConstraint(nil), n.node.whenConstraints()...)
 }
 
 // UniqueConstraints returns a list node's unique constraints, or nil for other kinds.
 func (n SchemaNodeRef) UniqueConstraints() []UniqueConstraint {
-	if n.node == nil || n.node.kind != SchemaNodeKindList {
+	if n.node == nil || n.node.properties == nil || n.node.kind != SchemaNodeKindList {
 		return nil
 	}
-	return append([]UniqueConstraint(nil), n.node.uniques...)
+	return append([]UniqueConstraint(nil), n.node.properties.uniques...)
 }
 
 // Children returns this node's child schema nodes (including choice/case) in
@@ -5242,11 +5282,11 @@ func (n *schemaNodeData) resolveListKeys() {
 			n.recordSchemaError(fmt.Errorf("list %q key %q does not reference a child leaf", n.name, key))
 			return
 		}
-		if len(child.ownIfFeatures) > 0 {
+		if child.properties != nil && child.properties.hasOwnIfFeatures {
 			n.recordSchemaError(fmt.Errorf("key leaf %q cannot have if-feature statements", child.name))
 			return
 		}
-		if len(child.whens) > 0 {
+		if len(child.whenConstraints()) > 0 {
 			n.recordSchemaError(fmt.Errorf("key leaf %q cannot have when statements", child.name))
 			return
 		}
@@ -5271,12 +5311,12 @@ func (n *schemaNodeData) validateListKeyConfigConstraints() {
 }
 
 func (n *schemaNodeData) resolveUniqueConstraints() {
-	if n == nil || n.kind != SchemaNodeKindList {
+	if n == nil || n.properties == nil || n.kind != SchemaNodeKindList {
 		return
 	}
-	n.uniques = nil
-	seenConstraints := make(map[string]bool, len(n.uniqueSpecs))
-	for _, spec := range n.uniqueSpecs {
+	n.properties.uniques = nil
+	seenConstraints := make(map[string]bool, len(n.properties.uniqueSpecs))
+	for _, spec := range n.properties.uniqueSpecs {
 		names := spec.names
 		var leafs []SchemaNodeRef
 		seen := make(map[string]bool, len(names))
@@ -5303,15 +5343,15 @@ func (n *schemaNodeData) resolveUniqueConstraints() {
 			return
 		}
 		seenConstraints[key] = true
-		n.uniques = append(n.uniques, UniqueConstraint{expression: spec.expression, leafs: leafs})
+		n.properties.uniques = append(n.properties.uniques, UniqueConstraint{expression: spec.expression, leafs: leafs})
 	}
 }
 
 func (n *schemaNodeData) validateUniqueConfigConstraints() {
-	if n == nil || n.kind != SchemaNodeKindList {
+	if n == nil || n.properties == nil || n.kind != SchemaNodeKindList {
 		return
 	}
-	for _, unique := range n.uniques {
+	for _, unique := range n.properties.uniques {
 		hasConfig := false
 		hasState := false
 		var names []string
