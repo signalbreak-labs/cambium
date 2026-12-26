@@ -9,9 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - [Batch loading](docs/guides/batch-loading.md) with `libyangbackend.LoadModules`
   requests modules in slice order, compiles once and returns a fresh context.
-  `LoadOptions.ImplementReferences` also implements modules referenced by
-  schema defaults, `must` and `when`. When identities appear only in instance
-  data, list their defining modules explicitly (#64, #71).
+  `LoadOptions.ImplementReferences` covers schema defaults and nodes that
+  `must` and `when` expressions reference. Explicitly list modules defining
+  identities used only in instance data or XPath string literals (#64, #71).
 - [Compiled constraints](docs/guides/constraint-census.md) are available
   through `libyangbackend.Context.Constraints`. Snapshots expose XPath scope,
   resolved leafref targets and counts before and after grouping repeated
