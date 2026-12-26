@@ -6,8 +6,10 @@
 package libyangbackend_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	cambium "github.com/signalbreak-labs/cambium/go/libyangbackend"
@@ -79,6 +81,53 @@ func BenchmarkBackendParseValidateSerialize(b *testing.B) {
 			b.Fatalf("Serialize: %v", err)
 		}
 		tree.Close()
+	}
+}
+
+// BenchmarkConstraintOnEveryEntry validates a constraint on every entry of a
+// list next to a large subtree that the constraint does not use.
+func BenchmarkConstraintOnEveryEntry(bm *testing.B) {
+	const entries, values = 400, 16000
+	for _, bc := range []struct{ name, expr, before, after string }{
+		{"union/state", "count(k | v) = 2", "<st>", "</st>"},
+		{"union/anydata", "count(k | v) = 2", "<any><q>", "</q></any>"},
+		{"ancestors/state", "count(*/ancestor::m:*) = 2", "<st>", "</st>"},
+		{"ancestor/state", "count(v/ancestor::m:*) = 2", "<st>", "</st>"},
+		{"ancestors/siblings", "count(*/ancestor::m:*) = 2", "", ""},
+		{"parent/siblings", "count(. | ..) = 2", "", ""},
+	} {
+		bm.Run(bc.name, func(bm *testing.B) {
+			ctx := constraintContext(bm, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {
+  anydata any;
+  container st {config false; leaf-list x {type string;}}
+  leaf-list x {config false; type string;}
+  list l {key k; must %q; leaf k {type string;} leaf v {type string;}}
+ }
+ container q {leaf-list x {type string;}}
+}`, bc.expr))
+			var doc strings.Builder
+			doc.WriteString(`<p xmlns="urn:m">` + bc.before)
+			for i := range values {
+				fmt.Fprintf(&doc, "<x>%d</x>", i)
+			}
+			doc.WriteString(bc.after)
+			for i := range entries {
+				fmt.Fprintf(&doc, "<l><k>%d</k><v>v</v></l>", i)
+			}
+			doc.WriteString("</p>")
+			tree, err := ctx.Parse(cambium.FormatXML, cambium.ParseMode{Strict: true, ParseOnly: true}, []byte(doc.String()))
+			if err != nil {
+				bm.Fatal(err)
+			}
+			defer tree.Close()
+			for bm.Loop() {
+				if err := tree.Validate(cambium.ValidateMode{}); err != nil {
+					bm.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

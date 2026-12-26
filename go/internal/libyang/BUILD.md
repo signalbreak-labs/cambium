@@ -31,16 +31,20 @@ the parse uses another context. A failed batch may never reach compilation,
 so the frame is restored on every exit from the helper. A checksum on the
 upstream helper body requires review when it changes.
 
-`deferred-when.cmake` also edits `validation.c`, `xpath.c`, `xpath.h` and
-`tree_data.c` in that copy. It resolves conditions once all selected modules
-have added their defaults, hides the nodes a condition controls while evaluating
-it, and keeps earlier diagnostics when a condition cannot be resolved. Parsing
-with validation parses first, then runs standalone validation, so errors for
-duplicate nodes and choices carry no input line number. A checksum on
-each file stops the build if the source changes, so review every edit when
-moving the pin. The yanglint oracle does not have these fixes. It can accept
-data with a false or unresolved `when` that the Go engine rejects, and the
-reverse.
+`deferred-when.cmake` also edits `validation.c`, `xpath.c`, `xpath.h`,
+`tree_data.c`, `parser_lyb.c`, `plugins_types.c`, `plugins_types/leafref.c`
+and `plugins_types/union.c` in that copy. It resolves conditions once all selected
+modules have added their defaults, hides the nodes a condition controls while
+evaluating it, and keeps earlier diagnostics when a condition cannot be
+resolved. Parsing with validation parses first, then runs standalone
+validation, so errors for duplicate nodes and choices carry no input line
+number. The edits also fix memory errors in XPath evaluation, for example when
+sorting nodes or reading metadata, compare metadata by the type of its
+annotation, and reject a value whose annotation has a leafref type, because the
+engine never resolves the target of such a type. A checksum on each file stops
+the build if the source changes, so review every edit when moving the pin. The
+yanglint oracle does not have these fixes. It can accept data with a false or
+unresolved `when` that the Go engine rejects, and the reverse.
 
 The upstream build probes for XXHash. If found, the static engine uses
 the implementation in `xxhash.h` for the selected algorithm so the Go

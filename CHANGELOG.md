@@ -63,6 +63,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- XPath in the native backend no longer crashes the process, hangs or reads
+  invalid memory in several cases. They include `DataTree.Select`, `must` or
+  `when` with an `ancestor`, `preceding` or `preceding-sibling` step, or with
+  nodes inside `anydata`, `string()` of an empty `anydata`, functions applied
+  to the document root, `deref()` of a union with an `instance-identifier`
+  member, and steps, comparisons or `@*` on annotations. Data
+  using an annotation with a `leafref` type is now rejected instead of
+  crashing the parser. Rebuild the native archives and relink with
+  `go build -a` for an in-place upgrade.
+
+- XPath in the native backend reads annotations by their type. Comparing an
+  `identityref` or `instance-identifier` annotation uses the prefixes of the
+  module, `deref()`, `enum-value()` and `bit-is-set()` accept annotations, and
+  `@*` leaves out metadata that the engine keeps for itself. The string value
+  of an `anydata` node no longer contains the rest of the document.
+
+- `deref()` in the native backend returns an empty node set, not an error, if
+  the target does not exist, as RFC 7950 requires. It returns the targets of a
+  `leafref` in document order and finds the target of a `leafref` that is not
+  the first member of a union. It neither returns nor uses nodes that the
+  expression cannot access, such as state data in a constraint on
+  configuration.
+
+- `enum-value()` in the native backend also returns the number of an enum in a
+  union or behind a `leafref`. It returned `NaN`. A text node, as in
+  `deref(x/text())`, no longer counts as the leaf that contains it in
+  `deref()`, `enum-value()` and `bit-is-set()`.
+
+- XPath in the native backend compares the values of two nodes as text, as
+  XPath 1.0 requires, and no longer converts one to the type of the other. A
+  `uint8` with the value `1` is not equal to a string `01` or a `decimal64`
+  `1.0`, but still equal to `'01'` written in the expression. Use `number()`
+  to compare such nodes as numbers.
+
+- Native validation no longer rejects a valid `leafref` to an `identityref` or
+  `instance-identifier` if the module imports another one with a prefix that is
+  the name of the module in the value.
+
 - Native validation now resolves `when` conditions after adding defaults in
   the selected modules and before checking leafrefs. Validation during
   parsing uses the same rules as `DataTree.Validate`, including for LYB.

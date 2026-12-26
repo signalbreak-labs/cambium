@@ -17,6 +17,18 @@ function(replace_once before after)
     string(REPLACE "${before}" "${after}" source "${source}")
     set(source "${source}" PARENT_SCOPE)
 endfunction()
+# Replace everything from one unique line up to, but not including, another.
+function(replace_range first last after)
+    string(FIND "${source}" "${first}" begin)
+    string(FIND "${source}" "${last}" end)
+    if(begin EQUAL -1 OR NOT end GREATER begin)
+        message(FATAL_ERROR "Unexpected libyang source near ${first}")
+    endif()
+    math(EXPR length "${end} - ${begin}")
+    string(SUBSTRING "${source}" ${begin} ${length} before)
+    replace_once("${before}" "${after}")
+    set(source "${source}" PARENT_SCOPE)
+endfunction()
 
 # A parent whose when becomes false can still have pending descendants.
 # Drop the descendants before freeing them, retaining traversal order.
@@ -226,7 +238,7 @@ replace_once([=[
                     ctx_node, ctx_node, tree, NULL, &xp_set, LYXP_SCHEMA | xpath_opts);
 ]=] [=[
             r = cam_xpath_eval(LYD_CTX(node), when->cond, schema->module, LY_VALUE_SCHEMA_RESOLVED, when->prefixes,
-                    ctx_node, ctx_node, tree, NULL, &xp_set, LYXP_SCHEMA | xpath_opts, when);
+                    ctx_node, ctx_node, tree, NULL, &xp_set, LYXP_SCHEMA | xpath_opts, when, NULL);
 ]=])
 file(WRITE "${SOURCE}" "${source}")
 
@@ -240,14 +252,23 @@ endif()
 file(READ "${header}" source)
 replace_once("    enum lyxp_node_type root_type;          /**< Type of root node. */"
              "    const struct lysc_when *when;           /**< Condition being evaluated, if any. */
+    const struct lyd_node *when_node;       /**< Context node of the condition. */
     enum lyxp_node_type root_type;          /**< Type of root node. */")
 set(eval_args [=[const struct ly_ctx *ctx, const struct lyxp_expr *exp, const struct lys_module *cur_mod,
         LY_VALUE_FORMAT format, void *prefix_data, const struct lyd_node *cur_node, const struct lyd_node *ctx_node,
         const struct lyd_node *tree, const struct lyxp_var *vars, struct lyxp_set *set, uint32_t options]=])
 replace_once("LY_ERR lyxp_eval(${eval_args});" "LY_ERR lyxp_eval(${eval_args});
 
+/* Evaluate the expression of a condition, or a part of the expression of another
+ * set, which has access to the same nodes. */
 LY_ERR cam_xpath_eval(${eval_args},
-        const struct lysc_when *when);")
+        const struct lysc_when *when, const struct lyxp_set *caller);
+
+struct lyd_value;
+struct lysc_type_leafref;
+LY_ERR cam_resolve_leafref(const struct lysc_type_leafref *lref, const struct lyd_node *node, struct lyd_value *value,
+        const struct lyd_node *tree, struct ly_set **targets, char **errmsg, const struct lyxp_set *caller,
+        uint32_t options);")
 file(WRITE "${header}" "${source}")
 
 # For //name, the initial child expansion is only a traversal frontier.
@@ -263,28 +284,34 @@ replace_once("    rc = xpath_pi_node(set, LYXP_AXIS_CHILD, options);"
              "    rc = xpath_pi_node(set, LYXP_AXIS_CHILD, options | LYXP_IGNORE_WHEN);")
 replace_once("    new->cur_node = set->cur_node;"
              "    new->cur_node = set->cur_node;
-    new->when = set->when;")
+    new->when = set->when;
+    new->when_node = set->when_node;")
 replace_once("LY_ERR
 lyxp_eval(${eval_args})
 {" "LY_ERR
 lyxp_eval(${eval_args})
 {
-    return cam_xpath_eval(ctx, exp, cur_mod, format, prefix_data, cur_node, ctx_node, tree, vars, set, options, NULL);
+    return cam_xpath_eval(ctx, exp, cur_mod, format, prefix_data, cur_node, ctx_node, tree, vars, set, options, NULL, NULL);
 }
 
 LY_ERR
 cam_xpath_eval(${eval_args},
-        const struct lysc_when *when)
+        const struct lysc_when *when, const struct lyxp_set *caller)
 {")
+replace_once("    set->root_type = lyxp_get_root_type(ctx_node, NULL, options);
+    set_insert_node(set, (struct lyd_node *)ctx_node, 0, ctx_node ? LYXP_NODE_ELEM : set->root_type, 0);"
+             "    set->root_type = caller ? caller->root_type : lyxp_get_root_type(ctx_node, NULL, options);
+    set_insert_node(set, (struct lyd_node *)ctx_node, 0, ctx_node ? LYXP_NODE_ELEM : set->root_type, 0);")
 replace_once("    set->cur_node = cur_node;"
              "    set->cur_node = cur_node;
-    set->when = when;")
+    set->when = caller ? caller->when : when;
+    set->when_node = caller ? caller->when_node : cur_node;")
 replace_once([=[
     LY_CHECK_GOTO(rc = lyxp_eval(set->ctx, val_exp, set->cur_mod, set->format, set->prefix_data, set->cur_node,
             ctx_node, set->tree, NULL, &set2, 0), cleanup);
 ]=] [=[
     LY_CHECK_GOTO(rc = cam_xpath_eval(set->ctx, val_exp, set->cur_mod, set->format, set->prefix_data, set->cur_node,
-            ctx_node, set->tree, NULL, &set2, 0, set->when), cleanup);
+            ctx_node, set->tree, NULL, &set2, 0, NULL, set), cleanup);
 ]=])
 
 # RFC 7950 section 7.21.5 hides every node whose existence depends on the
@@ -337,8 +364,30 @@ cam_when_hides(const struct lyxp_set *set, const struct lyd_node *node)
     if (schema && cam_when_governs(set->when, schema)) {
         return 1;
     }
-    schema = lyd_node_schema(set->cur_node);
-    return schema && (node != set->cur_node) && cam_when_governs(set->when, schema) && cam_contains(set->cur_node, node);
+    schema = lyd_node_schema(set->when_node);
+    return schema && (node != set->when_node) && cam_when_governs(set->when, schema) && cam_contains(set->when_node, node);
+}
+
+/* The value of the first node of an argument, which can be a leaf or metadata.
+ * The document root has no node, and opaque and text nodes have no type. */
+static struct lyd_value *
+cam_first_value(const struct lyxp_set *set, const struct lyxp_set *arg, struct lyd_node_term **leaf)
+{
+    const struct lyxp_set_node *item = arg->val.nodes;
+
+    *leaf = NULL;
+    if (!arg->used) {
+        return NULL;
+    } else if (item->type == LYXP_NODE_META) {
+        struct lyd_value *value = &((struct lyd_meta *)item->node)->value;
+
+        return (value->realtype->basetype == LY_TYPE_UNION) ? &value->subvalue->value : value;
+    } else if ((item->type != LYXP_NODE_ELEM) || !item->node->schema ||
+            !(item->node->schema->nodetype & LYD_NODE_TERM) || cam_when_hides(set, item->node)) {
+        return NULL;
+    }
+    *leaf = (struct lyd_node_term *)item->node;
+    return &(*leaf)->value;
 }
 
 /**
@@ -362,27 +411,113 @@ replace_once([=[
     if (!node) {
         /* fake container */
 ]=])
-# These functions read the stored value without casting it to a string. An
-# opaque node has no schema to say what that value is.
-replace_once("    if (args[0]->used && (args[0]->val.nodes[0].node->schema->nodetype & LYD_NODE_TERM)) {"
-             "    if (args[0]->used && args[0]->val.nodes[0].node->schema && !cam_when_hides(set, args[0]->val.nodes[0].node) &&
-            (args[0]->val.nodes[0].node->schema->nodetype & LYD_NODE_TERM)) {")
+# The value of a union was read as a reference whatever its type, which crashed.
+# Targets were returned in reverse, even if the expression must not see them. A
+# target that does not exist is no error, only a type can require it.
+replace_range([=[
+/**
+ * @brief Executes deref function on specific type and value.]=]
+              [=[
+/**
+ * @brief Execute the YANG 1.1 deref(node-set) function. Returns LYXP_SET_NODE_SET with either]=] [=[
+static LY_ERR
+cam_add_target(struct lyxp_set *set, struct lyd_node *node, uint32_t options)
+{
+    LY_ERR rc = moveto_node_check(node, LYXP_NODE_ELEM, set, NULL, 0, NULL, LYXP_AXIS_DESCENDANT, options);
+
+    if (!rc) {
+        set_insert_node(set, node, 0, LYXP_NODE_ELEM, set->used);
+    }
+    return (rc == LY_EINCOMPLETE) ? rc : LY_SUCCESS;
+}
+
+/* Add the targets of a reference. Of the members of a union, only the first one
+ * that accepts the value counts, and @p found is set for it. */
+static LY_ERR
+cam_deref(struct lyxp_set *set, const struct lyd_node *leaf, const struct lysc_type *type, struct lyd_value *value,
+        uint32_t options, ly_bool *found)
+{
+    LY_ERR rc = LY_SUCCESS;
+    struct ly_set *targets = NULL;
+    struct lyd_node *node;
+    struct lysc_type **types;
+    char *errmsg = NULL;
+    LY_ARRAY_COUNT_TYPE u;
+
+    if (type->basetype == LY_TYPE_UNION) {
+        types = ((const struct lysc_type_union *)type)->types;
+        value = &value->subvalue->value;
+        LY_ARRAY_FOR(types, u) {
+            LY_CHECK_RET(cam_deref(set, leaf, types[u], value, options, found));
+            if (*found) {
+                break;
+            }
+        }
+    } else if (type->basetype == LY_TYPE_LEAFREF) {
+        const struct lysc_type_leafref *lref = (const struct lysc_type_leafref *)type;
+
+        rc = cam_resolve_leafref(lref, leaf, value, set->tree, &targets, &errmsg, set, options & LYXP_IGNORE_WHEN);
+        for (uint32_t i = 0; !rc && targets && (i < targets->count); ++i) {
+            rc = cam_add_target(set, targets->dnodes[i], options);
+        }
+        *found = set->used || (!lref->require_instance && (lref->realtype == value->realtype));
+        ly_set_free(targets, NULL);
+        free(errmsg);
+        rc = (rc == LY_ENOTFOUND) ? LY_SUCCESS : rc;
+    } else if (type == value->realtype) {
+        *found = 1;
+        if ((type->basetype == LY_TYPE_INST) && !ly_path_eval(value->target, set->tree, NULL, &node)) {
+            rc = cam_add_target(set, node, options);
+        }
+    }
+    return rc;
+}
+]=])
+# These functions read the stored value of a leaf without casting it.
+replace_once([=[
+    if (args[0]->used && (args[0]->val.nodes[0].node->schema->nodetype & LYD_NODE_TERM)) {
+        leaf = (struct lyd_node_term *)args[0]->val.nodes[0].node;
+        val = &leaf->value;
+]=] [=[
+    if ((val = cam_first_value(set, args[0], &leaf))) {
+]=])
 replace_once([=[
     lyxp_set_free_content(set);
     if (args[0]->used) {
         leaf = (struct lyd_node_term *)args[0]->val.nodes[0].node;
         sleaf = (struct lysc_node_leaf *)leaf->schema;
-        ret = xpath_deref_type(]=] [=[
+        ret = xpath_deref_type(leaf, sleaf, &leaf->value, sleaf->type, 1, set);
+    }
+]=] [=[
     lyxp_set_free_content(set);
-    if (args[0]->used && args[0]->val.nodes[0].node->schema && !cam_when_hides(set, args[0]->val.nodes[0].node)) {
+    struct lyd_value *val = cam_first_value(set, args[0], &leaf);
+
+    if (val) {
+        /* metadata never has a leafref type */
+        ly_bool found = 0;
+
+        ret = cam_deref(set, (struct lyd_node *)leaf, leaf ? ((struct lysc_node_leaf *)leaf->schema)->type : val->realtype,
+                val, options, &found);
+    }
+]=])
+replace_once([=[
+    if (args[0]->used) {
         leaf = (struct lyd_node_term *)args[0]->val.nodes[0].node;
         sleaf = (struct lysc_node_leaf *)leaf->schema;
-        ret = xpath_deref_type(]=])
+        if ((sleaf->nodetype & (LYS_LEAF | LYS_LEAFLIST)) && (sleaf->type->basetype == LY_TYPE_ENUM)) {
+            set_fill_number(set, leaf->value.enum_item->value);
+]=] [=[
+    struct lyd_value *val = cam_first_value(set, args[0], &leaf);
+
+    if (val) {
+        if (val->realtype->basetype == LY_TYPE_UNION) {
+            val = &val->subvalue->value;
+        }
+        if (val->realtype->basetype == LY_TYPE_ENUM) {
+            set_fill_number(set, val->enum_item->value);
+]=])
 replace_once("            if (!sleaf || !(sleaf->nodetype & LYD_NODE_TERM)) {"
              "            if (!sleaf || !(sleaf->nodetype & LYD_NODE_TERM) || cam_when_hides(set, &leaf->node)) {")
-replace_once("        if ((sleaf->nodetype & (LYS_LEAF | LYS_LEAFLIST)) && (sleaf->type->basetype == LY_TYPE_ENUM)) {"
-             "        if (sleaf && !cam_when_hides(set, &leaf->node) && (sleaf->nodetype & (LYS_LEAF | LYS_LEAFLIST)) &&
-                (sleaf->type->basetype == LY_TYPE_ENUM)) {")
 replace_once("            if (!set->val.nodes[i].node->schema || (set->val.nodes[i].node->schema->nodetype & (LYS_LEAF | LYS_LEAFLIST))) {"
              "            if (!cam_when_hides(set, set->val.nodes[i].node) && (!set->val.nodes[i].node->schema ||
                     (set->val.nodes[i].node->schema->nodetype & (LYS_LEAF | LYS_LEAFLIST)))) {")
@@ -406,7 +541,7 @@ replace_once([=[
         return LY_EINCOMPLETE;
     }
 ]=] [=[
-    if (!(options & LYXP_IGNORE_WHEN) && (node != set->cur_node)) {
+    if (!(options & LYXP_IGNORE_WHEN) && (node != set->when_node)) {
         ly_bool pending = !(node->flags & LYD_WHEN_TRUE) && lysc_has_when(schema);
 
         if (cam_when_hides(set, node)) {
@@ -414,7 +549,7 @@ replace_once([=[
         }
         if ((axis == LYXP_AXIS_DESCENDANT) || (axis == LYXP_AXIS_DESCENDANT_OR_SELF) ||
                 (axis == LYXP_AXIS_FOLLOWING) || (axis == LYXP_AXIS_PRECEDING)) {
-            for (const struct lyd_node *p = node->parent; p && !cam_contains(p, set->cur_node); p = p->parent) {
+            for (const struct lyd_node *p = node->parent; p && !cam_contains(p, set->when_node); p = p->parent) {
                 if (!p->schema) {
                     continue;
                 }
@@ -440,11 +575,11 @@ replace_once([=[
             goto cleanup;
         }
 ]=] [=[
-        if (!(options & LYXP_IGNORE_WHEN) && sub && (inst || (sub != set->cur_node))) {
+        if (!(options & LYXP_IGNORE_WHEN) && sub && (inst || (sub != set->when_node))) {
             if (cam_when_hides(set, sub)) {
                 continue;
             }
-            if ((sub != set->cur_node) && sub->schema && lysc_has_when(sub->schema) && !(sub->flags & LYD_WHEN_TRUE)) {
+            if ((sub != set->when_node) && sub->schema && lysc_has_when(sub->schema) && !(sub->flags & LYD_WHEN_TRUE)) {
                 ret = LY_EINCOMPLETE;
                 goto cleanup;
             }
@@ -462,7 +597,599 @@ replace_once([=[
             } else if (rc == LY_EINVAL) {
                 goto skip_children;
 ]=])
+
+# Sorting a set numbers its nodes with a walk that starts at the previous one.
+# Starting over reused the walk's old state, which crashed when the last
+# top-level node had no children, and never ended for a node inside anydata.
+# Only the order of the numbers matters, so state nodes are counted as well.
+replace_once("static LY_ERR moveto_op_comp(struct lyxp_set *set1, struct lyxp_set *set2, const char *op, ly_bool *result);"
+             "static LY_ERR moveto_op_comp(struct lyxp_set *set1, struct lyxp_set *set2, const char *op, ly_bool *result);
+static const struct lyd_node *moveto_axis_node_next_dfs_forward(const struct lyd_node *iter, const struct lyd_node *stop);
+static LY_ERR moveto_node_check(const struct lyd_node *node, enum lyxp_node_type node_type, const struct lyxp_set *set,
+        const char *node_name, uint32_t node_name_len, const struct lys_module *moveto_mod, enum lyxp_axis axis,
+        uint32_t options);")
+replace_range("    const struct lyd_node *elem = NULL, *top_sibling;"
+              "    /* remember the last found node for next time */" [=[
+    const struct lyd_node *elem = *prev ? *prev : root;
+    uint32_t pos = *prev ? *prev_pos : 1;
+
+    assert(!root->prev->next);
+
+    if ((node_type == LYXP_NODE_ROOT) || (node_type == LYXP_NODE_ROOT_CONFIG)) {
+        return 0;
+    }
+
+    while (elem && (elem != node)) {
+        elem = moveto_axis_node_next_dfs_forward(elem, NULL);
+        ++pos;
+    }
+
+    if (!elem) {
+        if (!*prev) {
+            /* we went from root and failed to find it, cannot be */
+            LOGINT(LYD_CTX(node));
+            return 0;
+        }
+
+        /* the node is before the previous one, start the search again from the beginning */
+        *prev = NULL;
+        return get_node_pos(node, node_type, root, root_type, prev, prev_pos);
+    }
+
+]=])
+
+# The general sort compares every pair of nodes when a set is far from sorted,
+# and numbers them from the start of the data. Constraints on every entry of a
+# list repeat that. Start at the closest node that contains all of them, and walk
+# only the children of nodes that contain some. The result of a single context
+# node only needs its reverse axes turned around.
+replace_once([=[
+/**
+ * @brief Get the first node on an axis for a context node.
+]=] [=[
+static const struct lyd_node *
+cam_axis_elem(const struct lyd_node *node, enum lyxp_node_type node_type)
+{
+    return (node_type == LYXP_NODE_META) ? ((struct lyd_meta *)node)->parent : node;
+}
+
+/* Put a set in document order. */
+static void
+cam_set_order(struct lyxp_set *set)
+{
+    const struct lyd_node *elem, *first = NULL, *top = NULL;
+    const struct lyd_meta *meta;
+    struct lyxp_set_node *nodes;
+    struct lyxp_set parents;
+    uint32_t i, depth, deepest = 0, used = 0;
+    ly_bool other = 0;
+
+    if (set->used < 2) {
+        return;
+    }
+    nodes = calloc(set->size, sizeof *nodes);
+    if (!nodes) {
+        set_sort(set);
+        return;
+    }
+
+#define CAM_ORDER_NODE(NODE, TYPE) \
+    if (set_dup_node_check(set, (struct lyd_node *)(NODE), TYPE, -1)) { \
+        nodes[used].node = (struct lyd_node *)(NODE); \
+        nodes[used++].type = TYPE; \
+    }
+
+    CAM_ORDER_NODE(NULL, set->root_type);
+
+    /* a node and its ancestors are in order without looking at their siblings */
+    for (i = 0; i < set->used; ++i) {
+        depth = 0;
+        for (elem = cam_axis_elem(set->val.nodes[i].node, set->val.nodes[i].type); elem; elem = elem->parent) {
+            ++depth;
+        }
+        if (depth > deepest) {
+            deepest = depth;
+            first = set->val.nodes[i].node;
+            other = (set->val.nodes[i].type != LYXP_NODE_ELEM);
+        }
+    }
+    if (!other && (set->used <= deepest + used)) {
+        i = set->used;
+        for (elem = first; elem; elem = elem->parent) {
+            if (set_dup_node_check(set, elem, LYXP_NODE_ELEM, -1)) {
+                nodes[--i].node = (struct lyd_node *)elem;
+                nodes[i].type = LYXP_NODE_ELEM;
+            }
+        }
+        if (i == used) {
+            free(set->val.nodes);
+            set->val.nodes = nodes;
+            return;
+        }
+    }
+    first = NULL;
+    other = 0;
+
+    /* the closest node that contains all of them */
+    for (i = 0; i < set->used; ++i) {
+        elem = cam_axis_elem(set->val.nodes[i].node, set->val.nodes[i].type);
+        if (!elem) {
+            continue;
+        }
+        other |= (set->val.nodes[i].type != LYXP_NODE_ELEM);
+        if (!first) {
+            first = elem;
+            top = elem->parent;
+        }
+        while (top && !cam_contains(top, elem->parent)) {
+            top = top->parent;
+        }
+    }
+
+    /* the nodes below it that contain some of them */
+    set_init(&parents, set);
+    for (i = 0; i < set->used; ++i) {
+        elem = cam_axis_elem(set->val.nodes[i].node, set->val.nodes[i].type);
+        for (elem = elem ? elem->parent : NULL; elem && (elem != top); elem = elem->parent) {
+            if (set_dup_node_check(&parents, elem, LYXP_NODE_ELEM, -1)) {
+                break;
+            }
+            set_insert_node(&parents, elem, 0, LYXP_NODE_ELEM, parents.used);
+        }
+    }
+
+    if (top) {
+        elem = lyd_child_any(top);
+    } else {
+        for (elem = first; elem->parent; elem = elem->parent) {}
+        for ( ; elem->prev->next; elem = elem->prev) {}
+    }
+    while (elem && (used < set->used)) {
+        CAM_ORDER_NODE(elem, LYXP_NODE_ELEM);
+        if (other) {
+            LY_LIST_FOR(elem->meta, meta) {
+                CAM_ORDER_NODE(meta, LYXP_NODE_META);
+            }
+            CAM_ORDER_NODE(elem, LYXP_NODE_TEXT);
+        }
+        if (set_dup_node_check(&parents, elem, LYXP_NODE_ELEM, -1)) {
+            elem = lyd_child_any(elem);
+            continue;
+        }
+        while (elem && !elem->next) {
+            elem = (elem->parent == top) ? NULL : elem->parent;
+        }
+        elem = elem ? elem->next : NULL;
+    }
+#undef CAM_ORDER_NODE
+    lyxp_set_free_content(&parents);
+
+    if (used < set->used) {
+        free(nodes);
+        set_sort(set);
+        return;
+    }
+    free(set->val.nodes);
+    set->val.nodes = nodes;
+}
+
+/**
+ * @brief Get the first node on an axis for a context node.
+]=])
+replace_range([=[
+/**
+ * @brief Merge 2 sorted sets into one.]=]
+              [=[
+LY_ERR
+lyxp_check_token(const struct ly_ctx *ctx, const struct lyxp_expr *exp, uint32_t tok_idx, enum lyxp_token want_tok)
+]=] "")
+replace_once([=[
+    LY_ERR rc;
+
+    if ((set1->type != LYXP_SET_NODE_SET) || (set2->type != LYXP_SET_NODE_SET)) {
+        LOGVAL_DXPATH(set1, LY_VCODE_XP_INOP_2, "union", print_set_type(set1), print_set_type(set2));
+]=] [=[
+    uint32_t i;
+
+    if ((set1->type != LYXP_SET_NODE_SET) || (set2->type != LYXP_SET_NODE_SET)) {
+        LOGVAL_DXPATH(set1, LY_VCODE_XP_INOP_2, "union", print_set_type(set1), print_set_type(set2));
+]=])
+replace_once([=[
+    rc = set_sorted_merge(set1, set2);
+    LY_CHECK_RET(rc);
+]=] [=[
+    for (i = 0; i < set2->used; ++i) {
+        const struct lyxp_set_node *item = &set2->val.nodes[i];
+
+        if (!set_dup_node_check(set1, item->node, item->type, -1)) {
+            set_insert_node(set1, item->node, 0, item->type, set1->used);
+        }
+    }
+    lyxp_set_free_content(set2);
+    cam_set_order(set1);
+]=])
+replace_once([=[
+    /* move result to the set */
+    lyxp_set_free_content(set);
+    *set = result;
+    result.type = LYXP_SET_NUMBER;
+
+    /* sort the final set if the document order could have been broken */
+    if (set->non_child_axis) {
+        set_sort(set);
+    } else {
+        assert(!set_sort(set));
+    }
+]=] [=[
+    /* move result to the set */
+    ly_bool single = (set->used == 1);
+    lyxp_set_free_content(set);
+    *set = result;
+    result.type = LYXP_SET_NUMBER;
+
+    /* sort the final set if the document order could have been broken */
+    if (set->non_child_axis && !single) {
+        cam_set_order(set);
+    } else if ((axis == LYXP_AXIS_ANCESTOR) || (axis == LYXP_AXIS_ANCESTOR_OR_SELF) ||
+            (axis == LYXP_AXIS_PRECEDING) || (axis == LYXP_AXIS_PRECEDING_SIBLING)) {
+        for (i = 0; i < set->used / 2; ++i) {
+            struct lyxp_set_node item = set->val.nodes[i];
+
+            set->val.nodes[i] = set->val.nodes[set->used - 1 - i];
+            set->val.nodes[set->used - 1 - i] = item;
+        }
+    }
+    assert(!set_sort(set));
+]=])
+
+# The string of anydata had the whole document in it, and anydata without
+# content crashed.
+replace_range("            any = (struct lyd_node_any *)node;"
+              "                rc = cast_string_realloc(set->ctx, indent * 2 + strlen(line) + 1, str, used, size);" [=[
+            rc = lyd_any_value_str(node, LYD_XML, &buf);
+            LY_CHECK_ERR_RET(rc, free(buf), rc);
+
+            for (line = buf ? strtok_r(buf, "\n", &ptr) : NULL; line; line = strtok_r(NULL, "\n", &ptr)) {
+]=])
+replace_once([=[            } while ((line = strtok_r(NULL, "\n", &ptr)));]=] "            }")
+replace_once([=[
+    struct lyd_node_any *any;
+    LY_ERR rc;
+
+    if ((set->root_type == LYXP_NODE_ROOT_CONFIG)]=] [=[
+    LY_ERR rc;
+
+    if ((set->root_type == LYXP_NODE_ROOT_CONFIG)]=])
+
+# Summing stops at a node without a string value. Free the item first.
+replace_once([=[
+        rc = cast_node_set_to_string(&set_item, &str);
+        LY_CHECK_RET(rc);
+]=] [=[
+        rc = cast_node_set_to_string(&set_item, &str);
+        LY_CHECK_ERR_RET(rc, free(set_item.val.nodes), rc);
+]=])
+
+# The document root has no schema node.
+replace_once([=[
+                    sleaf = (struct lysc_node_leaf *)args[0]->val.scnodes[i].scnode;
+]=] [=[
+                    sleaf = (struct lysc_node_leaf *)args[0]->val.scnodes[i].scnode;
+                    if (!sleaf) {
+                        continue;
+                    }
+]=])
+
+# The warning about a missing schema node names its parent, which is an item
+# of the set. Adding nodes can move the set, so keep a copy of the item.
+replace_once("            const struct lyxp_set_scnode *scparent = NULL;"
+             "            const struct lyxp_set_scnode *scparent = NULL;
+            struct lyxp_set_scnode parent_item;")
+replace_once("                        scparent = &set->val.scnodes[i];"
+             "                        parent_item = set->val.scnodes[i];
+                        scparent = &parent_item;")
+
+# A set stores metadata in place of a node, but it has no children, and the
+# schema node that converts the other operand is that of its annotation.
+replace_once([=[
+            next = lyd_child_any(node);
+]=] [=[
+            next = (node_type == LYXP_NODE_META) ? NULL : lyd_child_any(node);
+]=])
+replace_once([=[
+        for (i = 0; i < set->used; ++i) {
+            if (moveto_mod && (set->val.nodes[i].type == LYXP_NODE_ELEM) &&
+]=] [=[
+        for (i = 0; i < set->used; ++i) {
+            if (set->val.nodes[i].type == LYXP_NODE_META) {
+                continue;
+            }
+            if (moveto_mod && (set->val.nodes[i].type == LYXP_NODE_ELEM) &&
+]=])
+replace_once([=[
+    siblings = set->val.nodes[0].node ? lyd_child_any(set->val.nodes[0].node) : set->tree;
+]=] [=[
+    if (set->val.nodes[0].type == LYXP_NODE_META) {
+        /* has no children, use the general search */
+        rc = LY_ENOT;
+        goto cleanup;
+    }
+    siblings = set->val.nodes[0].node ? lyd_child_any(set->val.nodes[0].node) : set->tree;
+]=])
+replace_once([=[
+/**
+ * @brief Set content canonization for comparisons.
+]=] [=[
+static LY_ERR
+cam_canonize_meta(const struct lyd_meta *meta, const struct lyxp_set *set, const char **canon)
+{
+    const struct ly_ctx *ctx = meta->annotation->module->ctx;
+    const struct lysc_type *type;
+    struct lyplg_type *type_plg;
+    struct lyd_value value = {0};
+    struct ly_err_item *err = NULL;
+    const char *str;
+    LY_ERR rc;
+
+    LY_CHECK_RET(lyplg_ext_get_storage(meta->annotation, LY_STMT_TYPE, sizeof type, (const void **)&type));
+    type_plg = LYSC_GET_TYPE_PLG(type->plugin_ref);
+    rc = type_plg->store(ctx, type, set->val.str, strlen(set->val.str) * 8, 0, set->format, set->prefix_data,
+            LYD_HINT_DATA, meta->parent->schema, &value, NULL, &err);
+    ly_err_free(err);
+    if (rc && (rc != LY_EINCOMPLETE)) {
+        return rc;
+    }
+
+    str = LYSC_GET_TYPE_PLG(value.realtype->plugin_ref)->print(ctx, &value, LY_VALUE_CANON, NULL, NULL, NULL);
+    rc = str ? lydict_dup(set->ctx, str, canon) : LY_EMEM;
+    type_plg->free(ctx, &value);
+    return rc;
+}
+
+/**
+ * @brief Set content canonization for comparisons.
+]=])
+replace_once([=[
+    r = lyd_value_validate3(xp_node->node->schema, set->val.str, strlen(set->val.str), set->format, set->prefix_data,
+            LYD_HINT_DATA, NULL, 0, NULL, &canon);
+]=] [=[
+    if (xp_node->type == LYXP_NODE_META) {
+        r = cam_canonize_meta((struct lyd_meta *)xp_node->node, set, &canon);
+    } else {
+        r = lyd_value_validate3(xp_node->node->schema, set->val.str, strlen(set->val.str), set->format, set->prefix_data,
+                LYD_HINT_DATA, NULL, 0, NULL, &canon);
+    }
+]=])
+# Conversion changed the other operand for all the nodes that follow. Only text
+# in the expression needs it, the text of another node is compared as it is.
+replace_once([=[
+    struct lyxp_set tmp1 = {0};
+    LY_ERR rc = LY_SUCCESS;
+
+    assert(set1->type == LYXP_SET_NODE_SET);
+]=] [=[
+    struct lyxp_set tmp1 = {0}, tmp2 = {0};
+    LY_ERR rc = LY_SUCCESS;
+
+    assert(set1->type == LYXP_SET_NODE_SET);
+]=])
+replace_once([=[
+    /* canonize set2 */
+    LY_CHECK_GOTO(rc = set_comp_canonize(set2, &set1->val.nodes[idx1]), cleanup);
+]=] [=[
+    if (set2->type == LYXP_SET_NODE_SET) {
+        tmp1.format = LY_VALUE_CANON;
+        tmp1.prefix_data = NULL;
+    }
+
+    /* canonize a copy of set2 */
+    if ((set2->type == LYXP_SET_STRING) && (set2->format != LY_VALUE_CANON)) {
+        set_fill_set(&tmp2, set2);
+        LY_CHECK_ERR_GOTO(!tmp2.val.str, LOGMEM(set1->ctx); rc = LY_EMEM, cleanup);
+        LY_CHECK_GOTO(rc = set_comp_canonize(&tmp2, &set1->val.nodes[idx1]), cleanup);
+        set2 = &tmp2;
+    }
+]=])
+replace_once([=[
+cleanup:
+    lyxp_set_free_content(&tmp1);
+    return rc;
+]=] [=[
+cleanup:
+    lyxp_set_free_content(&tmp1);
+    lyxp_set_free_content(&tmp2);
+    return rc;
+]=])
+
+# Metadata replaced its element inside the set, which put the matches of a node
+# in the wrong place and left the hash table of the set with other nodes in it.
+# Collect the matches in a new set. Text nodes only change their type.
+replace_once([=[
+/**
+ * @brief Move context @p set to an attribute. Result is LYXP_SET_NODE_SET.
+]=] [=[
+static LY_ERR
+cam_set_meta(struct lyxp_set *set, const struct lys_module *mod, const char *ncname, uint32_t ncname_len)
+{
+    struct lyxp_set result;
+    struct lyd_meta *sub;
+    uint32_t i;
+
+    set_init(&result, set);
+    for (i = 0; i < set->used; ++i) {
+        if (set->val.nodes[i].type != LYXP_NODE_ELEM) {
+            continue;
+        }
+        LY_LIST_FOR(set->val.nodes[i].node->meta, sub) {
+            /* the first instance of a sorted list has metadata that is never printed */
+            if (!lyd_meta_is_internal(sub) && (!mod || (sub->annotation->module == mod)) &&
+                    (!ncname || !ly_strncmp(sub->name, ncname, ncname_len))) {
+                set_insert_node(&result, (struct lyd_node *)sub, set->val.nodes[i].pos, LYXP_NODE_META, result.used);
+            }
+        }
+    }
+    lyxp_set_free_content(set);
+    *set = result;
+
+    return LY_SUCCESS;
+}
+
+/**
+ * @brief Move context @p set to an attribute. Result is LYXP_SET_NODE_SET.
+]=])
+replace_range([=[
+    for (uint32_t i = 0; i < set->used; ) {
+        ly_bool replaced = 0;
+
+        /* only attributes of an elem (not dummy)]=]
+              [=[
+/**
+ * @brief Move context @p set1 to union with @p set2.]=] [=[
+
+    return cam_set_meta(set, mod, ncname, ncname_len);
+}
+]=])
+replace_range([=[
+    for (uint32_t i = 0; i < set->used; ) {
+        ly_bool replaced = 0;
+]=]
+              [=[
+/**
+ * @brief Move context @p set1 single item to the result of a comparison.]=] [=[
+
+    return cam_set_meta(set, mod, ncname, ncname_len);
+}
+]=])
+replace_once([=[
+{
+    struct lyd_meta *sub;
+
+    if (options & LYXP_SKIP_EXPR) {
+]=] [=[
+{
+    if (options & LYXP_SKIP_EXPR) {
+]=])
+replace_range([=[
+/**
+ * @brief Remove a node from a set. Removing last node changes
+]=]
+              [=[
+/**
+ * @brief Remove a node from a set by setting its type to LYXP_NODE_NONE.
+]=] "")
+replace_once([=[
+    struct lyd_meta *sub;
+    struct lyxp_set *set_all_desc = NULL;
+]=] [=[
+    struct lyxp_set *set_all_desc = NULL;
+]=])
+replace_once([=[
+                set->val.nodes[i].type = LYXP_NODE_TEXT;
+]=] [=[
+                set_remove_node_hash(set, set->val.nodes[i].node, LYXP_NODE_ELEM);
+                set->val.nodes[i].type = LYXP_NODE_TEXT;
+                set_insert_node_hash(set, set->val.nodes[i].node, LYXP_NODE_TEXT);
+]=])
+replace_once([=[
+    if (set->val.nodes[idx].type == LYXP_NODE_ELEM) {
+        set_remove_node_hash(set, set->val.nodes[idx].node, set->val.nodes[idx].type);
+    }
+]=] [=[
+    set_remove_node_hash(set, set->val.nodes[idx].node, set->val.nodes[idx].type);
+]=])
 file(WRITE "${xpath}" "${source}")
+
+# A leafref is resolved by an expression with its value in it, which has the
+# names of modules. If the schema uses such a name as the prefix of another
+# module, find the targets without the value, then compare the values. A leafref
+# followed by "deref" has access to the same nodes as the rest of the expression.
+set(plugins "${directory}/plugins_types.c")
+file(SHA256 "${plugins}" digest)
+if(NOT digest STREQUAL "7e0c6bea996c9e5f1533b4f49496a134828ba1e34f5c5596a895ef01678a3708")
+    message(FATAL_ERROR "Review the libyang leafref resolution workaround for this version")
+endif()
+file(READ "${plugins}" source)
+replace_once([=[
+LIBYANG_API_DEF LY_ERR
+lyplg_type_resolve_leafref(const struct lysc_type_leafref *lref, const struct lyd_node *node, struct lyd_value *value,
+        const struct lyd_node *tree, struct ly_set **targets, char **errmsg)
+{
+]=] [=[
+/* Whether text has the name of a module that is the prefix of another one. */
+static ly_bool
+cam_foreign_prefix(const struct ly_ctx *ctx, const char *str, LY_VALUE_FORMAT format, void *prefix_data)
+{
+    const struct lys_module *mod;
+    const char *start, *end;
+
+    for (end = strchr(str, ':'); end; end = strchr(end + 1, ':')) {
+        for (start = end; (start > str) && (isalnum((unsigned char)start[-1]) || strchr("_-.", start[-1])); --start) {}
+        mod = (start < end) ? ly_resolve_prefix(ctx, start, end - start, format, prefix_data) : NULL;
+        if (mod && ly_strncmp(mod->name, start, end - start)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+LIBYANG_API_DEF LY_ERR
+lyplg_type_resolve_leafref(const struct lysc_type_leafref *lref, const struct lyd_node *node, struct lyd_value *value,
+        const struct lyd_node *tree, struct ly_set **targets, char **errmsg)
+{
+    return cam_resolve_leafref(lref, node, value, tree, targets, errmsg, NULL, LYXP_IGNORE_WHEN);
+}
+
+LY_ERR
+cam_resolve_leafref(const struct lysc_type_leafref *lref, const struct lyd_node *node, struct lyd_value *value,
+        const struct lyd_node *tree, struct ly_set **targets, char **errmsg, const struct lyxp_set *caller,
+        uint32_t options)
+{
+]=])
+replace_once([=[
+    if (!strchr(val_str, '\"') || !strchr(val_str, '\'')) {
+]=] [=[
+    if ((!strchr(val_str, '\"') || !strchr(val_str, '\'')) &&
+            !cam_foreign_prefix(LYD_CTX(node), val_str, LY_VALUE_SCHEMA_RESOLVED, lref->prefixes)) {
+]=])
+replace_once([=[
+    rc = lyxp_eval(LYD_CTX(node), target_path ? target_path : lref->path, node->schema->module,
+            LY_VALUE_SCHEMA_RESOLVED, lref->prefixes, node, node, tree, NULL, &set, LYXP_IGNORE_WHEN);
+]=] [=[
+    rc = cam_xpath_eval(LYD_CTX(node), target_path ? target_path : lref->path, node->schema->module,
+            LY_VALUE_SCHEMA_RESOLVED, lref->prefixes, node, node, tree, NULL, &set, options, NULL, caller);
+]=])
+file(WRITE "${plugins}" "${source}")
+
+# The compiler resolves the target of a leafref only for schema nodes. An
+# annotation keeps a type without a target, and storing a value crashed.
+set(leafref "${directory}/plugins_types/leafref.c")
+file(SHA256 "${leafref}" digest)
+if(NOT digest STREQUAL "16418aac4544f81dbc9ac129c1c348956b91f83b429d6a0c4afba6826265ddd5")
+    message(FATAL_ERROR "Review the libyang leafref annotation workaround for this version")
+endif()
+file(READ "${leafref}" source)
+replace_once([=[
+    assert(type_lr->realtype);
+]=] [=[
+    if (!type_lr->realtype) {
+        if (options & LYPLG_TYPE_STORE_DYNAMIC) {
+            free((void *)value);
+        }
+        return ly_err_new(err, LY_EVALID, LYVE_DATA, NULL, NULL, "An annotation with a leafref type is not supported.");
+    }
+]=])
+file(WRITE "${leafref}" "${source}")
+
+# A union reports every failed leafref as a missing target.
+set(union "${directory}/plugins_types/union.c")
+file(SHA256 "${union}" digest)
+if(NOT digest STREQUAL "f425777693f79db5fcfdc588150f5f209a8b32a480238e46cff36ae1605b9535")
+    message(FATAL_ERROR "Review the libyang union annotation workaround for this version")
+endif()
+file(READ "${union}" source)
+replace_once("    if (!err || (type->basetype != LY_TYPE_LEAFREF)) {"
+             "    if (!err || (type->basetype != LY_TYPE_LEAFREF) || !((const struct lysc_type_leafref *)type)->realtype) {")
+file(WRITE "${union}" "${source}")
 
 # The parsers check nested nodes and queue conditions as they go, which loses
 # conditions from LYB and can leave the queue pointing at replaced defaults.
@@ -495,3 +1222,26 @@ replace_once([=[
         LY_CHECK_ERR_GOTO(r, rc = r, cleanup);
 ]=])
 file(WRITE "${parser}" "${source}")
+
+# The size of a leafref value in LYB comes from its target. Without one, the
+# value of an annotation cannot be read, not even to skip it.
+set(lyb "${directory}/parser_lyb.c")
+file(SHA256 "${lyb}" digest)
+if(NOT digest STREQUAL "8c114ab8fdf7a2e548dcda9694e87026965b536daa878a5c1696c7def2be24e9")
+    message(FATAL_ERROR "Review the libyang LYB leafref annotation workaround for this version")
+endif()
+file(READ "${lyb}" source)
+replace_once([=[
+        /* meta value */
+        rc = lyb_read_value(ant_type, &value, &value_size_bits, lybctx->parse_ctx);
+]=] [=[
+        if ((ant_type->basetype == LY_TYPE_LEAFREF) && !((const struct lysc_type_leafref *)ant_type)->realtype) {
+            LOGVAL(lybctx->parse_ctx->ctx, NULL, LYVE_DATA, "An annotation with a leafref type is not supported.");
+            rc = LY_EVALID;
+            goto cleanup;
+        }
+
+        /* meta value */
+        rc = lyb_read_value(ant_type, &value, &value_size_bits, lybctx->parse_ctx);
+]=])
+file(WRITE "${lyb}" "${source}")

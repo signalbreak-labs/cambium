@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 signalbreak-labs
+
+//go:build cgo
+
+package libyangbackend_test
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	b "github.com/signalbreak-labs/cambium/go/libyangbackend"
+)
+
+// Most kinds of nodes that an XPath function can receive. The last top-level
+// node has no children, and "any" holds a node that is also in the schema.
+const (
+	xpathModel = `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ import ietf-yang-metadata {prefix md;}
+ md:annotation note {type string;}
+ md:annotation num {type uint8;}
+ md:annotation id {type identityref {base base;}}
+ md:annotation at {type instance-identifier;}
+ md:annotation either {type union {type uint8; type string;}}
+ identity base; identity one {base base;}
+ container p {
+  container v {leaf w {type string;} leaf x {type string;}}
+  anydata empty; anydata any; anydata bare;
+  leaf z {type string; %s %q;}
+ }
+ container q {leaf x {type string;}}
+ leaf x {type string;}
+}`
+	xpathLast = `<x xmlns="urn:m">x4</x>`
+	xpathDoc  = `<p xmlns="urn:m" xmlns:m="urn:m"><v><w>w1</w>` +
+		`<x m:note="n" m:num="7" m:id="m:one" m:at="/m:q/m:x" m:either="8">x1</x></v>` +
+		`<empty/><any><q><x>x2</x></q></any><bare><q/></bare><z>z1</z></p><q xmlns="urn:m"><x>x3</x></q>` + xpathLast
+)
+
+func checkSelect(t *testing.T, tree *b.DataTree, expr string, want []string) {
+	t.Helper()
+	set, err := tree.Select(expr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, n := range set.Iter() {
+		path, err := n.Path()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, path)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// A set that is not in document order used to be sorted with a search that
+// started over. That crashed when the last top-level node had no children, and
+// never ended for a node inside anydata when it had some.
+func TestSelectSortsNodes(t *testing.T) {
+	ctx := constraintContext(t, "m", fmt.Sprintf(xpathModel, "must", "true()"))
+	const v, inAny = "/m:p/v", "/m:p/any/q"
+	below := []string{v, v + "/w", v + "/x", "/m:p/empty", "/m:p/any", inAny, inAny + "/x", "/m:p/bare", "/m:p/bare/q", "/m:p/z"}
+	for name, doc := range map[string]string{"leaf last": xpathDoc, "container last": strings.TrimSuffix(xpathDoc, xpathLast)} {
+		t.Run(name, func(t *testing.T) {
+			tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tree.Close()
+			for _, tc := range []struct {
+				expr string
+				want []string
+			}{
+				{"/m:p/m:v/m:x/ancestor-or-self::*", []string{"/m:p", v, v + "/x"}},
+				{"/m:p/m:z/preceding-sibling::*", []string{v, "/m:p/empty", "/m:p/any", "/m:p/bare"}},
+				{"/m:q | /m:p/m:v/m:w", []string{v + "/w", "/m:q"}},
+				{"//m:x/..", []string{v, inAny, "/m:q"}},
+				{"/m:p/m:any//m:x/ancestor::*", []string{"/m:p", "/m:p/any", inAny}},
+				{"/m:q/m:x | /m:p/m:any/m:q/m:x", []string{inAny + "/x", "/m:q/x"}},
+				{"/m:p/m:any/m:q/m:x | /m:p/m:v/m:w", []string{v + "/w", inAny + "/x"}},
+				{"/m:p/descendant-or-self::*/*", below},
+				{"/m:p/descendant-or-self::*/* | /m:p/m:v/m:w", below},
+				{"(/m:p/descendant-or-self::*/*)[2]", below[1:2]},
+				{"/m:p/m:v/m:x/ancestor::m:*/*", append(slices.Clone(below[:5]), "/m:p/bare", "/m:p/z")},
+			} {
+				t.Run(tc.expr, func(t *testing.T) { checkSelect(t, tree, tc.expr, tc.want) })
+			}
+		})
+	}
+}
+
+// A node-set argument can hold the document root, an annotation, a text node,
+// or anydata without content. Some of them have no schema node or no value.
+func TestConstraintOnNodeKinds(t *testing.T) {
+	const at = "../m:v/m:x/@m:"
+	for _, tc := range []struct {
+		expr  string
+		valid bool
+	}{
+		{"string(../m:empty) = ''", true},
+		{"string-length(../m:bare) < 20 and contains(../m:any, 'x2')", true},
+		{"count(deref(../m:v/m:x/text())) = 0", true},
+		{"contains(../m:any, 'x2')", true},
+		{"contains(../m:any, 'x4')", false},
+		{"contains(../m:bare, 'x2')", false},
+		{"contains(.., 'x1')", true},
+		{"../m:v/m:x/text() = 'x1'", true},
+		{"count(../m:v/m:x/text()/..) = 1", true},
+		{"preceding::m:w = 'w1'", true},
+		{"deref(/)", false},
+		{"deref(../m:v)", false},
+		{"deref(../m:any)", false},
+		{"deref(" + at + "at) = 'x3'", true},
+		{"enum-value(/) = 1", false},
+		{"enum-value(" + at + "num) = 7", false},
+		{"bit-is-set(/, 'a')", false},
+		{"bit-is-set(" + at + "num, 'a')", false},
+		{"sum(/) = 1", false},
+		{"count(../m:v/m:x/@*) = 5", true},
+		{"count(//@*) = 5", true},
+		{"count(//@m:note) = 1", true},
+		{"count((../m:v | ../m:v/m:x)/@*) = 5", true},
+		{"count((../m:v/m:x | ../m:z)/@*) = 5", true},
+		{"(../m:v/m:x/@*)[2] = 7", true},
+		{"string(((../m:v/m:x | ../m:z)/@*)[2]) = '7'", true},
+		{"local-name(((../m:v/m:x | ../m:z)/@*)[last()]) = 'either'", true},
+		{"count((../m:v/m:x | ../m:z)/@* | ../m:z) = 6", true},
+		{"count(//@* | //m:x) = 9", true},
+		{at + "num = 7", true},
+		{at + "num = '7'", true},
+		{at + "num = '8'", false},
+		{at + "id = 'm:one'", true},
+		{at + "at = '/m:q/m:x'", true},
+		{at + "either = '8'", true},
+		{at + "either = " + at + "num", false},
+		{at + "num/m:x", false},
+		{at + "num//m:x", false},
+		// Loading warns that nothing matches, and names the parent.
+		{"../m:v//ancestor::m:none", false},
+		{"count((" + at + "num | ..)/m:v) = 1", true},
+	} {
+		for _, stmt := range []string{"must", "when"} {
+			t.Run(stmt+" "+tc.expr, func(t *testing.T) { checkConstraint(t, stmt, tc.expr, tc.valid) })
+		}
+	}
+}
+
+func checkConstraint(t *testing.T, stmt, expr string, valid bool) {
+	t.Helper()
+	ctx := constraintContext(t, "m", fmt.Sprintf(xpathModel, stmt, expr))
+	parsed, parseErr := ctx.ParseWithValidation(b.FormatXML, b.ParseMode{Strict: true}, b.ValidateMode{}, []byte(xpathDoc))
+	if parsed != nil {
+		parsed.Close()
+	}
+	tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true, ParseOnly: true}, []byte(xpathDoc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	code := b.ValidationMust
+	if stmt == "when" {
+		code = b.ValidationWhen
+	}
+	for op, err := range map[string]error{"parse": parseErr, "validate": tree.Validate(b.ValidateMode{})} {
+		if valid {
+			if err != nil {
+				t.Errorf("%s: %v", op, err)
+			}
+			continue
+		}
+		var ve *b.ValidationErrors
+		if !errors.As(err, &ve) {
+			t.Errorf("%s: want a failed %s, got %v", op, stmt, err)
+		} else if d, ok := ve.Primary(); !ok || d.ValidationCode != code {
+			t.Errorf("%s: wrong error: %+v", op, ve.Diagnostics())
+		}
+	}
+}
+
+// Values of annotations follow the same rules as values of leaves. The YANG
+// prefix, the XML prefix and the module name are all different here, and
+// another module has the name of this one as its prefix.
+func TestConstraintOnTypedAnnotation(t *testing.T) {
+	const (
+		other = `module other {yang-version 1.1; namespace "urn:other"; prefix o; identity red;}`
+		model = `module model {
+ yang-version 1.1; namespace "urn:model"; prefix t;
+ import ietf-yang-metadata {prefix md;}
+ import other {prefix model;}
+ typedef flags {type bits {bit active; bit up; bit down;}}
+ typedef severity {type enumeration {enum major {value 7;}}}
+ identity base; identity red {base base;}
+ md:annotation id {type identityref {base base;}}
+ md:annotation link {type instance-identifier {require-instance false;}}
+ md:annotation s {type severity;}
+ md:annotation e {type union {type uint8; type severity;}}
+ md:annotation f {type flags;}
+ md:annotation u {type union {type uint8; type flags;}}
+ md:annotation n {type uint8;}
+ md:annotation note {type string;}
+ md:annotation either {type union {type identityref {base base;} type string;}}
+ container p {
+  leaf a {type string;}
+  leaf mixed {type string;}
+  leaf none {type string;}
+  leaf state {type string;}
+  leaf hidden {type string;}
+  container b {list row {key k; leaf k {type string;}}}
+  leaf id {type identityref {base base;}}
+  leaf level {type severity;}
+  leaf levels {type union {type uint8; type severity;}}
+  leaf same {type leafref {path "../level";}}
+  leaf idstr {type union {type identityref {base base;} type string;}}
+  leaf lower {type string {pattern '[a-z]*';}}
+  leaf bits {type flags;}
+  leaf gone {type string;}
+  leaf st {config false; type string;}
+  container v {%s leaf x {type string;}}
+  leaf z {type string; %s}
+ }
+}`
+		doc = `<p xmlns="urn:model" xmlns:x="urn:model">` +
+			`<a x:id="x:red" x:link="/x:p/x:id" x:s="major" x:e="major" x:f="up active" x:u="active" x:note="7">1</a>` +
+			`<mixed x:id="x:red" x:n="8" x:note="007">2</mixed><none x:link="/x:p/x:gone">3</none>` +
+			`<state x:link="/x:p/x:st">4</state><hidden x:link="/x:p/x:v/x:x">5</hidden>` +
+			`<b><row><k>7</k></row></b><id>x:red</id><level>major</level><levels>major</levels><same>major</same><idstr x:either="x:red">x:red</idstr><lower/><bits/><st>st</st><v><x>x</x></v><z>z</z></p>`
+	)
+	check := func(t *testing.T, onV, onZ string) {
+		t.Helper()
+		ctx := constraintContext(t, "other", other, "model", fmt.Sprintf(model, onV, onZ))
+		tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree.Close()
+	}
+	for _, expr := range []string{
+		"../a/@t:id = 't:red'",
+		"'t:red' = ../a/@t:id",
+		"not(../a/@t:id = 't:base')",
+		"../a/@t:id = string(../id) and ../id = string(../a/@t:id)",
+		"../a/@t:id = ../id",
+		// Another member of the union accepts the text.
+		"../idstr = 't:red' and ../idstr/@t:either = 't:red'",
+		// Text that the type does not allow is not an empty value.
+		"not(../lower = 'model:red') and ../lower = ''",
+		"not(../bits = 'model:red') and ../bits = ''",
+		"derived-from(../a/@t:id, 't:base')",
+		"../a/@t:link = '/t:p/t:id'",
+		"deref(../a/@t:link) = ../id",
+		"count(deref(../a/@t:link)) = 1",
+		"count(deref(../none/@t:link)) = 0",
+		"not(../st) and not(deref(../state/@t:link))",
+		"deref(../hidden/@t:link) = 'x'",
+		"enum-value(../a/@t:s) = 7",
+		"enum-value(../a/@t:e) = 7",
+		"enum-value(../level) = 7",
+		"enum-value(../levels) = 7",
+		"enum-value(../same) = 7",
+		"not(enum-value(../z) = 7) and not(enum-value(../level/text()) = 7)",
+		"bit-is-set(../a/@t:f, 'active')",
+		"not(bit-is-set(../a/@t:f, 'down'))",
+		"bit-is-set(../a/@t:u, 'active')",
+		"../a/@t:f = 'up active'",
+		"count((../a/@t:note | ../b)/row[k = '7']) = 1",
+		// Converting the text for one annotation must not change it for the next.
+		"../mixed/@* = '007'",
+		"'007' = ../mixed/@*",
+		"not(../mixed/@* = '7')",
+	} {
+		t.Run(expr, func(t *testing.T) { check(t, "", fmt.Sprintf("must %q;", expr)) })
+	}
+	// A condition does not see the nodes it controls, not even by reference.
+	t.Run("when", func(t *testing.T) { check(t, `when "not(deref(../t:hidden/@t:link))";`, "") })
+}
+
+// The text of a node is compared as it is, also with a node of another type.
+// Only text in the expression is converted to the type of the node.
+func TestMustCompareNodes(t *testing.T) {
+	for _, expr := range []string{
+		"not(../decimal = ../number) and not(../number = ../decimal)",
+		"not(../string = ../number) and not(../number = ../string)",
+		"../number = ../same and ../same = ../number",
+		"not(../string = ../same) and not(../@m:n = ../string) and not(../string = ../@m:n)",
+		"../number = ../@m:n and ../@m:n = ../number",
+		"../number = '01' and '01' = ../number and ../decimal = '1' and '1' = ../decimal",
+		"../id = ../name and ../name = ../id",
+		"not(../id = ../prefixed) and not(../prefixed = ../id) and ../id = 'm:red'",
+	} {
+		t.Run(expr, func(t *testing.T) {
+			ctx := constraintContext(t, "model", fmt.Sprintf(`module model {
+ yang-version 1.1; namespace "urn:model"; prefix m;
+ import ietf-yang-metadata {prefix md;}
+ md:annotation n {type uint8;}
+ identity base; identity red {base base;}
+ container p {
+  leaf decimal {type decimal64 {fraction-digits 2;}}
+  leaf number {type uint8;}
+  leaf same {type union {type uint8; type string;}}
+  leaf string {type string;}
+  leaf id {type identityref {base base;}}
+  leaf name {type string;}
+  leaf prefixed {type string;}
+  leaf z {type string; must %q;}
+ }
+}`, expr))
+			tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(`<p xmlns="urn:model" xmlns:m="urn:model" m:n="1">`+
+				`<decimal>1.0</decimal><number>1</number><same>1</same><string>01</string>`+
+				`<id>red</id><name>model:red</name><prefixed>m:red</prefixed><z>z</z></p>`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tree.Close()
+		})
+	}
+}
+
+// A reference in a union is only one of the types that the value can have, and
+// it leads to an empty set if its target does not exist.
+func TestMustDeref(t *testing.T) {
+	for _, expr := range []string{
+		"deref(../ref)[1]/../k = 1 and count(deref(../ref)) = 2",
+		"count(deref(../gone)) = 0",
+		"deref(../inst) = 'x'",
+		"count(deref(../absent)) = 0",
+		"count(deref(../state)) = 0",
+		"count(deref(../plain)) = 0",
+		"count(deref(../enum)) = 0",
+		"count(deref(../string)) = 0",
+		"count(deref(../decimal)) = 0",
+		"count(deref(../flags)) = 0",
+		"count(deref(../number)) = 0",
+		"deref(../later)/../k = 2",
+		"count(deref(../first)) = 0",
+		"deref(../either) = 'x'",
+		// Only the member of the union that has the value counts.
+		"local-name(deref(../both)) = 'inst'",
+		"count(deref(../missing)) = 0",
+		"count(deref(../byst)) = 0",
+	} {
+		t.Run(expr, func(t *testing.T) {
+			ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ typedef inst {type instance-identifier {require-instance false;}}
+ typedef ref {type leafref {path "/m:p/m:l/m:v"; require-instance false;}}
+ container p {
+  leaf plain {type string;}
+  leaf st {config false; type string;}
+  leaf ref {type ref;}
+  leaf gone {type ref;}
+  leaf inst {type inst;}
+  leaf absent {type inst;}
+  leaf state {type inst;}
+  leaf enum {type union {type inst; type enumeration {enum a;}}}
+  leaf string {type union {type inst; type string;}}
+  leaf decimal {type union {type inst; type decimal64 {fraction-digits 2;}}}
+  leaf flags {type union {type inst; type bits {bit a;}}}
+  leaf number {type union {type inst; type uint8;}}
+  leaf later {type union {type uint8; type ref;}}
+  leaf first {type union {type string; type ref;}}
+  leaf either {type union {type leafref {path "/m:p/m:l/m:v";} type inst;}}
+  leaf both {type union {type uint8; type leafref {path "/m:p/m:inst";}}}
+  leaf none {type string;}
+  leaf missing {type union {type leafref {path "/m:p/m:none"; require-instance false;} type leafref {path "/m:p/m:plain";}}}
+  leaf byst {type leafref {path "../l[k = current()/../index]/v"; require-instance false;}}
+  leaf index {config false; type uint8;}
+  list l {key k; leaf k {type uint8;} leaf v {type string;}}
+  leaf z {type string; must %q;}
+ }
+}`, expr))
+			tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{"m:p":{
+ "both":"/m:p/plain","missing":"x","byst":"a","index":1,
+ "plain":"x","st":"x","ref":"a","gone":"none","inst":"/m:p/plain","absent":"/m:p/l[k='9']","state":"/m:p/st",
+ "enum":"a","string":"a","decimal":"1.5","flags":"a","number":4,"later":"c","first":"a","either":"/m:p/plain",
+ "l":[{"k":1,"v":"a"},{"k":2,"v":"c"},{"k":3,"v":"a"}],"z":"z"}}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tree.Close()
+		})
+	}
+}
+
+// The path of a leafref sees the same nodes as the condition that follows it.
+func TestWhenDeref(t *testing.T) {
+	for _, tc := range []struct {
+		when  string
+		valid bool
+	}{
+		{"not(deref(../m:ref))", true},
+		{"deref(../m:ref) = 'v'", false},
+		{"deref(../m:other) = 'v'", true},
+	} {
+		t.Run(tc.when, func(t *testing.T) {
+			ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {
+  container c {when %q; leaf k {type string;}}
+  list l {key k; leaf k {type string;} leaf v {type string;}}
+  leaf ref {type leafref {path "../l[k = current()/../c/k]/v"; require-instance false;}}
+  leaf other {type leafref {path "../l[k = current()/../ref]/v"; require-instance false;}}
+ }
+}`, tc.when))
+			tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(
+				`{"m:p":{"c":{"k":"a"},"l":[{"k":"a","v":"v"},{"k":"v","v":"v"}],"ref":"v","other":"v"}}`))
+			if tree != nil {
+				tree.Close()
+			}
+			if tc.valid != (err == nil) {
+				t.Fatalf("valid = %v, want %v: %v", err == nil, tc.valid, err)
+			}
+		})
+	}
+}
+
+// The value of a leafref to an identity has the name of a module. The prefix of
+// an import can be the same name for another module, with the same identity.
+func TestParseLeafrefToIdentity(t *testing.T) {
+	for _, tc := range []struct{ name, derived string }{{"alone", ""}, {"both", "identity red {base base;}"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := constraintContext(t, "other", fmt.Sprintf(`module other {
+ yang-version 1.1; namespace "urn:other"; prefix o; identity base; %s
+ leaf id {type identityref {base base;}}
+ list l {key k; leaf k {type identityref {base base;}}}
+}`, tc.derived), "model", `module model {
+ yang-version 1.1; namespace "urn:model"; prefix t; import other {prefix model;}
+ identity red {base model:base;}
+ leaf leaf {type leafref {path "/model:id";}}
+ leaf key {type leafref {path "/model:l/model:k";}}
+}`)
+			for _, name := range []string{"leaf", "key"} {
+				tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(fmt.Sprintf(
+					`<id xmlns="urn:other" xmlns:x="urn:model">x:red</id><l xmlns="urn:other" xmlns:x="urn:model"><k>x:red</k></l>`+
+						`<%s xmlns="urn:model" xmlns:x="urn:model">x:red</%[1]s>`, name)))
+				if err != nil {
+					t.Errorf("%s: %v", name, err)
+					continue
+				}
+				tree.Close()
+			}
+		})
+	}
+}
+
+// The engine keeps an index of a sorted list in metadata of its first entry.
+func TestMustIgnoresInternalMetadata(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {list l {key k; leaf k {type uint8;}} leaf z {type string; must "count(../l/@*) = 0 and count(//@*) = 0";}}
+}`)
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{"m:p":{"l":[{"k":2},{"k":1}],"z":"z"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree.Close()
+}
+
+// The engine resolves the target of a leafref for schema nodes only, so a value
+// of an annotation has nothing to be checked by.
+func TestParseLeafrefAnnotation(t *testing.T) {
+	const (
+		leafref     = `leafref {path "/m:a";}`
+		unsupported = "annotation with a leafref type is not supported"
+		module      = `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ import ietf-yang-metadata {prefix md;} %s
+ md:annotation r {type %s} leaf a {type string;}}`
+		xml = `<a xmlns="urn:m" xmlns:m="urn:m" m:r=%q>%[1]s</a>`
+	)
+	for _, tc := range []struct {
+		name, typ, typedef string
+		valid              bool
+	}{
+		{"leafref", leafref, "", false},
+		{"typedef", "ref;", "typedef ref {type " + leafref + "}", false},
+		{"optional", `leafref {path "/m:a"; require-instance false;}`, "", false},
+		{"union", "union {type " + leafref + " type uint8;}", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := constraintContext(t, "m", fmt.Sprintf(module, tc.typedef, tc.typ))
+			parse := func(format b.Format, valid bool, data []byte) {
+				t.Helper()
+				tree, err := ctx.Parse(format, b.ParseMode{Strict: true, LybModUpdate: format == b.FormatLYB}, data)
+				if tree != nil {
+					tree.Close()
+				}
+				if valid && err != nil {
+					t.Errorf("%s: %v", data, err)
+				} else if !valid && (err == nil || !strings.Contains(err.Error(), unsupported)) {
+					t.Errorf("%q: want an unsupported leafref, got %v", data, err)
+				}
+			}
+			for value, json := range map[string]string{"7": "7", "text": `"text"`} {
+				valid := tc.valid && value == "7"
+				parse(b.FormatXML, valid, []byte(fmt.Sprintf(xml, value)))
+				parse(b.FormatJSONIETF, valid, []byte(fmt.Sprintf(`{"m:a":%q,"@m:a":{"m:r":%s}}`, value, json)))
+			}
+			// The size of a value in LYB depends on the type that it was written with.
+			for typ, value := range map[string]string{
+				"string;": "7", "uint8;": "7", "boolean;": "true", "union {type string; type uint8;}": "text", tc.typ: "7",
+			} {
+				valid := tc.valid && value == "7"
+				if tc.valid != strings.HasPrefix(typ, "union") || (!tc.valid && typ == tc.typ) {
+					continue
+				}
+				source, err := constraintContext(t, "m", fmt.Sprintf(module, "", typ)).
+					Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(fmt.Sprintf(xml, value)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				lyb, err := source.Serialize(b.FormatLYB, b.SerializeFlags{})
+				source.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				parse(b.FormatLYB, valid, lyb)
+			}
+			// The annotation is only a problem when data uses it.
+			parse(b.FormatJSONIETF, true, []byte(`{"m:a":"7"}`))
+		})
+	}
+}
