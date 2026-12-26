@@ -384,9 +384,9 @@ func TestValidateModuleNestedForeignWhen(t *testing.T) {
 }
 
 // A query that skips over parents must agree with full validation while the
-// other module's conditions are current. A stale one there may differ, so it is
-// not tested. In the selected module, gate comes first so that its condition is
-// still pending when near is evaluated.
+// conditions it reads in the other module are current. A query that reads a
+// stale one may differ, so that is not tested. In the selected module, gate
+// comes first so that its condition is still pending when near is evaluated.
 func TestValidateModuleDescendantWhen(t *testing.T) {
 	ctx := constraintContext(t,
 		"peer", `module peer {
