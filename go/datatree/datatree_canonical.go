@@ -116,6 +116,30 @@ func canonicalToken(ti cambium.TypeInfo, raw json.RawMessage, leafModule cambium
 	return raw, nil
 }
 
+// valueType returns the type of a value token of type ti: for a leafref the
+// type of the node it refers to, and for a union the first member type that the
+// value is valid for (RFC 7950 §9.12), or the union itself if there is none.
+func valueType(ti cambium.TypeInfo, raw json.RawMessage, leafModule string) (cambium.ResolvedType, error) {
+	resolved := ti.Resolved()
+	switch r := resolved.(type) {
+	case cambium.ResolvedLeafRef:
+		if rt, ok := r.Realtype(); ok && rt != nil {
+			return valueType(*rt, raw, leafModule)
+		}
+	case cambium.ResolvedUnion:
+		for _, member := range r.Members() {
+			var trial []string
+			if err := validateLeafValue(member, raw, "", leafModule, &trial); err != nil {
+				return nil, err
+			}
+			if len(trial) == 0 {
+				return valueType(member, raw, leafModule)
+			}
+		}
+	}
+	return resolved, nil
+}
+
 // valueKey returns the comparison key of a canonical value token of type ti,
 // so two values compare equal exactly when they are the same value, as
 // libyang compares them: the token itself, except that an identityref names
@@ -127,24 +151,13 @@ func valueKey(ti cambium.TypeInfo, raw json.RawMessage, leafModule string) (stri
 	if !valueKeyQualifies(ti) {
 		return string(raw), nil
 	}
-	switch r := ti.Resolved().(type) {
-	case cambium.ResolvedIdentityRef:
+	resolved, err := valueType(ti, raw, leafModule)
+	if err != nil {
+		return "", err
+	}
+	if _, ok := resolved.(cambium.ResolvedIdentityRef); ok {
 		if s, ok := jsonStringValue(raw); ok && !strings.Contains(s, ":") {
 			return string(jsonStringToken(leafModule + ":" + s)), nil
-		}
-	case cambium.ResolvedLeafRef:
-		if rt, ok := r.Realtype(); ok && rt != nil {
-			return valueKey(*rt, raw, leafModule)
-		}
-	case cambium.ResolvedUnion:
-		for _, member := range r.Members() {
-			var trial []string
-			if err := validateLeafValue(member, raw, "", leafModule, &trial); err != nil {
-				return "", err
-			}
-			if len(trial) == 0 {
-				return valueKey(member, raw, leafModule) // first matching member wins
-			}
 		}
 	}
 	return string(raw), nil

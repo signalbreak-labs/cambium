@@ -264,6 +264,7 @@ func displayPath(path string) string {
 func (t *Tree) xroot() *xnode {
 	root := &xnode{}
 	root.kids = buildXNodes(flattenTopLevel(t.modules...), t.roots, root)
+	root.setOrder(0)
 	return root
 }
 
@@ -279,6 +280,9 @@ func schemaNodeActiveForMissing(root, parent *xnode, sn cambium.SchemaNodeRef) (
 			return false, nil
 		}
 		ev := constraintEvaluator(root, contextNode, contextNode, w.SourceModule(), sn.Module(), w.ExcludedSubtreeRoots())
+		if w.ContextAncestorDepth() == 0 {
+			ev.dummy = dummy
+		}
 		disposition, err := constraintDisposition(ev, w.Expression(), ectx{node: contextNode, pos: 1, size: 1})
 		if err != nil {
 			return false, fmt.Errorf("%s: when %q: %w", xnodePath(dummy), w.Expression(), err)
@@ -290,8 +294,14 @@ func schemaNodeActiveForMissing(root, parent *xnode, sn cambium.SchemaNodeRef) (
 	return true, nil
 }
 
+// dummyMissingNode stands for an absent node that a condition is about. It is
+// not among the children of its parent (see evaluator.kids).
 func dummyMissingNode(parent *xnode, sn cambium.SchemaNodeRef) *xnode {
-	return &xnode{name: sn.Name(), ns: sn.Namespace(), leaf: sn.IsLeaf() || sn.IsLeafList(), schema: sn, hasSchema: true, parent: parent}
+	n := &xnode{name: sn.Name(), ns: sn.Namespace(), leaf: sn.IsLeaf() || sn.IsLeafList(), schema: sn, hasSchema: true, parent: parent}
+	if parent != nil {
+		n.order = parent.absentOrder(sn)
+	}
+	return n
 }
 
 func missingConstraintContext(parent, dummy *xnode, ancestorDepth int) *xnode {

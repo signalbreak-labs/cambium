@@ -35,6 +35,7 @@ func checkInstanceIdentifier(ev *evaluator, n *xnode, out *[]string) error {
 	if !ok || !ii.RequireInstance {
 		return nil
 	}
+	ev.dataNames = true
 	expr := n.value
 	steps, ok, err := resolveJSONInstanceIdentifier(n.value, n.schema.Module())
 	if err != nil {
@@ -542,28 +543,14 @@ func identityValue(leaf cambium.SchemaNodeRef, raw json.RawMessage) (cambium.Ide
 	if !ok {
 		return cambium.Identity{}, false, nil
 	}
-	return identityOfType(ti, raw, leaf.Module())
-}
-
-func identityOfType(ti cambium.TypeInfo, raw json.RawMessage, leafModule cambium.Module) (cambium.Identity, bool, error) {
-	switch r := ti.Resolved().(type) {
-	case cambium.ResolvedIdentityRef:
-		id, ok := identityFromJSON(raw, r, leafModule)
-		return id, ok, nil
-	case cambium.ResolvedLeafRef:
-		if rt, ok := r.Realtype(); ok && rt != nil {
-			return identityOfType(*rt, raw, leafModule)
-		}
-	case cambium.ResolvedUnion:
-		for _, member := range r.Members() {
-			var trial []string
-			if err := validateLeafValue(member, raw, "", leafModule.Name(), &trial); err != nil {
-				return cambium.Identity{}, false, err
-			}
-			if len(trial) == 0 {
-				return identityOfType(member, raw, leafModule)
-			}
-		}
+	resolved, err := valueType(ti, raw, leaf.Module().Name())
+	if err != nil {
+		return cambium.Identity{}, false, err
 	}
-	return cambium.Identity{}, false, nil
+	r, ok := resolved.(cambium.ResolvedIdentityRef)
+	if !ok {
+		return cambium.Identity{}, false, nil
+	}
+	id, ok := identityFromJSON(raw, r, leaf.Module())
+	return id, ok, nil
 }

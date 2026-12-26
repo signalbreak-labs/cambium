@@ -16,8 +16,7 @@ import (
 // evaluator. An unsupported construct or function leaves that constraint
 // unchecked. Supported matcher operational failures are returned.
 func (t *Tree) checkMustWhen(out *[]string) error {
-	root := &xnode{}
-	root.kids = buildXNodes(flattenTopLevel(t.modules...), t.roots, root)
+	root := t.xroot()
 	return walkMustWhen(root, root, out)
 }
 
@@ -28,10 +27,13 @@ func walkMustWhen(root, n *xnode, out *[]string) error {
 			if contextNode == nil {
 				continue
 			}
+			var dummy *xnode
 			if w.ContextAncestorDepth() == 0 {
-				contextNode = dummyConstraintNode(n)
+				dummy = dummyConstraintNode(n)
+				contextNode = dummy
 			}
 			ev := constraintEvaluator(root, contextNode, contextNode, w.SourceModule(), n.schema.Module(), w.ExcludedSubtreeRoots())
+			ev.dummy = dummy
 			c := ectx{node: contextNode, pos: 1, size: 1}
 			disposition, err := constraintDisposition(ev, w.Expression(), c)
 			if err != nil {
@@ -75,7 +77,7 @@ func dummyConstraintNode(n *xnode) *xnode {
 	if n == nil {
 		return nil
 	}
-	return &xnode{name: n.name, ns: n.ns, leaf: n.leaf, schema: n.schema, hasSchema: n.hasSchema, parent: n.parent}
+	return &xnode{name: n.name, ns: n.ns, leaf: n.leaf, schema: n.schema, hasSchema: n.hasSchema, parent: n.parent, order: n.order}
 }
 
 func constraintEvaluator(root, contextNode, current *xnode, source, fallback cambium.Module, excluded []cambium.SchemaNodeRef) *evaluator {

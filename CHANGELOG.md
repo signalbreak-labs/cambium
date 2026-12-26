@@ -63,6 +63,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- XPath in the experimental pure-Go data tree follows XPath 1.0 and RFC 7950
+  more closely. `Validate` and `ApplyDefaults` can give a different result:
+  - `and`, `or`, `div` and `mod` in front of a parenthesis are operators.
+    Before, a constraint such as `a and (b or c)` was silently skipped.
+  - A position in a predicate counts the nodes found from one context node, and
+    the string value of several nodes is that of the first in document order.
+  - Literals in a comparison with an `identityref` or `instance-identifier` use
+    the prefixes of the module that has the expression, also for a union. A
+    name without a prefix belongs to that module.
+  - Numbers become strings without an exponent, and text such as `1e3` or `+1`
+    is not a number. `round()` and `substring()` follow the rules for fractions.
+  - `<` and `>` work between nodes and a boolean, `node()` selects text nodes,
+    `derived-from()` accepts an identity in a union, and `bit-is-set()` is false
+    for a leaf that is not of type `bits`.
+  - The `when` of a node sees one node without a value in place of all its
+    instances, also if there is none. `ApplyDefaults` no longer adds a default
+    that makes its own condition false.
+  - An expression that needs the content of an `anydata` or `anyxml` node is
+    skipped. Before, the content was read as empty.
+
 - Native validation now resolves `when` conditions after adding defaults in
   the selected modules and before checking leafrefs. Validation during
   parsing uses the same rules as `DataTree.Validate`, including for LYB.

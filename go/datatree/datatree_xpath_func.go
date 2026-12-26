@@ -6,15 +6,15 @@ package datatree
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/signalbreak-labs/cambium/go/cambium"
 	"github.com/signalbreak-labs/cambium/go/yangpattern"
 )
 
-// Core XPath 1.0 function library. Functions outside this set return an error so
-// the caller skips the check. deref() is intentionally not implemented yet and
-// therefore skips rather than mis-evaluates.
+// Core XPath 1.0 function library. Functions outside this set, such as deref(),
+// enum-value() and translate(), return an error so the caller skips the check.
 func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 	args := make([]xval, len(x.args))
 	for i, a := range x.args {
@@ -23,6 +23,21 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 			return xval{}, err
 		}
 		args[i] = v
+	}
+	if len(args) == 0 {
+		switch x.name {
+		case "string", "number", "string-length", "local-name":
+			args = []xval{{kind: kNodeset, ns: []*xnode{c.node}}}
+		}
+	}
+	for i := range args {
+		if !takesNodeset(x.name, i) {
+			v, err := ev.scalar(args[i])
+			if err != nil {
+				return xval{}, err
+			}
+			args[i] = v
+		}
 	}
 	arity := func(want int) error {
 		if len(args) != want {
@@ -47,14 +62,8 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		}
 		return boolVal(args[0].toBool()), nil
 	case "string":
-		if len(args) == 0 {
-			return strVal(stringValue(c.node)), nil
-		}
 		return strVal(args[0].toStr()), arity(1)
 	case "number":
-		if len(args) == 0 {
-			return numVal(parseXPathNumber(stringValue(c.node))), nil
-		}
 		return numVal(args[0].toNum()), arity(1)
 	case "count":
 		if err := arity(1); err != nil {
@@ -73,7 +82,11 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		}
 		total := 0.0
 		for _, n := range args[0].ns {
-			total += parseXPathNumber(stringValue(n))
+			s, err := ev.stringValue(n)
+			if err != nil {
+				return xval{}, err
+			}
+			total += parseXPathNumber(s)
 		}
 		return numVal(total), nil
 	case "position":
@@ -91,13 +104,7 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		}
 		return boolVal(strings.HasPrefix(args[0].toStr(), args[1].toStr())), nil
 	case "string-length":
-		s := stringValue(c.node)
-		if len(args) == 1 {
-			s = args[0].toStr()
-		} else if len(args) > 1 {
-			return xval{}, fmt.Errorf("string-length() takes at most 1 argument")
-		}
-		return numVal(float64(len([]rune(s)))), nil
+		return numVal(float64(len([]rune(args[0].toStr())))), arity(1)
 	case "concat":
 		if len(args) < 2 {
 			return xval{}, fmt.Errorf("concat() needs at least 2 arguments")
@@ -136,22 +143,13 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		}
 		return xval{kind: kNodeset, ns: []*xnode{ev.current}}, nil
 	case "local-name":
-		if len(args) > 1 {
-			return xval{}, fmt.Errorf("local-name() takes at most 1 argument")
-		}
-		var n *xnode
-		switch {
-		case len(args) == 0:
-			n = c.node
-		case args[0].kind == kNodeset && len(args[0].ns) > 0:
-			n = args[0].ns[0]
-		case args[0].kind != kNodeset:
+		if args[0].kind != kNodeset {
 			return xval{}, fmt.Errorf("local-name() requires a node-set")
 		}
-		if n == nil {
-			return strVal(""), nil
+		if len(args[0].ns) == 0 {
+			return strVal(""), arity(1)
 		}
-		return strVal(n.name), nil
+		return strVal(args[0].ns[0].name), arity(1)
 	case "re-match":
 		if err := arity(2); err != nil {
 			return xval{}, err
@@ -170,13 +168,20 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		if err := arity(2); err != nil {
 			return xval{}, err
 		}
-		want := args[1].toStr()
-		for _, bit := range strings.Fields(args[0].toStr()) {
-			if bit == want {
-				return boolVal(true), nil
-			}
+		if args[0].kind != kNodeset {
+			return xval{}, fmt.Errorf("bit-is-set() requires a node-set")
 		}
-		return boolVal(false), nil
+		if len(args[0].ns) == 0 {
+			return boolVal(false), nil
+		}
+		// The first node must be of type bits (RFC 7950 section 10.6.1).
+		n := args[0].ns[0]
+		resolved, err := n.valueType()
+		if err != nil {
+			return xval{}, err
+		}
+		_, isBits := resolved.(cambium.ResolvedBits)
+		return boolVal(isBits && slices.Contains(strings.Fields(n.value), args[1].toStr())), nil
 	case "derived-from":
 		if err := arity(2); err != nil {
 			return xval{}, err
@@ -192,6 +197,18 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 	}
 }
 
+// takesNodeset reports whether argument i of a function can be a node-set that
+// is not converted to its string-value.
+func takesNodeset(function string, i int) bool {
+	switch function {
+	case "not", "boolean", "count", "sum", "local-name":
+		return true
+	case "bit-is-set", "derived-from", "derived-from-or-self":
+		return i == 0
+	}
+	return false
+}
+
 func (ev *evaluator) evalDerivedFrom(value xval, targetQName string, orSelf bool) (xval, error) {
 	if value.kind != kNodeset {
 		return xval{}, fmt.Errorf("derived-from() requires a node-set")
@@ -204,7 +221,13 @@ func (ev *evaluator) evalDerivedFrom(value xval, targetQName string, orSelf bool
 		return boolVal(false), nil
 	}
 	for _, n := range value.ns {
-		actual, ok := identityRefIdentity(n)
+		if !n.hasSchema || !n.leaf {
+			continue
+		}
+		actual, ok, err := identityValue(n.schema, n.raw)
+		if err != nil {
+			return xval{}, err
+		}
 		if ok && identityDerivedFrom(actual, target, orSelf) {
 			return boolVal(true), nil
 		}
@@ -213,70 +236,12 @@ func (ev *evaluator) evalDerivedFrom(value xval, targetQName string, orSelf bool
 }
 
 func (ev *evaluator) identityForQName(qname string) (cambium.Identity, bool, error) {
-	prefix, local, prefixed := strings.Cut(qname, ":")
-	if !prefixed {
-		local = qname
-		prefix = ""
-	}
-	mod, ok := ev.module.ResolvePrefix(prefix)
+	mod, local, ok := ev.resolveIdentityName(qname)
 	if !ok {
-		return cambium.Identity{}, false, fmt.Errorf("unknown identity prefix %q", prefix)
+		return cambium.Identity{}, false, fmt.Errorf("unknown prefix in identity %q", qname)
 	}
 	id, ok := mod.Identity(local)
 	return id, ok, nil
-}
-
-func identityRefIdentity(n *xnode) (cambium.Identity, bool) {
-	if n == nil || !n.hasSchema || !n.leaf {
-		return cambium.Identity{}, false
-	}
-	ti, ok := n.schema.LeafType()
-	if !ok {
-		return cambium.Identity{}, false
-	}
-	resolved, ok := identityRefType(ti)
-	if !ok {
-		return cambium.Identity{}, false
-	}
-	value := n.value
-	leafModule := n.schema.Module().Name()
-	for _, base := range resolved.Bases() {
-		if id, ok := findIdentityRefValue(base, value, leafModule); ok {
-			return id, true
-		}
-	}
-	return cambium.Identity{}, false
-}
-
-func identityRefType(ti cambium.TypeInfo) (cambium.ResolvedIdentityRef, bool) {
-	switch r := ti.Resolved().(type) {
-	case cambium.ResolvedIdentityRef:
-		return r, true
-	case cambium.ResolvedLeafRef:
-		if rt, ok := r.Realtype(); ok && rt != nil {
-			return identityRefType(*rt)
-		}
-	}
-	return cambium.ResolvedIdentityRef{}, false
-}
-
-func findIdentityRefValue(id cambium.Identity, value, leafModule string) (cambium.Identity, bool) {
-	if identityRefValueMatches(id, value, leafModule) {
-		return id, true
-	}
-	for _, derived := range id.Derived() {
-		if found, ok := findIdentityRefValue(derived, value, leafModule); ok {
-			return found, true
-		}
-	}
-	return cambium.Identity{}, false
-}
-
-func identityRefValueMatches(id cambium.Identity, value, leafModule string) bool {
-	if strings.Contains(value, ":") {
-		return value == identityQName(id)
-	}
-	return id.Module().Name() == leafModule && id.Name() == value
 }
 
 func identityDerivedFrom(actual, target cambium.Identity, orSelf bool) bool {
@@ -295,12 +260,15 @@ func identityQName(id cambium.Identity) string {
 	return id.Module().Name() + ":" + id.Name()
 }
 
-// xpathRound implements XPath round(): round half towards positive infinity.
+// xpathRound implements XPath round(): the closest integer, the larger one of
+// two, and negative zero from -0.5 up to zero. Adding 0.5 to x would round the
+// sum first.
 func xpathRound(x float64) float64 {
-	if math.IsNaN(x) || math.IsInf(x, 0) {
-		return x
+	f := math.Floor(x)
+	if x-f >= 0.5 {
+		f++
 	}
-	return math.Floor(x + 0.5)
+	return math.Copysign(f, x)
 }
 
 func xpathSubstring(args []xval) string {
@@ -308,7 +276,7 @@ func xpathSubstring(args []xval) string {
 	from := xpathRound(args[1].toNum())
 	to := math.Inf(1)
 	if len(args) == 3 {
-		to = xpathRound(args[1].toNum() + args[2].toNum())
+		to = from + xpathRound(args[2].toNum())
 	}
 	var b strings.Builder
 	for i, r := range rs {

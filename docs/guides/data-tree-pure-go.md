@@ -232,6 +232,13 @@ Within the supported subset, validation applies the following RFC 7950 rules.
   compare canonical values, so `"01"` equals `"1"` and an identityref names the
   same identity with or without its module (`"one"` in its own module's leaf,
   `"m:one"` elsewhere).
+- **Names in comparisons** (§6.4.1, §9.10.3) — in `../if:type = 'ianaift:lag'`, the
+  prefix in the string is one of the module that the expression is written in,
+  not of the document. The same holds for a comparison with an
+  instance-identifier, and for both types inside a union.
+- **`when` on a data node** (§7.21.5) is evaluated with a dummy node, which has
+  no value and no children, in place of all instances of that node. The dummy is
+  there also if the node is absent, so `count(../x) = 0` on `x` itself is false.
 
 Defaults are in use as RFC 7950 §7.6.1 and §7.9.3 define: in a choice, only in
 the case whose data exists or, when no case has data, in the default case
@@ -251,14 +258,38 @@ several modules. It does **not** yet handle:
 
 - Opaque `anydata`/`anyxml` in XML, or cross-format conversion of opaque content.
 - RPC, action, and notification (operation) data.
-- The full XPath function set — the engine implements a growing XPath 1.0 subset
-  plus the YANG functions `re-match`, `bit-is-set`, `derived-from`, and
-  `derived-from-or-self`, and **skips** `deref()` (and any other unimplemented
-  function) rather than mis-evaluating it. Validation that depends on an
-  unsupported construct is skipped by default. With `LeafRefPredicates` enabled,
-  unsupported predicated leafref paths return an error. Operational errors from supported
-  `re-match` expressions are returned; unreachable operands of `and`/`or` stay
-  unevaluated.
+- The full XPath language — the engine implements a growing XPath 1.0 subset plus
+  the YANG functions `current`, `re-match`, `bit-is-set`, `derived-from`, and
+  `derived-from-or-self`, and **skips** an expression that needs anything else
+  rather than mis-evaluating it. For example, it does not support:
+  - the YANG functions `deref()` and `enum-value()`, and the XPath functions
+    `id()`, `lang()`, `name()`, `namespace-uri()`, `normalize-space()`,
+    `substring-after()`, `substring-before()`, and `translate()`;
+  - explicit axes such as `ancestor::` and `child::`, attributes (`@`), the
+    `text()` test, all names of one module (`m:*`), variables (`$x`), and a
+    predicate after a parenthesis or a function call, such as `(//m:x)[1]`;
+  - the string-value and the children of an `anydata` or `anyxml` node that is not
+    empty. A test for the node itself works, such as `../m:any`. A path such as
+    `//m:x` is skipped only if some content has a member `x`;
+  - a comparison of an instance-identifier whose path does not resolve against
+    the schema of its leaf with a path that has the same node names. The two are
+    then equal or not depending on prefixes that are not known. Paths with other
+    node names or key values are compared.
+
+  With `LeafRefPredicates` enabled, unsupported predicated leafref paths return an
+  error. Operational errors from supported `re-match` expressions are returned;
+  unreachable operands of `and`/`or` stay unevaluated.
+- The string-value of an identityref or instance-identifier in XPath functions.
+  `string()`, `starts-with()`, and the like read it in its JSON_IETF form, not with
+  the prefixes that RFC 7950 §9.10.3 and §9.13.2 define, so they can give a **wrong
+  result**. Compare the node itself, or use `derived-from-or-self()` for an
+  identityref.
+- The prefixes of a submodule. A prefix in an expression is looked up among the
+  imports of the main module and then of all its submodules. The prefix that a
+  submodule declares in `belongs-to` is not known, so an expression that depends on
+  it is skipped. If a submodule and its main module use one prefix for two different
+  modules, an expression in the submodule gets the module of the main one, which can
+  give a **wrong result**.
 
 In addition, leaf values are currently held as raw JSON tokens with XML conversion
 layered on top; the planned neutral value-representation refactor will change the
