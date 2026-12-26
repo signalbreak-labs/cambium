@@ -4,7 +4,6 @@
 package datatree
 
 import (
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -16,81 +15,120 @@ import (
 // checkInstanceIdentifier validates a require-instance instance-identifier leaf
 // (O8 slice 4c): the node that the value names must exist. The check is SKIPPED if
 // the value names a module that is not known, or if it depends on such a name in
-// the value of a key — never a wrong verdict.
-func checkInstanceIdentifier(root, n *xnode, out *[]string) error {
-	if !n.hasSchema || !n.leaf {
+// the value of a key — never a wrong verdict. A value that is not an
+// instance-identifier at all is reported by validateValue.
+func (v *dataView) checkInstanceIdentifier(n *xnode, out *[]string) error {
+	path := n.details().path
+	if !n.hasSchema || !n.leaf || path == nil {
 		return nil
 	}
-	ti, ok := n.schema.LeafType()
-	if !ok || ti.Base() != cambium.BaseTypeInstanceIdentifier {
+	if t := v.schema.leafType(n.schema); t.members != nil || !t.needsNode {
 		return nil
 	}
-	ii, ok := ti.Resolved().(cambium.ResolvedInstanceIdentifier)
-	if !ok || !ii.RequireInstance {
-		return nil
-	}
-	found := false
-	if n.path != nil {
-		if n.path.nodes == nil {
-			return nil
-		}
-		var err error
-		if found, err = instanceExists(root, n.path.nodes); err != nil {
-			return err
-		}
-	}
-	if !found {
+	found, err := v.instanceExists(path)
+	if err == nil && found == missing {
 		*out = append(*out, fmt.Sprintf("%s: instance-identifier %q references a non-existent instance", xnodePath(n), n.value))
 	}
-	return nil
+	return err
 }
 
-// instanceExists reports whether there is, or may be, an instance of the path
-// below parent.
-func instanceExists(parent *xnode, path []iidNode) (bool, error) {
-	if len(path) == 0 {
-		return true, nil
+// instanceExists reports whether there is, or may be, an instance of the path.
+func (v *dataView) instanceExists(p *instancePath) (existence, error) {
+	if p.nodes == nil {
+		return exists, nil
 	}
-	pos := 0
-	for _, k := range parent.kids {
-		if k.schema != path[0].node {
+	return v.instanceBelow(v.root, p.nodes)
+}
+
+func (v *dataView) instanceBelow(parent *xnode, path []iidNode) (existence, error) {
+	if len(path) == 0 {
+		return exists, nil
+	}
+	found := missing
+	for _, n := range v.candidates(parent, path[0]) {
+		selected, err := v.selects(path[0].preds, n)
+		if err != nil {
+			return missing, err
+		}
+		if selected == missing {
 			continue
 		}
-		pos++
-		ok, err := selects(path[0].preds, k, pos)
-		if ok {
-			ok, err = instanceExists(k, path[1:])
+		below, err := v.instanceBelow(n, path[1:])
+		if err != nil {
+			return missing, err
 		}
-		if ok || err != nil {
-			return ok, err
+		if found = max(found, min(selected, below)); found == exists {
+			break
 		}
 	}
-	return false, nil
+	return found, nil
 }
 
-// selects reports whether the predicates hold, or may hold, for the instance n,
-// which has the given position.
-func selects(preds []iidValuePred, n *xnode, pos int) (bool, error) {
+// candidates returns the instances below parent that a step of a path can select. There
+// can be others, except for a position.
+func (v *dataView) candidates(parent *xnode, step iidNode) []*xnode {
+	name := schemaNodeKey(step.node)
+	nodes := parent.childrenNamed(name)
+	if len(step.preds) == 1 && step.preds[0].kind == iidPredPos {
+		pos, err := strconv.Atoi(step.preds[0].pos)
+		if err != nil || pos > len(nodes) {
+			return nil // also if the number is too large for an int
+		}
+		return nodes[pos-1 : pos]
+	}
+	if len(nodes) <= fewNodes {
+		return nodes
+	}
+	key := setStart{start: parent, node: step.node}
+	set := v.sets[key]
+	if set == nil {
+		set = &nodeSet{nodes: nodes}
+		v.sets[key] = set
+	}
+	for _, pred := range step.preds {
+		set = pred.narrow(set)
+	}
+	return set.nodes
+}
+
+// selects reports whether the predicates hold, or may hold, for one of the candidates.
+func (v *dataView) selects(preds []iidValuePred, n *xnode) (existence, error) {
+	selected := exists
 	for _, pred := range preds {
 		if pred.kind == iidPredPos {
-			if pred.pos != strconv.Itoa(pos) {
-				return false, nil
-			}
 			continue
 		}
-		holder := n // of a leaf-list
-		if pred.kind == iidPredKey {
-			i := slices.IndexFunc(n.kids, func(k *xnode) bool { return k.schema == pred.leaf })
-			if i < 0 {
-				return false, nil
-			}
-			holder = n.kids[i]
+		l := n.leafNamed(pred.leafName())
+		if l == nil {
+			return missing, nil
 		}
-		if equal, known, err := holder.same(pred.value); known && !equal || err != nil {
-			return false, err
+		is, err := v.hasKeyValue(l, pred.value)
+		if err != nil {
+			return missing, err
 		}
+		selected = min(selected, is)
 	}
-	return true, nil
+	return selected, nil
+}
+
+// hasKeyValue reports whether the key l has, or may have, the value in a path. That one
+// means what it would mean in l.
+func (v *dataView) hasKeyValue(l *xnode, value leafValue) (existence, error) {
+	if equal, known, err := l.sameReadings(value); known || err != nil {
+		return existsIf(equal), err
+	}
+	if err := v.decide(l); err != nil {
+		return missing, err
+	}
+	readings, err := v.readings(l, value.allReadings())
+	if err != nil {
+		return missing, err
+	}
+	if l.open != nil || len(readings) > 1 {
+		return undecided, nil
+	}
+	equal, known, err := l.same(readings[0])
+	return existsIf(equal || !known), err
 }
 
 // Instance-identifier values (RFC 7950 §9.13) are paths to data nodes, and
@@ -99,7 +137,7 @@ func selects(preds []iidValuePred, n *xnode, pos int) (bool, error) {
 // §6.11) qualifies the first node, and each node whose module differs from its
 // parent's, with the module name. datatree keeps the canonical JSON_IETF form
 // (as libyang does) and converts at the format boundary by resolving each node
-// against the schema. A value that does not resolve is kept as written.
+// against the schema. A value that is not valid is kept as written.
 
 // instancePath is the value of an instance-identifier that names a node, or that
 // may do so.
@@ -108,8 +146,8 @@ type instancePath struct {
 	nodes []iidNode // the path, or nil if it needs a module that is not known
 	names valueNames
 
-	// open tells that the meaning is not fully known: there are no nodes, or the
-	// value of a key is such a path itself.
+	// open tells that the meaning is not fully known: there are no nodes, the value
+	// of a key is such a path itself, or the tree decides about that value.
 	open bool
 
 	steps []iidStep                               // the path as written, if there are no nodes
@@ -141,7 +179,9 @@ type iidStep struct {
 }
 
 // parseInstanceIdentifier splits an instance-identifier into its steps,
-// keeping qualifiers as written. Whitespace is allowed inside predicates.
+// keeping qualifiers as written. Like libyang, it allows more than the grammar in
+// RFC 7950 section 14: whitespace after each part, a position with leading zeros,
+// and a number without quotes as a value.
 func parseInstanceIdentifier(s string) ([]iidStep, bool) {
 	p := iidParser{s: s}
 	var steps []iidStep
@@ -149,23 +189,24 @@ func parseInstanceIdentifier(s string) ([]iidStep, bool) {
 		if !p.eat('/') {
 			return nil, false
 		}
+		p.skipWS()
 		qual, name, ok := p.qname()
 		if !ok {
 			return nil, false
 		}
+		p.skipWS()
 		step := iidStep{qual: qual, name: name}
 		for p.eat('[') {
 			p.skipWS()
 			var pred iidPred
-			switch {
+			switch digits := p.digits(); {
+			case digits != "":
+				pred.kind, pred.value = iidPredPos, strings.TrimLeft(digits, "0")
+				if pred.value == "" {
+					return nil, false
+				}
 			case p.eat('.'):
 				pred.kind = iidPredLeafList
-			case p.i < len(p.s) && p.s[p.i] >= '1' && p.s[p.i] <= '9':
-				start := p.i
-				for p.i < len(p.s) && p.s[p.i] >= '0' && p.s[p.i] <= '9' {
-					p.i++
-				}
-				pred.kind, pred.value = iidPredPos, p.s[start:p.i]
 			default:
 				pred.kind = iidPredKey
 				if pred.qual, pred.name, ok = p.qname(); !ok {
@@ -178,7 +219,7 @@ func parseInstanceIdentifier(s string) ([]iidStep, bool) {
 					return nil, false
 				}
 				p.skipWS()
-				if pred.value, ok = p.quoted(); !ok {
+				if pred.value, ok = p.literal(); !ok {
 					return nil, false
 				}
 			}
@@ -186,6 +227,7 @@ func parseInstanceIdentifier(s string) ([]iidStep, bool) {
 			if !p.eat(']') {
 				return nil, false
 			}
+			p.skipWS()
 			step.preds = append(step.preds, pred)
 		}
 		steps = append(steps, step)
@@ -246,7 +288,23 @@ func (p *iidParser) isIdent() bool {
 	return ok && p.i == len(p.s)
 }
 
-func (p *iidParser) quoted() (string, bool) {
+func (p *iidParser) digits() string {
+	start := p.i
+	for p.i < len(p.s) && p.s[p.i] >= '0' && p.s[p.i] <= '9' {
+		p.i++
+	}
+	return p.s[start:p.i]
+}
+
+// literal reads a quoted text or a number.
+func (p *iidParser) literal() (string, bool) {
+	start := p.i
+	if p.digits() != "" {
+		if p.eat('.') {
+			p.digits()
+		}
+		return p.s[start:p.i], true
+	}
 	if p.i >= len(p.s) || (p.s[p.i] != '\'' && p.s[p.i] != '"') {
 		return "", false
 	}
@@ -272,6 +330,26 @@ type iidValuePred struct {
 	leaf  cambium.SchemaNodeRef // the key leaf, or the leaf-list itself
 	value leafValue
 	pos   string
+}
+
+// narrow leaves out nodes for which the predicate does not hold.
+func (p iidValuePred) narrow(nodes *nodeSet) *nodeSet {
+	if len(nodes.nodes) <= fewNodes {
+		return nodes
+	}
+	leaf, readings := p.leafName(), p.value.allReadings()
+	if slices.ContainsFunc(readings, leafValue.hasOpenPath) || nodes.index(leaf).paths != nil {
+		return nodes // such a path can be the same as one with another text
+	}
+	return nodes.having(leaf, appendTexts(nil, slices.Values(readings))...)
+}
+
+// leafName returns the name of the key, or no name for the value of a leaf-list.
+func (p iidValuePred) leafName() nodeKey {
+	if p.kind == iidPredLeafList {
+		return nodeKey{}
+	}
+	return schemaNodeKey(p.leaf)
 }
 
 // valueNames tells what the names in the value of an identityref or
@@ -313,60 +391,63 @@ func (n valueNames) moduleOf(qualifier string) (cambium.Module, bool) {
 }
 
 // qualify reports whether the names in a path have the qualifiers that its form
-// demands: in XML each name a prefix that has a meaning (RFC 7950 §9.13.2), and in
-// JSON_IETF the first one a module (RFC 7951 §6.11).
+// demands. In XML, each name has a prefix with a meaning (RFC 7950 §9.13.2). In
+// JSON_IETF, a name has that of its module if the node it is below, if any, is in
+// another module, and none otherwise (RFC 7951 §6.11).
 func (n valueNames) qualify(steps []iidStep) bool {
-	if n.scope == nil {
-		return steps[0].qual != ""
-	}
 	unbound := func(prefix string) bool {
 		_, ok := n.scope.namespace(prefix)
 		return prefix == "" || !ok
 	}
-	return !slices.ContainsFunc(steps, func(s iidStep) bool {
-		return unbound(s.qual) || slices.ContainsFunc(s.preds, func(p iidPred) bool { return p.kind == iidPredKey && unbound(p.qual) })
-	})
+	module := ""
+	for _, s := range steps {
+		if n.scope != nil && unbound(s.qual) || n.scope == nil && s.qual == module {
+			return false
+		}
+		if s.qual != "" {
+			module = s.qual
+		}
+		for _, p := range s.preds {
+			// A key is always in the module of its list.
+			if p.kind == iidPredKey && (n.scope != nil && unbound(p.qual) || n.scope == nil && p.qual != "") {
+				return false
+			}
+		}
+	}
+	return true
 }
 
-// path returns the instance-identifier with the given text, or nil if the schema
-// has no such node. In a union only a text with all qualifiers is one, so that it
-// does not hide the types after it. The path is not valid if a key has a value that
-// is not valid for its type.
-func (n valueNames) path(text string, inUnion bool) (p *instancePath, valid bool, err error) {
-	if !inUnion {
-		text = strings.TrimSpace(text)
-	}
+// path returns the instance-identifier with the given text. It is not valid if a
+// name lacks its qualifier, if the schema cannot have such a node, or if a key has a
+// value that is not valid for its type.
+func (n valueNames) path(text string) (p *instancePath, valid bool, err error) {
 	steps, ok := parseInstanceIdentifier(text)
-	if !ok || inUnion && !n.qualify(steps) {
+	if !ok || !n.qualify(steps) {
 		return nil, false, nil
 	}
-	open := &instancePath{text: text, names: n, open: true, steps: steps}
+	unresolved := &instancePath{text: strings.TrimRight(text, " \t\n\r"), names: n, open: true, steps: steps}
 	first, ok := n.moduleOf(steps[0].qual)
 	if !ok {
-		return open, true, nil
+		return unresolved, true, nil
 	}
 	r, err := n.resolve(steps, n.schema.topLevel(first))
-	if err != nil {
+	if err != nil || r.nodes == nil && r.known {
 		return nil, false, err
 	}
 	if r.nodes == nil {
-		if r.known {
-			return nil, false, nil
-		}
-		return open, true, nil
+		return unresolved, true, nil
 	}
 	canonical, ok := jsonPath(r.nodes)
 	if !ok {
-		return open, true, nil
+		return unresolved, true, nil
 	}
-	return &instancePath{text: canonical, nodes: r.nodes, names: n, open: r.open}, r.valid, nil
+	return &instancePath{text: canonical, nodes: r.nodes, names: n, open: r.open}, true, nil
 }
 
 // resolvedPath is a path that valueNames.resolve has looked up in the schema.
 type resolvedPath struct {
-	nodes []iidNode // nil if there is no such path
+	nodes []iidNode // nil if the schema has no such path
 	known bool      // whether that is certain, as all modules it needs are known
-	valid bool      // whether all keys have values that are valid for their types
 	open  bool      // see instancePath
 }
 
@@ -374,7 +455,8 @@ type resolvedPath struct {
 // step, then each node's data children, augmentations included.
 func (n valueNames) resolve(steps []iidStep, candidates []cambium.SchemaNodeRef) (resolvedPath, error) {
 	parent := n.module
-	out := resolvedPath{nodes: make([]iidNode, 0, len(steps)), known: true, valid: true}
+	invalid := resolvedPath{known: true}
+	out := resolvedPath{nodes: make([]iidNode, 0, len(steps)), known: true}
 	for _, st := range steps {
 		node, ok := n.find(candidates, st.name, st.qual, parent)
 		if !ok {
@@ -383,36 +465,65 @@ func (n valueNames) resolve(steps []iidStep, candidates []cambium.SchemaNodeRef)
 		}
 		resolved := iidNode{node: node}
 		for _, p := range st.preds {
-			pred := iidValuePred{kind: p.kind, pos: p.value}
-			switch p.kind {
-			case iidPredKey:
+			pred := iidValuePred{kind: p.kind, leaf: node, pos: p.value}
+			if p.kind == iidPredKey {
 				if pred.leaf, ok = n.find(childRefs(node.ListKeys()), p.name, p.qual, node.Module()); !ok {
-					return resolvedPath{known: true}, nil
+					return invalid, nil
 				}
-			case iidPredLeafList:
-				if !node.IsLeafList() {
-					return resolvedPath{known: true}, nil
-				}
-				pred.leaf = node
-			}
-			if p.kind != iidPredPos {
-				r := valueReader{module: pred.leaf.Module(), names: n}
-				r.token = func(ti cambium.TypeInfo) json.RawMessage { return tokenFromText(ti, p.value) }
-				value, valid, err := r.read(n.schema.leafType(pred.leaf), true)
-				if err != nil {
-					return resolvedPath{}, fmt.Errorf("%s: predicate: %w", pred.leaf.Path(), err)
-				}
-				pred.value = value
-				out.valid = out.valid && valid
-				out.open = out.open || value.path != nil && value.path.open
 			}
 			resolved.preds = append(resolved.preds, pred)
+		}
+		if !resolved.selectsOne() {
+			return invalid, nil
+		}
+		for i, p := range st.preds {
+			if p.kind == iidPredPos {
+				continue
+			}
+			pred := &resolved.preds[i]
+			r := valueReader{module: pred.leaf.Module(), names: n, text: p.value}
+			value, valid, err := r.read(n.schema.leafType(pred.leaf), true)
+			if err != nil {
+				return resolvedPath{}, fmt.Errorf("%s: predicate: %w", pred.leaf.Path(), err)
+			}
+			if !valid {
+				return invalid, nil
+			}
+			if about := value.details(); about.readings != nil {
+				out.open = true
+				if !value.isIdentity() && about.path == nil && !value.readsAlike() {
+					value.token = jsonStringToken(p.value) // the canonical form is not known
+				}
+			}
+			out.open = out.open || value.hasOpenPath()
+			pred.value = value
 		}
 		out.nodes = append(out.nodes, resolved)
 		parent = node.Module()
 		candidates = childRefs(node.DataChildren(true))
 	}
 	return out, nil
+}
+
+// selectsOne reports whether the predicates select one instance of the node: all
+// keys of a list, or the value of a leaf-list (RFC 7950 §9.13). Like libyang, it
+// allows a position not only for a list without keys, but for all state data.
+func (n iidNode) selectsOne() bool {
+	keys := n.node.KeyNames()
+	switch {
+	case !n.node.IsList() && !n.node.IsLeafList():
+		return len(n.preds) == 0
+	case len(n.preds) == 1 && n.preds[0].kind == iidPredPos:
+		return !n.node.RepresentsConfigurationData()
+	case n.node.IsLeafList():
+		return len(n.preds) == 1 && n.preds[0].kind == iidPredLeafList
+	}
+	for i, p := range n.preds {
+		if p.kind != iidPredKey || slices.ContainsFunc(n.preds[:i], func(q iidValuePred) bool { return q.leaf == p.leaf }) {
+			return false
+		}
+	}
+	return len(keys) > 0 && len(n.preds) == len(keys)
 }
 
 func (n valueNames) find(candidates []cambium.SchemaNodeRef, name, qualifier string, parent cambium.Module) (cambium.SchemaNodeRef, bool) {
@@ -456,7 +567,7 @@ func (p *instancePath) same(q *instancePath) (equal, known bool, err error) {
 			if x.kind == iidPredPos {
 				continue
 			}
-			equal, certain, err := x.value.same(y.value)
+			equal, certain, err := x.value.sameReadings(y.value)
 			if err != nil || certain && !equal {
 				return false, true, err
 			}
@@ -493,7 +604,9 @@ func (p *instancePath) key() string {
 	for _, n := range p.nodes {
 		for _, pred := range n.preds {
 			if pred.kind != iidPredPos {
-				b.WriteString(" " + pred.value.key())
+				for _, r := range pred.value.allReadings() {
+					b.WriteString(" " + r.key())
+				}
 			}
 		}
 	}
@@ -526,23 +639,22 @@ func jsonPath(nodes []iidNode) (text string, ok bool) {
 // xmlText writes the XML form of a path that has nodes, and returns the prefix
 // declarations that it uses.
 func (p *instancePath) xmlText() (text string, declarations []xmlNSDecl, ok bool) {
-	var decls []xmlNSDecl
-	conflict := false
 	prefix := func(m cambium.Module) string {
-		for _, d := range decls {
-			if d.prefix == m.Prefix() {
-				conflict = conflict || d.uri != m.Namespace()
+		for _, d := range declarations {
+			if d.uri == m.Namespace() {
 				return d.prefix
 			}
 		}
-		decls = append(decls, xmlNSDecl{prefix: m.Prefix(), uri: m.Namespace()})
-		return m.Prefix()
+		d := xmlNSDecl{prefix: m.Prefix(), uri: m.Namespace()}
+		taken := func(other xmlNSDecl) bool { return other.prefix == d.prefix }
+		for i := 1; slices.ContainsFunc(declarations, taken); i++ {
+			d.prefix = m.Prefix() + strconv.Itoa(i) // two modules can have one prefix
+		}
+		declarations = append(declarations, d)
+		return d.prefix
 	}
 	text, ok = prefixedPath(p.nodes, prefix)
-	if !ok || conflict {
-		return "", nil, false // two modules share a prefix: no single-element form
-	}
-	return text, decls, true
+	return text, declarations, ok
 }
 
 func prefixedPath(nodes []iidNode, prefix func(cambium.Module) string) (text string, ok bool) {
@@ -557,11 +669,11 @@ func prefixedPath(nodes []iidNode, prefix func(cambium.Module) string) (text str
 			if p.kind == iidPredKey {
 				keyPrefix = prefix(p.leaf.Module())
 			}
-			value := p.value.text()
+			value, about := p.value.text(), p.value.details()
 			if p.value.isIdentity() {
-				value = prefix(p.value.identity.Module()) + ":" + p.value.identity.Name()
-			} else if p.value.path != nil && p.value.path.nodes != nil {
-				if value, ok = prefixedPath(p.value.path.nodes, prefix); !ok {
+				value = prefix(about.identity.Module()) + ":" + about.identity.Name()
+			} else if about.path != nil && about.path.nodes != nil {
+				if value, ok = prefixedPath(about.path.nodes, prefix); !ok {
 					return "", false
 				}
 			}

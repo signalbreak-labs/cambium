@@ -5,7 +5,6 @@ package datatree
 
 import (
 	"cmp"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -28,8 +27,6 @@ type operandText struct {
 	// that of the belongs-to statement of a submodule.
 	other *operandText
 }
-
-var errUnknownNames = errors.New("unsupported: comparison that depends on what the schema does not tell about names")
 
 // equals compares two texts. known is false if the result can be wrong because a
 // prefix or the type of a key is not known.
@@ -68,26 +65,18 @@ func (ev *evaluator) resolveNames(text string, kind nameKind) (*operandText, err
 	if kind == pathName {
 		return ev.resolvePath(text)
 	}
-	mod, local, ok := ev.resolveIdentityName(text)
-	if ok {
-		return &operandText{text: mod.Name() + ":" + local}, nil
-	}
 	t := &operandText{text: text}
-	if ev.hasSubmodules() {
+	prefix, local, ok := cutQualifier(text)
+	if !ok {
+		return t, nil
+	}
+	// A name without a prefix belongs to the module that the expression is written in.
+	if mod, ok := ev.module.ResolvePrefix(prefix); ok {
+		t.text = mod.Name() + ":" + local
+	} else if ev.hasSubmodules() {
 		t.other = &operandText{text: ev.module.Name() + ":" + local}
 	}
 	return t, nil
-}
-
-// resolveIdentityName resolves the name of an identity in an expression. A name
-// without a prefix belongs to the module that the expression is written in.
-func (ev *evaluator) resolveIdentityName(qname string) (mod cambium.Module, local string, ok bool) {
-	prefix, local, qualified := strings.Cut(qname, ":")
-	if !qualified {
-		prefix, local = "", qname
-	}
-	mod, ok = ev.module.ResolvePrefix(prefix)
-	return mod, local, ok
 }
 
 // hasSubmodules reports whether the expression may be written in a submodule,
@@ -136,38 +125,20 @@ func (ev *evaluator) resolvePath(text string) (*operandText, error) {
 
 func (ev *evaluator) readPath(text string, scope valueScope) (*operandText, error) {
 	t := &operandText{text: text}
-	steps, ok := parseInstanceIdentifier(text)
-	if !ok || !allPrefixed(steps) {
-		return t, nil
-	}
-	p, _, err := ev.schema.names(ev.module, scope).path(text, false)
+	p, _, err := ev.schema.names(ev.module, scope).path(text)
 	if p != nil && p.nodes != nil {
 		t.path = p
 	}
 	return t, err
 }
 
-func allPrefixed(steps []iidStep) bool {
-	for _, s := range steps {
-		if s.qual == "" {
-			return false
-		}
-		for _, p := range s.preds {
-			if p.kind == iidPredKey && p.qual == "" {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 // leafOperand returns a leaf or leaf-list instance as an operand.
 func leafOperand(n *xnode) *operand {
-	o := &operand{operandText: operandText{text: n.value, path: n.path}}
+	o := &operand{operandText: operandText{text: n.value, path: n.details().path}}
 	switch {
 	case n.isIdentity():
 		o.kind, o.text = identityName, n.text()
-	case n.path != nil:
+	case o.path != nil:
 		o.kind = pathName
 	}
 	return o

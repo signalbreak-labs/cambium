@@ -86,12 +86,20 @@ func (s schemaScope) namespace(prefix string) (string, bool) {
 	if m, ok := s.module.ResolvePrefix(prefix); ok {
 		return m.Namespace(), true
 	}
-	// Tolerate an imported module's name in place of its prefix.
+	return "", false
+}
+
+// defaultScope does the same for a default, but also accepts the name of an imported
+// module.
+type defaultScope struct{ module cambium.Module }
+
+func (s defaultScope) namespace(prefix string) (string, bool) {
+	if ns, ok := schemaScope(s).namespace(prefix); ok {
+		return ns, true
+	}
 	for _, imp := range s.module.Imports() {
 		if imp.Name == prefix {
-			if m, ok := s.module.ResolvePrefix(imp.Prefix); ok {
-				return m.Namespace(), true
-			}
+			return schemaScope(s).namespace(imp.Prefix)
 		}
 	}
 	return "", false
@@ -113,7 +121,7 @@ func (s *schemaSet) parseXML(data []byte) (*Tree, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Tree{schema: s, roots: nodes}, nil
+	return s.newTree(nodes)
 }
 
 // decodeXMLForest reads the (possibly multi-root) top-level elements; YANG data
@@ -355,11 +363,11 @@ func (t *Tree) serializeXML() ([]byte, error) {
 func writeXMLNode(b *bytes.Buffer, n *node, parentNS string) error {
 	switch n.kind {
 	case kindLeaf:
-		text, decls := xmlLeafText(n.value, n.schema.Module())
+		text, decls := xmlLeafText(n.value)
 		writeXMLLeaf(b, n, parentNS, text, decls)
 	case kindLeafList:
 		for _, v := range n.values {
-			text, decls := xmlLeafText(v, n.schema.Module())
+			text, decls := xmlLeafText(v)
 			writeXMLLeaf(b, n, parentNS, text, decls)
 		}
 	case kindContainer:
@@ -441,16 +449,19 @@ func writeXMLNS(b *bytes.Buffer, n *node, parentNS string) {
 // element.
 type xmlNSDecl struct{ prefix, uri string }
 
-// xmlLeafText renders a value of a leaf or leaf-list in module leafModule as XML
-// text. Values that name identities or data nodes of another module are written with
-// each such module's own prefix, declared on the value's element, as libyang prints
-// them; an identity of the leaf's own module needs no prefix.
-func xmlLeafText(v leafValue, leafModule cambium.Module) (string, []xmlNSDecl) {
-	if m := v.identity.Module(); v.isIdentity() && m != leafModule {
-		return m.Prefix() + ":" + v.identity.Name(), []xmlNSDecl{{prefix: m.Prefix(), uri: m.Namespace()}}
+// xmlLeafText renders a value of a leaf or leaf-list as XML text. Values that name
+// identities or data nodes of another module are written with each such module's own
+// prefix, declared on the value's element, as libyang prints them; an identity of the
+// leaf's own module needs a prefix only where its token has a module name (see
+// valueReader.distinctName).
+func xmlLeafText(v leafValue) (string, []xmlNSDecl) {
+	about := v.details()
+	if v.isIdentity() && bytes.ContainsRune(v.token, ':') {
+		m := about.identity.Module()
+		return m.Prefix() + ":" + about.identity.Name(), []xmlNSDecl{{prefix: m.Prefix(), uri: m.Namespace()}}
 	}
-	if v.path != nil && v.path.nodes != nil {
-		if text, decls, ok := v.path.xmlText(); ok {
+	if about.path != nil && about.path.nodes != nil {
+		if text, decls, ok := about.path.xmlText(); ok {
 			return text, decls
 		}
 	}

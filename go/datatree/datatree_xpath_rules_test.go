@@ -520,6 +520,100 @@ func TestXPathOpaqueContentIsSkipped(t *testing.T) {
 	}
 }
 
+// A node that is known can decide a result, whatever the content of anydata is. A
+// result that other nodes could change is not known.
+func TestXPathOpaqueContentAndKnownNode(t *testing.T) {
+	const module = `module m {
+ yang-version 1.1; namespace "urn:m"; prefix p;
+ identity base; identity one {base base;}
+ anydata payload;
+ leaf x {type string;} leaf y {type string;} leaf n {type uint8;}
+ leaf id {type identityref {base base;}}
+ leaf bits {type bits {bit b;}}
+ list l {key k; leaf k {type string;} leaf x {type string;}}
+ leaf d {type string; default on; when "//p:x";}
+ leaf e {type string; default on; when "not(//p:x)";}
+ leaf f {type string; default on; when "//p:in";}
+ leaf z {type string; must %q;}
+}`
+	const doc = `{"m:payload":{"m:x":"z","m:n":2,"m:id":"one","m:bits":"b","m:l":[{"k":"a","x":"b"}],"m:in":"i"},` +
+		`"m:x":"X","m:y":"Y","m:n":1,"m:id":"one","m:bits":"","m:l":[{"k":"a","x":"X"},{"k":"b"}],"m:z":"z"}`
+	load := func(t *testing.T, must string) []cambium.Module {
+		return []cambium.Module{loadModSrc(t, fmt.Sprintf(module, must), "m")}
+	}
+	checkXPath(t, load, datatree.FormatJSONIETF, doc, []xpathCase{
+		{"//p:x = 'X'", "true"},
+		{"//p:x = 'Z'", "skipped"},
+		{"//p:x != 'Z'", "true"},
+		{"not(//p:x != 'X')", "skipped"},
+		{"//p:n < 2", "true"},
+		{"//p:n > 1", "skipped"},
+		{"//p:x = ../p:l/p:x", "true"},
+		{"//p:x = //p:in", "skipped"},
+		{"//p:in = ../p:none", "false"},
+		{"(//p:in | ../p:x) = 'X'", "true"},
+		{"(//p:in | ../p:x) = 'i'", "skipped"},
+		{"//p:x = true()", "true"},
+		{"//p:x = false()", "false"},
+		{"//p:in = true()", "skipped"},
+		{"//p:in", "skipped"},
+		{"not(//p:x)", "false"},
+		{"boolean(//p:x)", "true"},
+		{"//p:in/..", "skipped"},
+		{"derived-from(//p:id, 'p:base')", "true"},
+		{"derived-from-or-self(//p:id, 'p:base')", "true"},
+		{"derived-from(//p:id, 'p:one')", "skipped"},
+		// These need all nodes, or the first one.
+		{"count(//p:x) = 2", "skipped"},
+		{"count(//p:x) > 0", "skipped"},
+		{"count(//p:in | ../p:x) = 1", "skipped"},
+		{"sum(//p:n) = 1", "skipped"},
+		{"string(//p:x) = 'X'", "skipped"},
+		{"concat(//p:x, '') = 'X'", "skipped"},
+		{"//p:n + 1 = 2", "skipped"},
+		{"local-name(//p:x) = 'x'", "skipped"},
+		{"bit-is-set(//p:bits, 'b')", "skipped"},
+		// A predicate can hold for a known node. Positions count per parent.
+		{"//p:x[. = 'X']", "true"},
+		{"not(//p:x[. = 'X'])", "false"},
+		{"//p:x[. = 'Z']", "skipped"},
+		{"count(//p:x[. = 'X']) = 1", "skipped"},
+		{"//p:l[p:k = 'a']/p:x = 'X'", "true"},
+		{"//p:l[2]/p:k = 'b'", "true"},
+		{"//p:l[3]", "skipped"},
+		{"/*[//p:in]", "skipped"},
+		{"count(/*[//p:in]) = 0", "skipped"},
+		{"/*[//p:x]", "true"},
+		{"/*[count(//p:x) = 2]", "skipped"},
+		{"/p:l[//p:in or p:k = 'a']/p:x = 'X'", "true"},
+		{"/p:l[//p:in or p:k = 'a'][1]/p:k = 'a'", "skipped"}, // the first one if there is no other
+		{"/p:l[//p:in or p:k = 'a'][position() = 1]", "skipped"},
+		{"/p:l[//p:in or p:k = 'a'][last()]", "skipped"},
+		{"/p:l[//p:in or p:k = 'a'][p:x]", "true"},
+		{"/p:l[p:k = 'a'][//p:in]", "skipped"},
+		{"//*[not(p:in)]", "true"},
+		{"count(//*[not(p:in)]) = 12", "skipped"},
+		{"../p:payload/*[1]", "skipped"},
+		// One operand can be enough.
+		{"//p:in or true()", "true"},
+		{"true() or //p:in", "true"},
+		{"//p:in or false()", "skipped"},
+		{"//p:in and false()", "false"},
+		{"false() and //p:in", "false"},
+		{"//p:in and true()", "skipped"},
+		{"not(//p:in) or ../p:x", "true"},
+	})
+	tree := parseModules(t, load(t, "true()"), datatree.FormatJSONIETF, doc)
+	if err := tree.ApplyDefaults(); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{"d": true, "e": false, "f": false} {
+		if _, got := tree.Find(name); got != want {
+			t.Errorf("default %s: got %v, want %v", name, got, want)
+		}
+	}
+}
+
 // RFC 7950 section 6.4.1: a constraint on configuration data does not see state
 // data, and one on state data sees all of it.
 func TestXPathConfigSeesNoState(t *testing.T) {
@@ -556,8 +650,7 @@ func TestXPathConfigSeesNoState(t *testing.T) {
 	}
 }
 
-// The condition of a node, a choice or a case follows the same rule. A leafref or
-// an instance-identifier is no condition: libyang lets both refer to state data.
+// The condition of a node, a choice or a case follows the same rule.
 func TestWhenOnConfigSeesNoState(t *testing.T) {
 	const module = `module m {
  yang-version 1.1; namespace "urn:m"; prefix m;
@@ -565,17 +658,31 @@ func TestWhenOnConfigSeesNoState(t *testing.T) {
  leaf a {type string; when "not(/m:s)";}
  choice h {when "not(/m:s)"; case one {leaf b {type string;}} case two {when "not(/m:s)"; leaf c {type string;}}}
  leaf d {config false; type string; when "/m:s";}
- leaf ii {type instance-identifier;}
 }`
 	mod := loadModSrc(t, module, "m")
 	for _, doc := range []string{
-		`{"m:s":"x","m:a":"1","m:b":"2","m:d":"3","m:ii":"/m:s"}`,
+		`{"m:s":"x","m:a":"1","m:b":"2","m:d":"3"}`,
 		`{"m:s":"x","m:c":"2"}`,
 	} {
 		if err := validateOne(t, mod, doc); err != nil {
 			t.Errorf("%s: %v", doc, err)
 		}
 	}
+}
+
+// RFC 7950 section 9.13 does not let configuration refer to state data. libyang does,
+// and so does datatree, but the constraints of the leaf still do not see it.
+func TestInstanceIdentifierToState(t *testing.T) {
+	const module = `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf s {config false; type string;}
+ leaf ii {type instance-identifier; must "not(../s)";}
+ leaf u {type union {type instance-identifier; type uint8;}}
+}`
+	mods := []cambium.Module{loadModSrc(t, module, "m")}
+	checkViolation(t, mods, datatree.FormatJSONIETF, `{"m:s":"x","m:ii":"/m:s"}`, "")
+	checkViolation(t, mods, datatree.FormatJSONIETF, `{"m:s":"x","m:u":"/m:s"}`, "")
+	checkViolation(t, mods, datatree.FormatJSONIETF, `{"m:ii":"/m:s"}`, "non-existent instance")
 }
 
 // One condition for several nodes has one answer for each node that it is on, also
@@ -604,6 +711,45 @@ func TestWhenOnConfigWithStateBelow(t *testing.T) {
 					t.Errorf("got %v, want valid=%v", err, valid)
 				}
 			})
+		}
+	}
+}
+
+// RFC 7950 section 7.9.2: the shorthand is the same as a case with the one node in it.
+// yanglint 5.4.9 agrees, except that a choice of state data whose parent is not state
+// data does not see any there.
+func TestWhenOnShorthandCase(t *testing.T) {
+	const state = `leaf st {config false; type string;} `
+	for name, tc := range map[string]struct {
+		choice    string
+		seesState bool
+	}{
+		"state in a choice of configuration": {`choice h {when "COND"; default x; NODE}`, false},
+		"choice of state data":               {`choice h {config false; when "COND"; default x; NODE}`, true},
+		"choice in a choice":                 {`choice o {when "COND"; default i; case i {choice h {default x; NODE}}}`, false},
+	} {
+		for form, node := range map[string]string{
+			"shorthand": `leaf x {config false; type string; default d;}`,
+			"explicit":  `case x {leaf x {config false; type string; default d;}}`,
+		} {
+			for cond, valid := range map[string]bool{"m:st": tc.seesState, "not(m:st)": !tc.seesState} {
+				for _, below := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s %s %s %v", name, form, cond, below), func(t *testing.T) {
+						body, doc, added := state+strings.NewReplacer("COND", cond, "NODE", node).Replace(tc.choice), `{"m:st":"1","m:x":"1"}`, `{"m:st":"1","m:x":"d"}`
+						if below {
+							body, doc, added = "container k {"+body+"}", `{"m:k":{"st":"1","x":"1"}}`, `{"m:k":{"st":"1","x":"d"}}`
+						}
+						src := `module m {yang-version 1.1; namespace "urn:m"; prefix m; ` + body + `}`
+						if err := validateOne(t, loadModSrc(t, src, "m"), doc); (err == nil) != valid {
+							t.Errorf("got %v, want valid=%v", err, valid)
+						}
+						in := strings.NewReplacer(`,"x":"d"`, "", `,"m:x":"d"`, "").Replace(added)
+						if got := applyDefaultsJSON(t, src, "m", in); got != added && valid || got != in && !valid {
+							t.Errorf("got %s, want the default %v", got, valid)
+						}
+					})
+				}
+			}
 		}
 	}
 }
@@ -891,8 +1037,10 @@ func TestXPathIdentityLiteral(t *testing.T) {
 		// Both sides are nodes.
 		{"../i:type = ../i:ref", "true"},
 		{"../i:type != ../i:either", "false"},
-		{"../i:types = ../i:prefixed", "true"},
-		{"../i:prefixed = ../i:types", "true"},
+		{"../i:types = ../i:prefixed", "false"},
+		{"../i:prefixed = ../i:types", "false"},
+		{"../i:types = ../i:named", "true"},
+		{"../i:named = ../i:types", "true"},
 		{"../i:type = ../i:prefixed", "false"},
 	})
 }
@@ -925,6 +1073,63 @@ func TestXPathIdentityAndPlainNode(t *testing.T) {
 		{"../s = ../e", "true"},
 		{"(../id | ../s) = ../s", "true"},
 	})
+}
+
+// XPath 1.0 section 3.4: the string-value of a node is the same whatever it is compared
+// with, so two different strings cannot both be equal to one identity or path.
+// yanglint 5.4.9 gives the same results, except for "../id = ../local" where the order
+// of the operands makes a difference.
+func TestXPathTextOfNodeIsLiteral(t *testing.T) {
+	const module = `module m {
+ yang-version 1.1; namespace "urn:m"; prefix p;
+ identity base; identity up {base base;}
+ leaf id {type identityref {base base;}}
+ leaf one {type string;} leaf two {type string;} leaf local {type string;}
+ leaf ii {type instance-identifier {require-instance false;}}
+ leaf path-one {type string;} leaf path-two {type string;}
+ leaf z {type string; must %q;}
+}`
+	load := func(t *testing.T, must string) []cambium.Module {
+		return []cambium.Module{loadModSrc(t, fmt.Sprintf(module, must), "m")}
+	}
+	const doc = `{"m:id":"up","m:one":"m:up","m:two":"p:up","m:local":"up","m:ii":"/m:id","m:path-one":"/m:id","m:path-two":"/p:id","m:z":"z"}`
+	cases := []xpathCase{
+		{"../id = ../one and ../id = ../two and ../one != ../two", "false"},
+		{"../ii = ../path-one and ../ii = ../path-two and ../path-one != ../path-two", "false"},
+	}
+	for _, tc := range []struct {
+		value, other string
+		equal        bool
+	}{
+		{"../id", "../one", true},
+		{"../id", "../two", false},
+		{"../id", "../local", false},
+		{"../id", "string(../one)", true},
+		{"../id", "string(../two)", false},
+		{"../id", "'p:up'", true},
+		{"../id", "'up'", true},
+		{"../id", "concat('p:', 'up')", true},
+		{"../id", "concat('p:', ../local)", true},
+		{"../id", "string(../id)", true},
+		{"../ii", "../path-one", true},
+		{"../ii", "../path-two", false},
+		{"../ii", "string(../path-one)", true},
+		{"../ii", "string(../path-two)", false},
+		{"../ii", "'/p:id'", true},
+		{"../ii", "'/id'", false},
+	} {
+		equal, differs := fmt.Sprint(tc.equal), fmt.Sprint(!tc.equal)
+		cases = append(cases, xpathCase{tc.value + " = " + tc.other, equal}, xpathCase{tc.other + " = " + tc.value, equal},
+			xpathCase{tc.value + " != " + tc.other, differs}, xpathCase{tc.other + " != " + tc.value, differs})
+	}
+	checkXPath(t, load, datatree.FormatJSONIETF, doc, append(cases, []xpathCase{
+		{"(../id | ../ii) = (../two | ../path-two)", "false"},
+		{"(../two | ../path-two) = (../id | ../ii)", "false"},
+		{"(../id | ../ii) = (../two | ../path-one)", "true"},
+		{"(../one | ../path-two) = (../id | ../ii)", "true"},
+		{"(../id | ../two) = 'p:up'", "true"},
+		{"(../local | ../two) = 'm:up'", "false"},
+	}...))
 }
 
 // A condition on an absent leaf follows the same rule.
@@ -1247,7 +1452,7 @@ func TestXPathInstanceIdentifierKeyOfOtherModule(t *testing.T) {
 			{`/k:v = "/k:l[k:r='/q:there/q:v']"`, "true"},
 			{`/k:v != "/k:l[k:r='/q:there/q:v']"`, "false"},
 			{`/k:v = "/k:l[k:r='/q:there']"`, "false"},
-			{`/k:v = "/k:l[k:r='/far:there/far:v']"`, "true"}, // the name of an import is accepted too
+			{`/k:v = "/k:l[k:r='/far:there/far:v']"`, "false"}, // m has no prefix far
 		})
 	}
 }
@@ -1321,8 +1526,7 @@ func TestXPathUnresolvedInstanceIdentifierKeys(t *testing.T) {
 	}
 	for _, tc := range []struct{ a, b, want string }{
 		{"/x:l[k='one']", "/y:l[k='one']", "false"},
-		{"/x:l[k='one']/x:v", "/x:l[k='one']/v", "skipped"},
-		{"/x:l[k='one']/v", "/x:l[ x:k = \"one\" ]/v", "skipped"},
+		{"/x:l[k='one']/v", "/x:l[ k = \"one\" ]/v", "skipped"},
 		{"/x:l[k='one']/v", "/x:l[k='one']/y:v", "false"},
 		{"one", "two", "false"},
 		{"one", "x:one", "skipped"},
@@ -1361,7 +1565,7 @@ func TestXPathUnresolvedInstanceIdentifierKeys(t *testing.T) {
 func TestXPathUnresolvedInstanceIdentifierPosition(t *testing.T) {
 	const module = `module m {
  yang-version 1.1; namespace "urn:m"; prefix m;
- leaf-list a {type instance-identifier {require-instance false;} ordered-by user;}
+ leaf-list a {type union {type instance-identifier {require-instance false;} type string;} ordered-by user;}
  leaf z {type string; must %q;}
 }`
 	load := func(t *testing.T, must string) []cambium.Module {
@@ -1502,5 +1706,81 @@ func TestXPathUnsupportedIsSkipped(t *testing.T) {
 		{"current()[. = 'y']", "skipped"},
 		{"true() and (deref(../m:x))", "skipped"},
 		{"namespace-uri(..) = 'urn:m'", "skipped"},
+	})
+}
+
+// RFC 7950 section 6.4.1: only a prefix stands for a module in an expression, not the
+// name of an import. A default may have such a name.
+func TestXPathInstanceIdentifierWithModuleName(t *testing.T) {
+	const far = `module far {yang-version 1.1; namespace "urn:far"; prefix p; container t {leaf ii {type instance-identifier {require-instance false;}}}
+}`
+	const near = `module near {yang-version 1.1; namespace "urn:near"; prefix p; import far {prefix q;}
+ leaf d {type instance-identifier {require-instance false;} default "/far:t/far:ii";}
+ augment /q:t {container c {leaf x {type string;}} leaf z {type string; must %q;}}
+}`
+	load := func(t *testing.T, must string) []cambium.Module {
+		return loadModules(t, []string{far, fmt.Sprintf(near, must)}, "far", "near")
+	}
+	checkXPath(t, load, datatree.FormatJSONIETF, `{"far:t":{"ii":"/far:t/near:c/x","near:z":"z"}}`, []xpathCase{
+		{"../q:ii = '/q:t/p:c/p:x'", "true"},
+		{"../q:ii = '/far:t/p:c/p:x'", "false"},
+		{"../q:ii = '/far:t/near:c/near:x'", "false"},
+		{"../q:ii = '/far:t/near:c/x'", "true"}, // the text of the value
+	})
+	tree := parseModules(t, load(t, "true()"), datatree.FormatJSONIETF, `{}`)
+	if err := tree.ApplyDefaults(); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := serializeTree(t, tree); got != `{"near:d":"/far:t/ii"}` {
+		t.Errorf("got %s", got)
+	}
+}
+
+// The string of an identity or of an instance-identifier has the names of its own
+// module, not those of the module that the expression is written in.
+func TestXPathStringOfNodeWithNames(t *testing.T) {
+	const base = `module m {
+ yang-version 1.1; namespace "urn:m"; prefix p; identity base; identity loc {base base;} identity other {base base;}
+ container c {
+  leaf id {type identityref {base base;}} leaf id2 {type identityref {base base;}} leaf text {type string;}
+  leaf ii {type instance-identifier;}
+  list l {key k; leaf k {type identityref {base base;}}}
+ }
+}`
+	const user = `module a {
+ yang-version 1.1; namespace "urn:a"; prefix a; import m {prefix p;} identity loc {base p:base;}
+ augment /p:c {leaf z {type string; must %q;}}
+}`
+	load := func(t *testing.T, must string) []cambium.Module {
+		return loadModules(t, []string{base, fmt.Sprintf(user, must)}, "m", "a")
+	}
+	const doc = `{"m:c":{"id":"loc","id2":"other","text":"loc","ii":"/m:c/id","l":[{"k":"loc"}],"a:z":"z"}}`
+	checkXPath(t, load, datatree.FormatJSONIETF, doc, []xpathCase{
+		{"/p:c/p:l[p:k = string(current()/../p:id)]", "true"},
+		{"/p:c/p:l[p:k = string(current()/../p:id2)]", "false"},
+		{"../p:id = string(../p:id)", "true"},
+		{"../p:id != string(../p:id)", "false"},
+		{"../p:id = string(string(../p:id))", "true"},
+		{"../p:id = string(../p:id/node())", "true"},
+		{"string(../p:ii) = ../p:ii", "true"},
+		{"string(../p:ii) != ../p:ii", "false"},
+		{"string(../p:id) = ../p:ii", "false"},
+		{"string(../p:id) = ../p:text", "true"},
+		{"string(../p:id) = 'loc'", "true"},
+		{"../p:id = concat(../p:id, '')", "true"},
+		{"../p:id != concat('', ../p:id)", "false"},
+		{"../p:id2 = concat(../p:id, '')", "false"},
+		{"../p:id = substring(../p:id, 1)", "true"},
+		// Which module do the names in such a string belong to?
+		{"../p:id = concat('p:', ../p:id)", "skipped"},
+		{"../p:id = substring(../p:id, 2)", "skipped"},
+		{"../p:id = string(concat('p:', string(../p:id)))", "skipped"},
+		{"(../p:id | ../p:text) = substring(concat('x', ../p:id), 2)", "true"}, // for the text
+		{"concat(../p:id, '') = ../p:text", "true"},
+		{"concat(../p:id, '') = 'loc'", "true"},
+		// These are names of the expression.
+		{"../p:id = concat('p:', 'loc')", "true"},
+		{"../p:id = concat('p:', ../p:text)", "true"},
+		{"../p:id = 'loc'", "false"},
 	})
 }

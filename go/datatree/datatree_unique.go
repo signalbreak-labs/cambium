@@ -112,7 +112,14 @@ func (v *validator) entryLeafValue(list, leaf cambium.SchemaNodeRef, entry []*no
 				return "", false, nil
 			}
 			value, err := v.schema.defaultValue(sn, def)
-			return value.key(), true, err
+			if err != nil {
+				return "", false, err
+			}
+			readings, err := v.view.readings(dummyMissingNode(parent, sn), value.allReadings())
+			if err != nil {
+				return "", false, err
+			}
+			return readings[0].key(), true, nil
 		}
 		if !sn.IsContainer() || sn.IsPresenceContainer() {
 			return "", false, nil

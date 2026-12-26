@@ -129,7 +129,7 @@ const (
 // computed once per value so sorting never re-parses tokens.
 type orderKey struct {
 	valid  bool // false: not a valid value of the type; sorts after all valid values, by raw token
-	member int  // leafValue.index: the place of the member type in a union
+	member int  // see leafValue.memberPlace
 	kind   orderKind
 	i      int64
 	u      uint64
@@ -198,9 +198,9 @@ func compareSparseBitmaps(a, b []uint64) int {
 // orderKey computes the canonical-order key of a value of type ti, which is not a
 // leafref (see realType).
 func (v leafValue) orderKey(ti cambium.TypeInfo) orderKey {
-	if v.member != nil {
-		k := valueOrderKey(v.member.TypeInfo, v.token)
-		k.member = v.index
+	if m := v.details().member; m != nil {
+		k := valueOrderKey(m.TypeInfo, v.token)
+		k.member = m.place
 		return k
 	}
 	if ti.Base() == cambium.BaseTypeUnion {

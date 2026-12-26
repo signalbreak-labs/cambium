@@ -99,15 +99,31 @@ type node struct {
 // token does not tell about the value as it was written (see valueReader).
 type leafValue struct {
 	token json.RawMessage // normalized to compact JSON (see canonicalToken)
+	about *valueDetails   // nil for most values, which keeps them small
+}
 
-	// member is the type in a union that the value belongs to, or nil, and index
-	// its place among the members, from 1. The canonical form can also be valid
-	// for a member that comes earlier.
+type valueDetails struct {
+	// member is the type in a union that the value belongs to, or nil. The canonical
+	// form can also be valid for a member that comes earlier.
 	member *leafType
-	index  int
 
 	identity cambium.Identity // that the value names, or the zero Identity
 	path     *instancePath    // of an instance-identifier, or nil
+
+	// readings has the values that the text can mean in a union with a type that
+	// needs an instance, in the order of the members. The tree decides which one
+	// counts (see Tree.settle). The last one does if no other does. Each of them has
+	// all readings too, so that the next validation can decide again.
+	readings []leafValue
+}
+
+var noDetails valueDetails
+
+func (v leafValue) details() *valueDetails {
+	if v.about == nil {
+		return &noDetails
+	}
+	return v.about
 }
 
 type nodeKey struct {
@@ -147,12 +163,20 @@ func parseTree(mods []cambium.Module, f Format, data []byte) (*Tree, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &Tree{schema: s, roots: roots}, nil
+		return s.newTree(roots)
 	case FormatXML:
 		return s.parseXML(data)
 	default:
 		return nil, fmt.Errorf("datatree: unsupported format %d", f)
 	}
+}
+
+func (s *schemaSet) newTree(roots []*node) (*Tree, error) {
+	t := &Tree{schema: s, roots: roots}
+	if err := t.settle(); err != nil {
+		return nil, err
+	}
+	return t, nil
 }
 
 // parseChildren builds nodes for the schema children present in raw, in schema

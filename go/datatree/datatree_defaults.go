@@ -4,7 +4,6 @@
 package datatree
 
 import (
-	"encoding/json"
 	"slices"
 
 	"github.com/signalbreak-labs/cambium/go/cambium"
@@ -35,12 +34,21 @@ import (
 func (t *Tree) ApplyDefaults() error {
 	candidate := *t
 	candidate.roots = cloneNodes(t.roots)
-	d := defaulter{schema: t.schema, view: candidate.view()}
-	roots, err := d.level(d.view.root, topLevelSchema(t.schema.bound...), candidate.roots)
+	view, err := candidate.view()
 	if err != nil {
 		return err
 	}
-	t.roots = roots
+	d := defaulter{schema: t.schema, view: view}
+	candidate.roots, err = d.level(d.view.root, topLevelSchema(t.schema.bound...), candidate.roots)
+	if err != nil {
+		return err
+	}
+	if d.filled { // else the view has settled everything
+		if err := candidate.settle(); err != nil {
+			return err
+		}
+	}
+	t.roots = candidate.roots
 	return nil
 }
 
@@ -65,6 +73,7 @@ func cloneNodes(nodes []*node) []*node {
 type defaulter struct {
 	schema *schemaSet
 	view   *dataView
+	filled bool // some default has been added
 }
 
 func (d *defaulter) level(parent *xnode, schema []cambium.SchemaNodeRef, data []*node) ([]*node, error) {
@@ -128,7 +137,9 @@ func (d *defaulter) appendDefaults(out []*node, parent *xnode, schema []cambium.
 				}
 			}
 		}
-		if added == nil {
+		if added != nil {
+			d.filled = true
+		} else {
 			added = dn // an empty array, or nil
 		}
 		if added != nil {
@@ -203,19 +214,11 @@ func (d *defaulter) leafListNode(sn cambium.SchemaNodeRef, defs []cambium.Defaul
 }
 
 // defaultValue returns the canonical value of a leaf or leaf-list default,
-// resolving its prefixes in the module that declared it. Unlike an XML value, a
-// default may use hexadecimal or octal notation (RFC 7950 §9.2.1).
+// resolving its prefixes in the module that declared it.
 func (s *schemaSet) defaultValue(sn cambium.SchemaNodeRef, def cambium.DefaultValue) (leafValue, error) {
 	source := def.SourceModule()
 	if source.Name() == "" {
 		source = sn.Module()
 	}
-	return s.readLeaf(sn, schemaScope{module: source}, func(ti cambium.TypeInfo) json.RawMessage {
-		if r, ok := ti.Resolved().(cambium.ResolvedInt); ok {
-			if canonical, ok := cambium.CanonicalIntegerDefault(def.Value(), r.Kind); ok {
-				return jsonTokenFromIntegerText(canonical, r.Kind)
-			}
-		}
-		return tokenFromText(ti, def.Value())
-	})
+	return s.readLeaf(sn, valueReader{names: s.names(sn.Module(), defaultScope{module: source}), text: def.Value(), isDefault: true})
 }

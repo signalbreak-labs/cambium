@@ -64,27 +64,48 @@ func topLevelModules(mods []cambium.Module) ([]cambium.Module, error) {
 // schemaSet has what the values of a tree need from the schema: their types, and
 // the modules and nodes that names in them can mean. Its maps are lookup caches.
 type schemaSet struct {
-	bound []cambium.Module // modules of the tree
-	known map[cambium.Module][]cambium.Module
-	top   map[cambium.Module][]cambium.SchemaNodeRef
-	types map[cambium.SchemaNodeRef]*leafType
+	bound  []cambium.Module // modules of the tree
+	known  map[cambium.Module][]cambium.Module
+	top    map[cambium.Module][]cambium.SchemaNodeRef
+	types  map[cambium.SchemaNodeRef]*leafType
+	levels map[cambium.SchemaNodeRef]*schemaLevel // the zero node has the top level
+
+	unsettled bool // some value has readings (see valueDetails)
 }
 
 func newSchemaSet(mods []cambium.Module) *schemaSet {
 	return &schemaSet{
-		bound: mods,
-		known: make(map[cambium.Module][]cambium.Module),
-		top:   make(map[cambium.Module][]cambium.SchemaNodeRef),
-		types: make(map[cambium.SchemaNodeRef]*leafType),
+		bound:  mods,
+		known:  make(map[cambium.Module][]cambium.Module),
+		top:    make(map[cambium.Module][]cambium.SchemaNodeRef),
+		types:  make(map[cambium.SchemaNodeRef]*leafType),
+		levels: make(map[cambium.SchemaNodeRef]*schemaLevel),
 	}
+}
+
+// level returns the children of a list or container, or for the zero node the
+// top-level nodes of the tree.
+func (s *schemaSet) level(sn cambium.SchemaNodeRef) *schemaLevel {
+	l := s.levels[sn]
+	if l == nil {
+		l = &schemaLevel{}
+		if sn == (cambium.SchemaNodeRef{}) {
+			l.nodes = flattenTopLevel(s.bound...)
+		} else {
+			l.nodes = entrySchema(sn)
+		}
+		s.levels[sn] = l
+	}
+	return l
 }
 
 func (s *schemaSet) leafType(sn cambium.SchemaNodeRef) *leafType {
 	t := s.types[sn]
 	if t == nil {
 		ti, _ := sn.LeafType()
-		made := newLeafType(ti)
+		made := newLeafType(ti, sn.Module())
 		t = &made
+		t.linkMembers()
 		s.types[sn] = t
 	}
 	return t

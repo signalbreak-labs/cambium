@@ -5,6 +5,7 @@ package datatree_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -320,6 +321,37 @@ func TestValidateLeafRefPredicatesVendorCycle(t *testing.T) {
 	e, ok := errors.AsType[*cambium.LeafrefResolutionError](err)
 	if !ok || e.Reason != cambium.LeafrefFailureCycle {
 		t.Fatalf("expected a cycle error for a predicated target with no terminal type, got %v", err)
+	}
+}
+
+// A leafref in a union that refers to its own leaf-list, so each value depends on all
+// others. To compare each pair of them would not end in the time that a test has.
+func TestUnionLeafRefVendorCycle(t *testing.T) {
+	const src = `module cycle { yang-version 1.1; namespace "urn:cycle"; prefix c;
+      leaf-list x { ordered-by user; type union { type leafref { path "../x"; } type string; } }
+    }`
+	b, err := cambium.NewContextBuilder(cambium.ContextFlags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SetValidationMode(cambium.ValidationVendorCompatible); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.LoadModuleStr(src); err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ctx.Close)
+	doc := fmt.Sprintf(`{"cycle:x":[%s]}`, repeated(`"v%05d"`, 40000))
+	tree := parseModules(t, ctx.Modules(), datatree.FormatJSONIETF, doc)
+	if err := tree.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := serializeTree(t, tree); got != doc {
+		t.Fatalf("got %.200s", got)
 	}
 }
 

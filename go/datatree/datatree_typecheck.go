@@ -31,20 +31,24 @@ var intImplicitBounds = map[cambium.IntKind][2]string{
 }
 
 // validateValue checks one leaf value against its type and appends any violations.
-// Reading the value has found the identity or union member that it belongs to
-// (see valueReader).
+// Reading the value has found the identity, instance-identifier or union member that
+// it is (see valueReader).
 func validateValue(t *leafType, v leafValue, path string, out *[]string) error {
-	switch {
-	case v.isIdentity() || v.member != nil:
+	switch about := v.details(); {
+	case v.isIdentity() || about.path != nil || about.member != nil:
 		return nil
 	case t.members != nil:
 		*out = append(*out, fmt.Sprintf("%s: %s matches no union member type", path, rawDisplay(v.token)))
 		return nil
-	case t.Base() == cambium.BaseTypeIdentityRef:
-		if name, ok := jsonStringValue(v.token); ok {
-			*out = append(*out, fmt.Sprintf("%s: %q is not an identity derived from the required base identity", path, name))
-		} else {
+	case t.Base() == cambium.BaseTypeIdentityRef || t.Base() == cambium.BaseTypeInstanceIdentifier:
+		text, ok := jsonStringValue(v.token)
+		switch {
+		case !ok:
 			*out = append(*out, fmt.Sprintf("%s: expected a JSON string", path))
+		case t.Base() == cambium.BaseTypeIdentityRef:
+			*out = append(*out, fmt.Sprintf("%s: %q is not an identity derived from the required base identity", path, text))
+		default:
+			*out = append(*out, fmt.Sprintf("%s: %q is not a valid instance-identifier", path, text))
 		}
 		return nil
 	}
@@ -52,10 +56,10 @@ func validateValue(t *leafType, v leafValue, path string, out *[]string) error {
 }
 
 // validateLeafValue checks the raw JSON token of a value whose type is not a
-// union, leafref or identityref. It covers string length and patterns, integer
-// ranges (including the base-type width), decimal64 fraction-digits and ranges
-// (including the int64 range the fraction-digits scale implies), boolean and empty
-// shapes, enumeration and bits membership, and binary base64 + length.
+// union, leafref, identityref or instance-identifier. It covers string length and
+// patterns, integer ranges (including the base-type width), decimal64 fraction-digits
+// and ranges (including the int64 range the fraction-digits scale implies), boolean and
+// empty shapes, enumeration and bits membership, and binary base64 + length.
 func validateLeafValue(ti cambium.TypeInfo, raw json.RawMessage, path string, out *[]string) error {
 	switch r := ti.Resolved().(type) {
 	case cambium.ResolvedString:
@@ -123,11 +127,6 @@ func validateLeafValue(ti cambium.TypeInfo, raw json.RawMessage, path string, ou
 			return nil
 		}
 		checkLengthRanges(int64(len(decoded)), r.Length, path, out)
-	case cambium.ResolvedInstanceIdentifier:
-		// Only the shape: checkInstanceIdentifier looks for the node.
-		if _, ok := jsonStringValue(raw); !ok {
-			*out = append(*out, fmt.Sprintf("%s: expected a JSON string", path))
-		}
 	default:
 		// ResolvedUnknown or a future type: do not guess, do not false-flag.
 	}

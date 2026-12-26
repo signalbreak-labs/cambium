@@ -234,9 +234,10 @@ func TestDatatreePatternPredicateControls(t *testing.T) {
 	}
 }
 
-// Canonicalization removes an own-module identity qualifier. That changes an
-// easily disproven pattern candidate into the pinned resource witness. The value
-// belongs to the identityref since it was read, so nothing matches it again.
+// The own-module identity is an easily disproven pattern candidate with its qualifier,
+// and the pinned resource witness without it. The value belongs to the identityref
+// since it was read. It keeps the qualifier, because the matcher cannot tell whether
+// the string member would take the value without it.
 func TestDatatreePatternCanonicalIdentityBoundaries(t *testing.T) {
 	value := patternWitness()
 	for _, count := range []int{1000, 1001} {
@@ -272,19 +273,19 @@ func TestDatatreePatternCanonicalIdentityBoundaries(t *testing.T) {
 					datatree.FormatXML:      `<value xmlns="urn:pm" xmlns:p="urn:pm">p:` + value + `</value>`,
 				} {
 					tree := parse(t, mod, format, input)
-					check(t, tree, datatree.FormatXML, `<value xmlns="urn:pm">`+value+`</value>`)
-					check(t, tree, datatree.FormatJSONIETF, `{"pm:value":"`+value+`"}`)
+					check(t, tree, datatree.FormatXML, `<value xmlns="urn:pm" xmlns:p="urn:pm">p:`+value+`</value>`)
+					check(t, tree, datatree.FormatJSONIETF, `{"pm:value":"pm:`+value+`"}`)
 					if err := tree.Validate(); err != nil {
 						t.Error("the identity is not valid")
 					}
 				}
 			})
 			for _, tc := range []struct{ name, body, input, want string }{
-				{"leafListSort", `leaf-list value {` + union + `}`, `{"pm:value":["a","pm:` + value + `"]}`, `{"pm:value":["` + value + `","a"]}`},
+				{"leafListSort", `leaf-list value {` + union + `}`, `{"pm:value":["a","pm:` + value + `"]}`, `{"pm:value":["pm:` + value + `","a"]}`},
 				{
 					"listSort", `list item {key id;leaf other {type string;}leaf id {` + union + `}}`,
 					`{"pm:item":[{"other":"second","id":"a"},{"other":"first","id":"pm:` + value + `"}]}`,
-					`{"pm:item":[{"id":"` + value + `","other":"first"},{"id":"a","other":"second"}]}`,
+					`{"pm:item":[{"id":"pm:` + value + `","other":"first"},{"id":"a","other":"second"}]}`,
 				},
 			} {
 				t.Run(fmt.Sprintf("%s/%d/multi=%v", tc.name, count, multi), func(t *testing.T) {
@@ -292,7 +293,7 @@ func TestDatatreePatternCanonicalIdentityBoundaries(t *testing.T) {
 				})
 			}
 		}
-		for kind, want := range map[string]string{"leaf": `"` + value + `"`, "leaf-list": `["` + value + `"]`} {
+		for kind, want := range map[string]string{"leaf": `"pm:` + value + `"`, "leaf-list": `["pm:` + value + `"]`} {
 			t.Run(fmt.Sprintf("default/%s/%d", kind, count), func(t *testing.T) {
 				mod := patternModule(t, identity+kind+` value {`+union+`default 'p:`+value+`';}`)
 				tree := patternTree(t, mod, `{}`)

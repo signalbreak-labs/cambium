@@ -50,7 +50,7 @@ func walkMustWhen(view *dataView, n *xnode, out *[]string) error {
 				*out = append(*out, fmt.Sprintf("%s: %s", xnodePath(n), mustMessage(m)))
 			}
 		}
-		if err := checkInstanceIdentifier(view.root, n, out); err != nil {
+		if err := view.checkInstanceIdentifier(n, out); err != nil {
 			return fmt.Errorf("%s: %w", xnodePath(n), err)
 		}
 	}
@@ -71,8 +71,9 @@ type condition struct {
 	depth    int
 	excluded []cambium.SchemaNodeRef
 
-	// holder is the topmost data node that depends on the statement. It tells whether
-	// the statement is on state data, with one answer for all that is below it.
+	// holder is the topmost node that depends on the statement, which can be a choice
+	// or case. It tells whether the statement is on state data, with one answer for all
+	// that is below it.
 	holder cambium.SchemaNodeRef
 }
 
@@ -81,9 +82,9 @@ func conditions(sn cambium.SchemaNodeRef) []condition {
 	var out []condition
 	for _, w := range sn.Whens() {
 		c := condition{WhenConstraint: w, depth: w.ContextAncestorDepth(), excluded: w.ExcludedSubtreeRoots(), holder: sn}
-		for range c.depth - 1 {
-			if parent, ok := c.holder.DataParent(); ok {
-				c.holder = parent
+		for _, a := range sn.Ancestors() {
+			if slices.Contains(c.excluded, a) {
+				c.holder = a
 			}
 		}
 		out = append(out, c)
@@ -99,7 +100,7 @@ func conditions(sn cambium.SchemaNodeRef) []condition {
 			if w.ContextAncestorDepth() == 0 && !slices.ContainsFunc(out, func(c condition) bool {
 				return c.depth == 1 && c.Expression() == w.Expression() && c.SourceModule() == w.SourceModule()
 			}) {
-				out = append(out, condition{WhenConstraint: w, depth: 1, excluded: []cambium.SchemaNodeRef{parent}, holder: sn})
+				out = append(out, condition{WhenConstraint: w, depth: 1, excluded: []cambium.SchemaNodeRef{parent}, holder: parent})
 			}
 		}
 		sn = parent
@@ -152,11 +153,7 @@ func evalConstraint(ev *evaluator, expr string, c ectx) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	v, err := ev.eval(ast, c)
-	if err != nil {
-		return false, err
-	}
-	return v.toBool(), nil
+	return ev.evalBool(ast, c)
 }
 
 func mustMessage(m mustConstraintLike) string {
@@ -187,6 +184,11 @@ type patternEvaluationError struct{ err error }
 func (e *patternEvaluationError) Error() string { return e.err.Error() }
 func (e *patternEvaluationError) Unwrap() error { return e.err }
 
+func isMatcherError(err error) bool {
+	_, matcher := errors.AsType[*patternEvaluationError](err)
+	return matcher
+}
+
 type predicateResult uint8
 
 const (
@@ -201,7 +203,7 @@ const (
 func constraintDisposition(ev *evaluator, expr string, c ectx) (predicateResult, error) {
 	ok, err := evalConstraint(ev, expr, c)
 	if err != nil {
-		if _, matcher := errors.AsType[*patternEvaluationError](err); matcher {
+		if isMatcherError(err) {
 			return predicateFalse, err
 		}
 		return legacyUnsupported, nil

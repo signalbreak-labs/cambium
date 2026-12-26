@@ -51,18 +51,14 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		return boolVal(true), arity(0)
 	case "false":
 		return boolVal(false), arity(0)
-	case "not":
+	case "not", "boolean":
 		if err := arity(1); err != nil {
 			return xval{}, err
 		}
-		return boolVal(!args[0].toBool()), nil
-	case "boolean":
-		if err := arity(1); err != nil {
-			return xval{}, err
-		}
-		return boolVal(args[0].toBool()), nil
+		b, err := args[0].toBool()
+		return boolVal(b == (x.name == "boolean")), err
 	case "string":
-		return strVal(args[0].toStr()), arity(1)
+		return xval{kind: kStr, s: args[0].toStr(), from: args[0].from, part: args[0].part}, arity(1)
 	case "number":
 		return numVal(args[0].toNum()), arity(1)
 	case "count":
@@ -72,6 +68,9 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		if args[0].kind != kNodeset {
 			return xval{}, fmt.Errorf("count() requires a node-set")
 		}
+		if args[0].more {
+			return xval{}, errUnknown
+		}
 		return numVal(float64(len(args[0].ns))), nil
 	case "sum":
 		if err := arity(1); err != nil {
@@ -79,6 +78,9 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		}
 		if args[0].kind != kNodeset {
 			return xval{}, fmt.Errorf("sum() requires a node-set")
+		}
+		if args[0].more {
+			return xval{}, errUnknown
 		}
 		total := 0.0
 		for _, n := range args[0].ns {
@@ -89,10 +91,14 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 			total += parseXPathNumber(s)
 		}
 		return numVal(total), nil
-	case "position":
+	case "position", "last":
+		if c.pos == 0 {
+			return xval{}, errUnknown
+		}
+		if x.name == "last" {
+			return numVal(float64(c.size)), arity(0)
+		}
 		return numVal(float64(c.pos)), arity(0)
-	case "last":
-		return numVal(float64(c.size)), arity(0)
 	case "contains":
 		if err := arity(2); err != nil {
 			return xval{}, err
@@ -113,12 +119,12 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		for _, a := range args {
 			b.WriteString(a.toStr())
 		}
-		return strVal(b.String()), nil
+		return partOf(b.String(), args), nil
 	case "substring":
 		if len(args) < 2 || len(args) > 3 {
 			return xval{}, fmt.Errorf("substring() takes 2 or 3 arguments")
 		}
-		return strVal(xpathSubstring(args)), nil
+		return partOf(xpathSubstring(args), args), nil
 	case "floor":
 		if err := arity(1); err != nil {
 			return xval{}, err
@@ -146,6 +152,9 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		if args[0].kind != kNodeset {
 			return xval{}, fmt.Errorf("local-name() requires a node-set")
 		}
+		if args[0].more {
+			return xval{}, errUnknown
+		}
 		if len(args[0].ns) == 0 {
 			return strVal(""), arity(1)
 		}
@@ -171,6 +180,9 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		if args[0].kind != kNodeset {
 			return xval{}, fmt.Errorf("bit-is-set() requires a node-set")
 		}
+		if args[0].more {
+			return xval{}, errUnknown
+		}
 		if len(args[0].ns) == 0 {
 			return boolVal(false), nil
 		}
@@ -191,6 +203,20 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 	default:
 		return xval{}, fmt.Errorf("unsupported function %q", x.name)
 	}
+}
+
+// partOf returns the string s that a function has made from its arguments.
+func partOf(s string, args []xval) xval {
+	v := strVal(s)
+	for _, a := range args {
+		if a.part || a.from != nil && (a.from.isIdentity() || a.from.details().path != nil) {
+			if a.s == s {
+				return a // nothing has been added or left out
+			}
+			v.part = true
+		}
+	}
+	return v
 }
 
 // takesScalar reports whether a node-set that is argument i of a function is
@@ -217,16 +243,20 @@ func (ev *evaluator) evalDerivedFrom(value xval, targetQName string, orSelf bool
 		return boolVal(false), nil
 	}
 	for _, n := range value.ns {
-		if n.isIdentity() && (orSelf && n.identity == target || derivedFrom(n.identity, target)) {
+		if id := n.details().identity; n.isIdentity() && (orSelf && id == target || derivedFrom(id, target)) {
 			return boolVal(true), nil
 		}
+	}
+	if value.more {
+		return xval{}, errUnknown
 	}
 	return boolVal(false), nil
 }
 
 func (ev *evaluator) identityForQName(qname string) (cambium.Identity, bool, error) {
-	mod, local, ok := ev.resolveIdentityName(qname)
-	if !ok {
+	prefix, local, ok := cutQualifier(qname)
+	mod, known := ev.module.ResolvePrefix(prefix)
+	if !ok || !known {
 		return cambium.Identity{}, false, fmt.Errorf("unknown prefix in identity %q", qname)
 	}
 	id, ok := mod.Identity(local)
@@ -234,11 +264,20 @@ func (ev *evaluator) identityForQName(qname string) (cambium.Identity, bool, err
 }
 
 // derivedFrom goes from the identity to its bases, which are few. An identity can
-// have many that are derived from it.
+// have many that are derived from it. Two bases can share the bases above them.
 func derivedFrom(id, target cambium.Identity) bool {
-	return slices.ContainsFunc(id.Bases(), func(base cambium.Identity) bool {
-		return base == target || derivedFrom(base, target)
-	})
+	found := id.Bases()
+	for i := 0; i < len(found); i++ {
+		if found[i] == target {
+			return true
+		}
+		for _, base := range found[i].Bases() {
+			if !slices.Contains(found, base) {
+				found = append(found, base)
+			}
+		}
+	}
+	return false
 }
 
 func identityQName(id cambium.Identity) string {

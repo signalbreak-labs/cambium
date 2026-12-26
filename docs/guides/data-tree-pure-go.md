@@ -125,7 +125,9 @@ Leaf values are held in their canonical form, as libyang stores them, whichever
 format and lexical form they arrive in: decimal64 `45.50` becomes `45.5` (and `0`
 becomes `0.0`), integers lose signs and leading zeros (`"+007"` is `"7"`), bits are
 listed in position order, and an identityref naming one of the leaf's own
-module's identities drops its module qualifier. `LeafValue` and `LeafListValues`
+module's identities drops its module qualifier. In a union it keeps the qualifier
+(RFC 7951 §6.8), or a prefix in XML, if an earlier member type would accept the value
+without it. `LeafValue` and `LeafListValues`
 return these canonical JSON_IETF tokens. A value that is invalid for its type is
 kept exactly as written, so `Validate` reports it. Integer and decimal64 text
 longer than 256 characters is rejected as invalid before any numeric parsing.
@@ -140,7 +142,8 @@ Values that name other modules convert at the format boundary:
 - **instance-identifier** — held in canonical JSON_IETF form
   (`/mod:top/list[key='v']`, module names only where the module changes). XML
   input prefixes are resolved in scope and output qualifies every node with its
-  module's prefix, declared on the element. A path that does not resolve against
+  module's prefix, declared on the element. If two modules in one path have the same
+  prefix, the second one gets a number after it. A path that does not resolve against
   the schema is kept as written.
 
 `ordered-by system` lists and leaf-lists are sorted when parsed, so navigation,
@@ -157,9 +160,9 @@ printed as the string it was written as.
 ## Validation and defaults
 
 **A nil result covers only the checks that ran.** `Validate` silently skips
-unsupported expressions and paths. For example, a leafref with a predicate
-such as `/m:user[m:name=current()/../m:sel]/m:name` can pass even when its
-target is missing. Callers cannot distinguish that skip from a successful
+unsupported expressions and paths. For example, a leaf of type leafref with a
+predicate such as `/m:user[m:name=current()/../m:sel]/m:name` can pass even when
+its target is missing. Callers cannot distinguish that skip from a successful
 lookup through the return value. In vendor-compatible mode, also check
 `cambium.ResolvedString.Unenforced` for patterns omitted at schema load time.
 For admission decisions that require full validation, load the schema in
@@ -182,13 +185,14 @@ on the device. Verify those patterns separately.
   cyclic target chains retained by vendor-compatible schema loading. An evaluation
   error stops validation before the `must`/`when` pass and carries any ordinary
   violations already found. The option checks leaves and leaf-lists whose resolved
-  type is a required leafref, including typedefs. Leafref members of unions are
-  outside its scope. A leafref with `require-instance false` needs no target.
+  type is a required leafref, including typedefs. Leafref members of unions do not
+  depend on it (see [unions](#unions)). A leafref with `require-instance false` needs
+  no target.
   The zero-value options run the same checks as `Validate()`.
   When a selector or target depends on a schema default, call `ApplyDefaults()`,
   check its error, then call `ValidateWithOptions` on the same tree.
-  Each reference can scan every candidate row. Measure validation time on
-  representative data before enabling this option on large lists.
+  The rows of a list are looked up by their keys, so the time grows with the number of
+  references and rows, not with the product of both.
 - `(*Tree).ApplyDefaults() error` fills absent leaves and leaf-lists with their schema
   defaults inside the data that is present. On error, the original tree (including
   nested values and ordering) is unchanged.
@@ -233,19 +237,27 @@ Within the supported subset, validation applies the following RFC 7950 rules.
   compare canonical values, so `"01"` equals `"1"` and an identityref names the
   same identity with or without its module (`"one"` in its own module's leaf,
   `"m:one"` elsewhere).
-- **Unions** (§9.12) — a value belongs to the first member type that accepts it as it
-  is written. Two values with the same canonical text but different member types are
-  different, for duplicates, list keys, `unique`, and the keys in an
-  instance-identifier. A leafref compares only the canonical text, like libyang. Text
-  such as `/var/log` is an instance-identifier only if its names have the
-  qualifiers that the encoding demands and the schema can have the node.
-- **`require-instance`** (§9.13) — the names in a value are module names in JSON_IETF
-  (RFC 7951 §6.11) and prefixes of the document in XML. The check is skipped if the
-  value names a module that neither the tree nor an import has.
+- **Unions** (§9.12) — see [below](#unions).
+- **instance-identifier** (§9.13) — a value must have the form that the encoding
+  demands, also with `require-instance false`. In JSON_IETF, the first name and each
+  name in another module than its parent has a module name, and no other name has one,
+  not even a key (RFC 7951 §6.11). In XML, each name has a prefix of the document
+  (§9.13.2). The schema must have the node. A list needs all of its keys once, and a
+  configuration leaf-list its value. A position such as `[1]` is only for state data
+  and lists without keys. Like libyang, `datatree` also accepts white space between
+  the parts, a number without quotes, and a position for state data with keys.
+- **`require-instance`** (§9.13) — the check is skipped if the value names a module that
+  neither the tree nor an import has. Like libyang, and unlike §9.13, a configuration
+  leaf may refer to state data. Its `must` and `when` still do not see that data.
 - **Names in comparisons** (§6.4.1, §9.10.3) — in `../if:type = 'ianaift:lag'`, the
   prefix in the string is one of the module that the expression is written in,
   not of the document. The same holds for a comparison with an
-  instance-identifier, and for both types inside a union.
+  instance-identifier, and for both types inside a union. The name of an import is no
+  prefix. The text of a node is no such string: a leaf of type `string` with the text
+  `ianaift:lag` is not equal to that identity, but one with `iana-if-type:lag` is. The
+  result of `string()` for an identityref or instance-identifier node is compared like the
+  node itself. If `concat()` or `substring()` changes such a text, a comparison with one of
+  these types is skipped.
 - **`when` on a data node** (§7.21.5) is evaluated with a dummy node, which has
   no value and no children, in place of all instances of that node, also of those
   below other parents. The dummy is there also if the node is absent, so
@@ -253,7 +265,8 @@ Within the supported subset, validation applies the following RFC 7950 rules.
   `choice`, or `case` applies to all nodes below it, also at the top level.
 - **State data in constraints** (§6.4.1) — a `must` or `when` on configuration data
   does not see `config false` nodes. One on a `config false` node sees everything.
-  For a `when` that several nodes depend on, the topmost data node decides.
+  For a `when` that several nodes depend on, the topmost of them decides, which can be
+  a `choice` or `case`. The shorthand for a `case` makes no difference.
 
 Defaults are in use as RFC 7950 §7.6.1 and §7.9.3 define: in a choice, only in
 the case whose data exists or, when no case has data, in the default case
@@ -261,6 +274,32 @@ the case whose data exists or, when no case has data, in the default case
 put in canonical order. `must` and `when` do not yet see default values or
 absent non-presence containers the way libyang, which instantiates them before
 validating, does.
+
+### Unions
+
+A value belongs to the first member type that accepts it as it is written. Two values
+with the same canonical text but different member types are different, for duplicates,
+list keys, `unique`, and the keys in an instance-identifier. A leafref compares only the
+canonical text, like libyang. Text such as `/var/log` is an instance-identifier only if
+it is a valid one for the encoding and the schema.
+
+A `leafref` or `instance-identifier` member with `require-instance true` accepts a value
+only if the tree has the node, also where the path of the leafref has predicates. If it
+does not, the next member type is tried, and a value that no member accepts is an error.
+`Parse`, `ApplyDefaults`, and `Validate` each decide this again from the text as it was
+written, so a default can change the member of a value. The order of the nodes makes no
+difference. If a path cannot be evaluated or names a module that is not known, the node
+is taken to exist. The same holds if the values of two unions depend on each other, and
+no other node decides.
+
+If a leafref refers to a leaf with a union, the value has the member type that it would
+have in that leaf. A member there that accepts it without a condition is the last one that
+the leafref tries.
+
+The canonical text does not always tell the member type. With a string of the pattern
+`up active` before a type `bits`, the bits `active up` are written as `up active`, which
+is the string when it is read again. libyang does the same. Only an identity can keep its
+module name to avoid this.
 
 ## Supported scope and limitations
 
@@ -285,8 +324,10 @@ several modules. It does **not** yet handle:
     predicate after a parenthesis or a function call, such as `(//m:x)[1]`;
   - the string-value and the children of an `anydata` or `anyxml` node that is not
     empty. A test for the node itself works, such as `../m:any`. A path such as
-    `//m:x` is skipped only if some content has a member `x` of that module, or of
-    a module that the content does not tell;
+    `//m:x` needs the content only if that has a member `x` of that module, or of
+    a module that the content does not tell. Even then, a node outside of the content
+    is enough for a result that no other node can change: `//m:x = 'a'` is true if one
+    is equal, but `count(//m:x)` is skipped;
   - a comparison of two instance-identifiers that do not resolve against the schema,
     because they name a module that is not known, if they may be two forms of one
     path. The types of the keys are then not known, so `[k='1']` and `[k='01']` may
@@ -297,7 +338,7 @@ several modules. It does **not** yet handle:
   error. Operational errors from supported `re-match` expressions are returned;
   unreachable operands of `and`/`or` stay unevaluated.
 - The string-value of an identityref or instance-identifier in XPath functions.
-  `string()`, `starts-with()`, and the like read it in its JSON_IETF form, not with
+  `starts-with()`, `string-length()`, and the like read it in its JSON_IETF form, not with
   the prefixes that RFC 7950 §9.10.3 and §9.13.2 define, so they can give a **wrong
   result**. Compare the node itself, or use `derived-from-or-self()` for an
   identityref.
