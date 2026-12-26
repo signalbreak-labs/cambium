@@ -406,6 +406,16 @@ Backend/data-tier fixtures where both sides have a comparable backend.
     schema mirror. Dependency discovery can affect this order. Reading names
     leaves the freeze state unchanged. The snapshot survives later loads
     and context closure.
+  - The backend's `Context.SchemaShape(path, maxNodes)` copies one compiled
+    data subtree without constructing the rich schema mirror. The absolute
+    path starts with a module-qualified name, inherits the previous module
+    on unqualified steps and includes choice and case steps. No predicates,
+    operations or notifications are supported. Fields are in schema preorder,
+    starting at depth zero. The caller owns the result across loads and
+    closure. A nonpositive or exceeded node limit yields
+    `ErrSchemaShapeLimit`. Errors return no fields. The snapshot describes
+    structure and outer leaf types only. Use the full handles for resolved
+    types, restrictions and other semantic metadata.
 - **B · Schema introspection.** `Module` and `SchemaNodeRef` are borrowed handles with goyang-grade
   metadata (module namespace/prefix/revision/header text, node name, kind,
   config, status, mandatory, presence, description, units, default, min/max

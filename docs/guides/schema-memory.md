@@ -89,3 +89,55 @@ first call currently builds a Go mirror of the whole loaded forest. Augmented
 nodes appear beneath their target. For example, Junos system configuration
 is under `junos-conf-root`'s `configuration` container, with
 `junos-conf-system` as its defining module.
+
+## Reading one compiled subtree
+
+For a structural inventory, call `SchemaShape` on a loaded libyang context.
+It copies only the selected subtree into a caller-owned slice. The call
+leaves the context's load and freeze state unchanged. The snapshot stays
+valid across later module loads and `Close`. Request a new snapshot to
+see new augments or deviations.
+
+```go
+const path = "/junos-conf-root:configuration/junos-conf-system:system/ntp"
+fields, err := ctx.SchemaShape(path, 1000)
+if err != nil {
+    return err
+}
+for _, field := range fields {
+    fmt.Printf("%s%s:%s\n", strings.Repeat("  ", field.Depth), field.Module, field.Name)
+}
+```
+
+Use absolute schema paths. Specify the **module name** on the first step
+and wherever the defining module changes. An unqualified step inherits
+its parent's module. Include choice and case names, even implicit cases.
+Predicates, wildcards, operation trees and notifications are unsupported.
+
+The root has depth zero. Children follow their parent in compiled schema
+order, including choices, cases and list keys. Ancestors above the selected
+root are omitted. These rules differ from a pure-Go projection with
+`FlattenChoices` enabled, which keeps the ancestors and flattens choices
+and cases.
+
+Supply a positive node limit including the root. A nonpositive limit or a
+larger subtree returns an error matching
+`errors.Is(err, libyangbackend.ErrSchemaShapeLimit)` and no partial result.
+String lengths vary, so the limit bounds the field count only.
+
+Use `SchemaField.BaseType` for the outer built-in type. A union remains
+a union and a leafref remains a leafref. Use `Schema` for restrictions,
+resolved targets, defaults and identities, or [the constraint census](constraint-census.md)
+for compiled constraints. A snapshot alone cannot determine which data
+values are valid.
+
+The vendor tests compare every field with the rich schema mirror. The
+Junos test loads all 32 configuration modules and builds its reference
+separately using the two modules contributing to `system` in this corpus.
+Set both `CAMBIUM_JUNOS` and `CAMBIUM_OPENCONFIG` as described in the
+[corpus setup](constraint-census.md#reproduce-the-vendor-census).
+After building the engine, run the tests from `go/`.
+
+```sh
+CGO_ENABLED=1 go test -count=1 -v -tags vendormodels ./libyangbackend -run '^TestSchemaShape'
+```

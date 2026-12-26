@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- [`libyangbackend.Context.SchemaShape`](docs/guides/schema-memory.md#reading-one-compiled-subtree)
+  copies a selected subtree in schema order with an explicit node limit,
+  without building the full Go schema mirror (#73).
 - [Source corrections](docs/guides/source-corrections.md) apply named
   normalizers and targeted deviation removals to a module snapshot.
   Both loaders report applied edits and reject unused corrections.

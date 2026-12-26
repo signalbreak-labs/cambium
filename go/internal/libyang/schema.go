@@ -1435,6 +1435,28 @@ func isUserOrderedSchema(kind uint16, flags uint32) bool {
 	return (kind == lysList || kind == lysLeafList) && flags&lysOrdByUser != 0
 }
 
+func schemaConfig(flags uint32) RawConfig {
+	switch flags & lysConfigMask {
+	case lysConfigR:
+		return RawConfigRo
+	case lysConfigW:
+		return RawConfigRw
+	default:
+		return RawConfigUnset
+	}
+}
+
+func schemaStatus(flags uint32) RawStatus {
+	switch flags & lysStatusMask {
+	case lysStatusDeprc:
+		return RawStatusDeprecated
+	case lysStatusObslt:
+		return RawStatusObsolete
+	default:
+		return RawStatusCurrent
+	}
+}
+
 func walkSchemaSiblings(first, parent *C.struct_lysc_node) []RawSchemaNode {
 	var out []RawSchemaNode
 	cur := first
@@ -1442,25 +1464,7 @@ func walkSchemaSiblings(first, parent *C.struct_lysc_node) []RawSchemaNode {
 		flags := uint32(cur.flags)
 		nt := uint16(cur.nodetype)
 
-		var cfg RawConfig
-		switch flags & lysConfigMask {
-		case lysConfigR:
-			cfg = RawConfigRo
-		case lysConfigW:
-			cfg = RawConfigRw
-		default:
-			cfg = RawConfigUnset
-		}
-
-		var status RawStatus
-		switch flags & lysStatusMask {
-		case lysStatusDeprc:
-			status = RawStatusDeprecated
-		case lysStatusObslt:
-			status = RawStatusObsolete
-		default:
-			status = RawStatusCurrent
-		}
+		cfg, status := schemaConfig(flags), schemaStatus(flags)
 
 		var minVal, maxVal uint32
 		C.cam_lysc_node_min_max(cur, (*C.uint32_t)(unsafe.Pointer(&minVal)), (*C.uint32_t)(unsafe.Pointer(&maxVal)))
