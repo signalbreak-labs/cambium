@@ -629,6 +629,33 @@ func TestWhenIgnoresMissingMandatoryNode(t *testing.T) {
 	}
 }
 
+// Opaque parsing keeps an invalid value as a node without a schema. Functions
+// that read the stored value directly must not dereference that schema.
+func TestValidateReadsOpaqueNode(t *testing.T) {
+	for _, tc := range []struct{ name, leaf, expr string }{
+		{"enum", "enumeration {enum x;}", "enum-value(/m:p/m:a) = 0"},
+		{"bits", "bits {bit x;}", "bit-is-set(/m:p/m:a, 'x')"},
+		{"leafref", "leafref {path '/m:n';}", "deref(/m:p/m:a)"},
+	} {
+		for _, kind := range []string{"must", "when"} {
+			t.Run(tc.name+"/"+kind, func(t *testing.T) {
+				ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m; leaf n {type uint8;}
+ container p {leaf a {type %s} leaf z {%s %q; type string;}}}`, tc.leaf, kind, tc.expr))
+				tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Opaque: true, ParseOnly: true}, []byte(`{"m:p":{"a":"zz","z":"v"}}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tree.Close()
+				var ve *b.ValidationErrors
+				if err := tree.Validate(b.ValidateMode{}); !errors.As(err, &ve) {
+					t.Fatalf("want validation errors, got %v", err)
+				}
+			})
+		}
+	}
+}
+
 // Defaults are added module by module, and a conditional default is
 // provisional until its own condition is checked. No condition may read
 // either too early.

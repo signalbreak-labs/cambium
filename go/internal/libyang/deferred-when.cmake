@@ -98,9 +98,32 @@ replace_once([=[
             }
 ]=])
 
+# Data from an extension, such as a mounted schema, ends the walk of the whole
+# top-level tree. Its callback validates all of the mounted siblings. Skip only
+# those, so that the nodes after them are validated too.
+replace_once([=[
+            /* validate using the extension instance callback */
+            return lyd_validate_tree_ext(node, NULL, ext_val);
+]=] [=[
+            /* validate using the extension instance callback, once for all the siblings */
+            if (!node->prev->next || !(node->prev->flags & LYD_EXT)) {
+                r = lyd_validate_tree_ext(node, NULL, ext_val);
+                LY_CHECK_ERR_GOTO(r, rc = r, cleanup);
+            }
+            LYD_TREE_DFS_continue = 1;
+            goto next_node;
+]=])
 # The pinned engine resolves conditions after each module, before later modules
 # add their defaults. Resolve them once, after every selected module. Parsing
 # comes through here too (see lyd_parse below), so no caller supplies queues.
+replace_once([=[
+    assert(tree && ctx);
+    assert((node_when_p && node_types_p && meta_types_p && ext_val_p) ||
+            (!node_when_p && !node_types_p && !meta_types_p && !ext_val_p));
+]=] [=[
+    assert(tree && ctx);
+    assert(!node_when_p && !node_types_p && !meta_types_p && !ext_val_p);
+]=])
 replace_once([=[
         /* finish incompletely validated terminal values/attributes and when conditions */
         r = lyd_validate_unres(first2, mod, LYD_TYPE_DATA_YANG, node_when_p, 0, node_types_p, meta_types_p,
@@ -339,9 +362,10 @@ replace_once([=[
     if (!node) {
         /* fake container */
 ]=])
-# These functions read the stored value without casting it to a string.
+# These functions read the stored value without casting it to a string. An
+# opaque node has no schema to say what that value is.
 replace_once("    if (args[0]->used && (args[0]->val.nodes[0].node->schema->nodetype & LYD_NODE_TERM)) {"
-             "    if (args[0]->used && !cam_when_hides(set, args[0]->val.nodes[0].node) &&
+             "    if (args[0]->used && args[0]->val.nodes[0].node->schema && !cam_when_hides(set, args[0]->val.nodes[0].node) &&
             (args[0]->val.nodes[0].node->schema->nodetype & LYD_NODE_TERM)) {")
 replace_once([=[
     lyxp_set_free_content(set);
@@ -350,14 +374,14 @@ replace_once([=[
         sleaf = (struct lysc_node_leaf *)leaf->schema;
         ret = xpath_deref_type(]=] [=[
     lyxp_set_free_content(set);
-    if (args[0]->used && !cam_when_hides(set, args[0]->val.nodes[0].node)) {
+    if (args[0]->used && args[0]->val.nodes[0].node->schema && !cam_when_hides(set, args[0]->val.nodes[0].node)) {
         leaf = (struct lyd_node_term *)args[0]->val.nodes[0].node;
         sleaf = (struct lysc_node_leaf *)leaf->schema;
         ret = xpath_deref_type(]=])
 replace_once("            if (!sleaf || !(sleaf->nodetype & LYD_NODE_TERM)) {"
              "            if (!sleaf || !(sleaf->nodetype & LYD_NODE_TERM) || cam_when_hides(set, &leaf->node)) {")
 replace_once("        if ((sleaf->nodetype & (LYS_LEAF | LYS_LEAFLIST)) && (sleaf->type->basetype == LY_TYPE_ENUM)) {"
-             "        if (!cam_when_hides(set, &leaf->node) && (sleaf->nodetype & (LYS_LEAF | LYS_LEAFLIST)) &&
+             "        if (sleaf && !cam_when_hides(set, &leaf->node) && (sleaf->nodetype & (LYS_LEAF | LYS_LEAFLIST)) &&
                 (sleaf->type->basetype == LY_TYPE_ENUM)) {")
 replace_once("            if (!set->val.nodes[i].node->schema || (set->val.nodes[i].node->schema->nodetype & (LYS_LEAF | LYS_LEAFLIST))) {"
              "            if (!cam_when_hides(set, set->val.nodes[i].node) && (!set->val.nodes[i].node->schema ||
@@ -460,7 +484,11 @@ replace_once([=[
                 &lydctx->ext_val, NULL);
         LY_CHECK_ERR_GOTO(r, rc = r, cleanup);
 ]=] [=[
-        r = lyd_validate(first_p, NULL, ctx, val_opts, 1, NULL, NULL, NULL, NULL, NULL);
+        /* Validation moves this pointer to the first sibling. Below a parent that
+         * can be a node of the caller, not one that was parsed. */
+        struct lyd_node *first = parsed.count ? parsed.dnodes[0] : NULL;
+
+        r = lyd_validate(parent && first ? &first : first_p, NULL, ctx, val_opts, 1, NULL, NULL, NULL, NULL, NULL);
         if ((rc == LY_EVALID) && (r == LY_EINCOMPLETE)) {
             goto cleanup;
         }
