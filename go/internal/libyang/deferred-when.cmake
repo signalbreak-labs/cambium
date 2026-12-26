@@ -81,6 +81,46 @@ replace_once("                node->flags |= LYD_WHEN_TRUE;"
 replace_once("node_when, val_opts, when_xp_opts, node_types, diff);"
              "node_when, val_opts, when_xp_opts, node_types, meta_types, diff);")
 
+# In MultiError mode a default may depend on a failed condition from a
+# previous module. Carry that result into the next pass so it can still check
+# types and independent constraints. Keep other callers' entry point intact.
+set(unres_args [=[struct lyd_node **tree, const struct lys_module *mod, enum lyd_type data_type,
+        struct ly_set *node_when, uint32_t when_xp_opts, struct ly_set *node_types, struct ly_set *meta_types,
+        struct ly_set *ext_val, uint32_t val_opts, struct lyd_node **diff]=])
+replace_once("LY_ERR
+lyd_validate_unres(${unres_args})
+{
+    LY_ERR r, rc = LY_SUCCESS;" "static LY_ERR cam_validate_unres(LY_ERR rc, ${unres_args});
+
+LY_ERR
+lyd_validate_unres(${unres_args})
+{
+    return cam_validate_unres(LY_SUCCESS, tree, mod, data_type, node_when, when_xp_opts, node_types, meta_types,
+            ext_val, val_opts, diff);
+}
+
+static LY_ERR
+cam_validate_unres(LY_ERR rc, ${unres_args})
+{
+    LY_ERR r;")
+
+# Parse-time queues can also stop making progress. A cycle through a
+# descendant selector need not have been caught by the schema compiler.
+replace_once([=[
+            /* there could have been no cyclic when dependencies, checked during compilation */
+            assert((rc == LY_EVALID) && (val_opts & LYD_VALIDATE_MULTI_ERROR));
+
+            /* when condition was validated and it is not satisfied, error printed, if kept in the set the following
+             * unres (for the next module) can fail this assert */
+]=] [=[
+            if (!rc && !(val_opts & LYD_VALIDATE_OPERATIONAL)) {
+                LOGERR(LYD_CTX(node_when->dnodes[0]), LY_EINCOMPLETE, "Unresolved when condition on %s.",
+                        node_when->dnodes[0]->schema->name);
+                rc = LY_EINCOMPLETE;
+                goto cleanup;
+            }
+]=])
+
 # Both standalone entry points own their queues. With a module selected,
 # only that module contributes nodes. Parser and operation queues stay local.
 replace_once("    uint32_t i = 0, impl_opts;" [=[
@@ -101,8 +141,8 @@ replace_once([=[
                 next = *tree;
             }
         } else {
-            r = lyd_validate_unres(first2, mod, LYD_TYPE_DATA_YANG, node_when_p, 0, node_types_p, meta_types_p,
-                    ext_val_p, val_opts, diff);
+            r = cam_validate_unres(rc, first2, mod, LYD_TYPE_DATA_YANG, node_when_p, 0, node_types_p,
+                    meta_types_p, ext_val_p, val_opts, diff);
         }
         LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
     }
@@ -184,17 +224,44 @@ replace_once([=[
             LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
 ]=] [=[
             r = lyd_validate_final_r(first, NULL, NULL, mod, NULL, val_opts, 0, 0, getnext_ht);
-            if (standalone && (rc == LY_EVALID) && (r == LY_EINCOMPLETE)) {
+            if ((rc == LY_EVALID) && (r == LY_EINCOMPLETE)) {
                 continue;
             }
             LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
 ]=])
+# The XPath evaluator needs to know which condition it is resolving.
+replace_once([=[
+            r = lyxp_eval(LYD_CTX(node), when->cond, schema->module, LY_VALUE_SCHEMA_RESOLVED, when->prefixes,
+                    ctx_node, ctx_node, tree, NULL, &xp_set, LYXP_SCHEMA | xpath_opts);
+]=] [=[
+            r = cam_xpath_eval(LYD_CTX(node), when->cond, schema->module, LY_VALUE_SCHEMA_RESOLVED, when->prefixes,
+                    ctx_node, ctx_node, tree, NULL, &xp_set, LYXP_SCHEMA | xpath_opts, when);
+]=])
 file(WRITE "${SOURCE}" "${source}")
+
+# Carry the evaluated when with the rest of the XPath context.
+get_filename_component(directory "${SOURCE}" DIRECTORY)
+set(header "${directory}/xpath.h")
+file(SHA256 "${header}" digest)
+if(NOT digest STREQUAL "03b9b29aa0632250dbccf69e40e3ef119225bc680c6ac8b2f2e34f5c04101c03")
+    message(FATAL_ERROR "Review the libyang XPath context workaround for this version")
+endif()
+file(READ "${header}" source)
+replace_once("    enum lyxp_node_type root_type;          /**< Type of root node. */"
+             "    const struct lysc_when *when;           /**< Condition being evaluated, if any. */
+    enum lyxp_node_type root_type;          /**< Type of root node. */")
+set(eval_args [=[const struct ly_ctx *ctx, const struct lyxp_expr *exp, const struct lys_module *cur_mod,
+        LY_VALUE_FORMAT format, void *prefix_data, const struct lyd_node *cur_node, const struct lyd_node *ctx_node,
+        const struct lyd_node *tree, const struct lyxp_var *vars, struct lyxp_set *set, uint32_t options]=])
+replace_once("LY_ERR lyxp_eval(${eval_args});" "LY_ERR lyxp_eval(${eval_args});
+
+LY_ERR cam_xpath_eval(${eval_args},
+        const struct lysc_when *when);")
+file(WRITE "${header}" "${source}")
 
 # For //name, the initial child expansion is only a traversal frontier.
 # Wait on conditions of actual matches and their ancestors. An unrelated
 # conditional sibling must not prevent the expression from resolving.
-get_filename_component(directory "${SOURCE}" DIRECTORY)
 set(xpath "${directory}/xpath.c")
 file(SHA256 "${xpath}" digest)
 if(NOT digest STREQUAL "fc5b382e7510a25a11f6b002fc9d74ec44dec55ff1d91fc32af535adbe8e4310")
@@ -203,20 +270,165 @@ endif()
 file(READ "${xpath}" source)
 replace_once("    rc = xpath_pi_node(set, LYXP_AXIS_CHILD, options);"
              "    rc = xpath_pi_node(set, LYXP_AXIS_CHILD, options | LYXP_IGNORE_WHEN);")
+replace_once("    new->cur_node = set->cur_node;"
+             "    new->cur_node = set->cur_node;
+    new->when = set->when;")
+replace_once("LY_ERR
+lyxp_eval(${eval_args})
+{" "LY_ERR
+lyxp_eval(${eval_args})
+{
+    return cam_xpath_eval(ctx, exp, cur_mod, format, prefix_data, cur_node, ctx_node, tree, vars, set, options, NULL);
+}
+
+LY_ERR
+cam_xpath_eval(${eval_args},
+        const struct lysc_when *when)
+{")
+replace_once("    set->cur_node = cur_node;"
+             "    set->cur_node = cur_node;
+    set->when = when;")
 replace_once([=[
-            rc = moveto_node_check(elem, LYXP_NODE_ELEM, set, ncname, ncname_len, moveto_mod, options);
+    LY_CHECK_GOTO(rc = lyxp_eval(set->ctx, val_exp, set->cur_mod, set->format, set->prefix_data, set->cur_node,
+            ctx_node, set->tree, NULL, &set2, 0), cleanup);
 ]=] [=[
-            rc = moveto_node_check(elem, LYXP_NODE_ELEM, set, ncname, ncname_len, moveto_mod, options);
-            if (!rc && !(options & LYXP_IGNORE_WHEN)) {
-                for (const struct lyd_node *p = elem->parent; p; p = p->parent) {
-                    if (p->schema && (p != set->cur_node) && !(p->flags & LYD_WHEN_TRUE) && lysc_has_when(p->schema)) {
-                        rc = LY_EINCOMPLETE;
-                        break;
-                    }
+    LY_CHECK_GOTO(rc = cam_xpath_eval(set->ctx, val_exp, set->cur_mod, set->format, set->prefix_data, set->cur_node,
+            ctx_node, set->tree, NULL, &set2, 0, set->when), cleanup);
+]=])
+
+# RFC 7950 section 7.21.5 hides every node whose existence depends on the
+# condition being evaluated. Waiting for such a node would never finish.
+#
+# Descendant, following and preceding axes can also bypass a conditional
+# parent without selecting it. Stop at an ancestor shared with the context.
+# Removing that ancestor removes the context as well.
+replace_once([=[
+/**
+ * @brief Check @p node as a part of NameTest processing.
+]=] [=[
+static ly_bool
+cam_when_governs(const struct lysc_when *when, const struct lysc_node *schema)
+{
+    struct lysc_when **list;
+    LY_ARRAY_COUNT_TYPE u;
+
+    if (!when) {
+        return 0;
+    }
+    do {
+        list = lysc_node_when(schema);
+        LY_ARRAY_FOR(list, u) {
+            if (list[u] == when) {
+                return 1;
+            }
+        }
+        schema = schema->parent;
+    } while (schema && (schema->nodetype & (LYS_CASE | LYS_CHOICE)));
+
+    return 0;
+}
+
+static ly_bool
+cam_contains(const struct lyd_node *parent, const struct lyd_node *node)
+{
+    while (node && (node != parent)) {
+        node = node->parent;
+    }
+    return node ? 1 : 0;
+}
+
+/**
+ * @brief Check @p node as a part of NameTest processing.
+]=])
+replace_once([=[
+        const char *node_name, uint32_t node_name_len, const struct lys_module *moveto_mod, uint32_t options)
+]=] [=[
+        const char *node_name, uint32_t node_name_len, const struct lys_module *moveto_mod, enum lyxp_axis axis,
+        uint32_t options)
+]=])
+replace_once("moveto_node_check(iter, iter_type, set, ncname, ncname_len, moveto_mod, options);"
+             "moveto_node_check(iter, iter_type, set, ncname, ncname_len, moveto_mod, axis, options);")
+replace_once("moveto_node_check(elem, LYXP_NODE_ELEM, set, ncname, ncname_len, moveto_mod, options);"
+             "moveto_node_check(elem, LYXP_NODE_ELEM, set, ncname, ncname_len, moveto_mod, LYXP_AXIS_DESCENDANT, options);")
+replace_once([=[
+    if (!(options & LYXP_IGNORE_WHEN) && lysc_has_when(schema) && !(node->flags & LYD_WHEN_TRUE) &&
+            (node != set->cur_node)) {
+        return LY_EINCOMPLETE;
+    }
+]=] [=[
+    if (!(options & LYXP_IGNORE_WHEN) && (node != set->cur_node)) {
+        ly_bool pending = !(node->flags & LYD_WHEN_TRUE) && lysc_has_when(schema);
+
+        if (cam_when_governs(set->when, schema)) {
+            return LY_ENOT;
+        }
+        if ((axis == LYXP_AXIS_DESCENDANT) || (axis == LYXP_AXIS_DESCENDANT_OR_SELF) ||
+                (axis == LYXP_AXIS_FOLLOWING) || (axis == LYXP_AXIS_PRECEDING)) {
+            for (const struct lyd_node *p = node->parent; p && !cam_contains(p, set->cur_node); p = p->parent) {
+                if (!p->schema) {
+                    continue;
+                }
+                if (cam_when_governs(set->when, p->schema)) {
+                    return LY_ENOT;
+                }
+                if (!(p->flags & LYD_WHEN_TRUE) && lysc_has_when(p->schema)) {
+                    pending = 1;
                 }
             }
-            if (rc == LY_EINCOMPLETE) {
-                lyxp_set_free_content(&ret_set);
+        }
+        if (pending) {
+            return LY_EINCOMPLETE;
+        }
+    }
+]=])
+# Named child steps find a single instance by hash. Apply the same rules,
+# including visibility of the context node.
+replace_once([=[
+        if (!(options & LYXP_IGNORE_WHEN) && sub && lysc_has_when(sub->schema) && !(sub->flags & LYD_WHEN_TRUE)) {
+            ret = LY_EINCOMPLETE;
+            goto cleanup;
+        }
+]=] [=[
+        if (!(options & LYXP_IGNORE_WHEN) && sub && sub->schema && (sub != set->cur_node)) {
+            if (cam_when_governs(set->when, sub->schema)) {
+                continue;
             }
+            if (lysc_has_when(sub->schema) && !(sub->flags & LYD_WHEN_TRUE)) {
+                ret = LY_EINCOMPLETE;
+                goto cleanup;
+            }
+        }
+]=])
+replace_once([=[
+            } else if (rc == LY_EINCOMPLETE) {
+                return rc;
+            } else if (rc == LY_EINVAL) {
+                goto skip_children;
+]=] [=[
+            } else if (rc == LY_EINCOMPLETE) {
+                lyxp_set_free_content(&ret_set);
+                return rc;
+            } else if (rc == LY_EINVAL) {
+                goto skip_children;
 ]=])
 file(WRITE "${xpath}" "${source}")
+
+# MultiError can record an invalid value before the validation pass even
+# starts. Preserve that result if a later condition cannot be resolved.
+set(parser "${directory}/tree_data.c")
+file(SHA256 "${parser}" digest)
+if(NOT digest STREQUAL "50faf280f5b59eeb128d4cecc897caf24d74f7894565503ad0174a9e33fe8c9b")
+    message(FATAL_ERROR "Review the libyang parse diagnostics workaround for this version")
+endif()
+file(READ "${parser}" source)
+replace_once([=[
+                &lydctx->ext_val, NULL);
+        LY_CHECK_ERR_GOTO(r, rc = r, cleanup);
+]=] [=[
+                &lydctx->ext_val, NULL);
+        if ((rc == LY_EVALID) && (r == LY_EINCOMPLETE)) {
+            goto cleanup;
+        }
+        LY_CHECK_ERR_GOTO(r, rc = r, cleanup);
+]=])
+file(WRITE "${parser}" "${source}")

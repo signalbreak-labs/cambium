@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	b "github.com/signalbreak-labs/cambium/go/libyangbackend"
@@ -373,18 +374,30 @@ func TestValidateConditionalMandatoryMultiError(t *testing.T) {
  leaf req {type string; mandatory true; when "/p:gate = 'open'";}
  }`)
 	doc := []byte(`{"pending:enabled":false,"pending:gate":"open"}`)
+	check := func(err error, code b.RuleCode) {
+		t.Helper()
+		var ve *b.ValidationErrors
+		if !errors.As(err, &ve) {
+			t.Fatalf("expected structured %s diagnostics: %v", code, err)
+		}
+		if d, ok := ve.Primary(); !ok || d.Code != code || d.DataPath != "/pending:gate" || d.ValidationCode != b.ValidationWhen {
+			t.Fatalf("missing when diagnostic: %+v", ve.Diagnostics())
+		}
+	}
+	mode := b.ValidateMode{MultiError: true}
+	parsed, err := ctx.ParseWithValidation(b.FormatJSONIETF, b.ParseMode{Strict: true}, mode, doc)
+	if parsed != nil {
+		parsed.Close()
+		t.Fatal("invalid data returned a tree")
+	}
+	check(err, b.RuleCodeParse)
+
 	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, doc)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tree.Close()
-	var ve *b.ValidationErrors
-	if err := tree.Validate(b.ValidateMode{MultiError: true}); !errors.As(err, &ve) {
-		t.Fatalf("expected validation diagnostics: %v", err)
-	}
-	if d, ok := ve.Primary(); !ok || d.DataPath != "/pending:gate" || d.ValidationCode != b.ValidationWhen {
-		t.Fatalf("missing when diagnostic: %+v", ve.Diagnostics())
-	}
+	check(tree.Validate(mode), b.RuleCodeValidate)
 }
 
 func TestValidateDescendantDefaults(t *testing.T) {
@@ -414,26 +427,176 @@ func TestValidateDescendantDefaults(t *testing.T) {
 	}
 }
 
+// A named axis can reach x without ever selecting its conditional parent.
 func TestValidateDescendantPendingParent(t *testing.T) {
-	ctx := constraintContext(t, "m", `module m {
+	for _, selector := range []string{
+		"//m:x", "/descendant::m:x", "/descendant-or-self::m:x",
+		"preceding::m:x", "/m:mode/following::m:x",
+	} {
+		t.Run(selector, func(t *testing.T) {
+			ctx := constraintContext(t, "m", `module m {
  yang-version 1.1; namespace "urn:m"; prefix m;
  leaf mode {type string;}
  container top {
   container p {when "/m:mode = 'on'"; leaf x {type string; default "v";}}
-  leaf y {type string; when "//m:x";}
+  leaf y {type string; when "`+selector+`";}
  }
  }`)
-	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(`{"m:mode":"off","m:top":{"y":"1"}}`))
+			for _, mode := range []string{"on", "off"} {
+				doc := fmt.Sprintf(`{"m:mode":%q,"m:top":{"y":"1"}}`, mode)
+				tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(doc))
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = tree.Validate(b.ValidateMode{})
+				tree.Close()
+				if mode == "on" {
+					if err != nil {
+						t.Fatalf("enabled parent rejected: %v", err)
+					}
+					continue
+				}
+				var ve *b.ValidationErrors
+				if !errors.As(err, &ve) {
+					t.Fatalf("want rejected y: %v", err)
+				}
+				if d, ok := ve.Primary(); !ok || d.DataPath != "/m:top/y" || d.ValidationCode != b.ValidationWhen {
+					t.Fatalf("wrong error: %+v", ve.Diagnostics())
+				}
+			}
+		})
+	}
+}
+
+// RFC 7950 section 7.21.5 hides the nodes added by a uses, augment, choice or
+// case while its own when is evaluated. A match below one of them must be
+// skipped. Waiting for it would make the condition depend on itself.
+func TestDescendantWhenIgnoresOwnNodes(t *testing.T) {
+	const added = `container a {container r {leaf x {type string;}}} container e {container r {leaf x {type string;}}}`
+	const outside = `container c {leaf x {type string;}}`
+	for _, tc := range []struct{ name, body string }{
+		{"uses", `grouping g {` + added + `} container p {` + outside + ` uses g {when "%s";}}`},
+		{"augment", `container p {` + outside + `} augment "/m:p" {when "%s"; ` + added + `}`},
+		{"choice", `container p {` + outside + ` choice h {when "%s"; case k {` + added + `}}}`},
+		{"case", `container p {` + outside + ` choice h {case k {when "%s"; ` + added + `}}}`},
+	} {
+		for _, selector := range []string{"descendant::m:x", ".//m:x", "//m:x", "/descendant::m:x"} {
+			t.Run(tc.name+"/"+selector, func(t *testing.T) {
+				ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m; `+fmt.Sprintf(tc.body, selector+" = 'on'")+`}`)
+				for _, mode := range []string{"on", "off"} {
+					// The added leaves always hold "on". Only c/x may satisfy the condition.
+					checkCondition(t, ctx, fmt.Sprintf(`{"m:p":{"c":{"x":%q},"a":{"r":{"x":"on"}},"e":{"r":{"x":"on"}}}}`, mode), mode == "on")
+				}
+			})
+		}
+	}
+}
+
+// Named child steps use a hash lookup, which needs the same rule. The outside
+// leaf decides the result, so the condition is evaluated and not skipped.
+func TestChildWhenIgnoresOwnNodes(t *testing.T) {
+	const added = `container a {container r {leaf x {type string;}}}`
+	for _, tc := range []struct {
+		name, body string
+		local      bool // the compiler accepts a relative path to the added node
+	}{
+		{"uses", `grouping g {` + added + `} container p {leaf o {type string;} uses g {when "%s";}}`, false},
+		{"augment", `container p {leaf o {type string;}} augment "/m:p" {when "%s"; ` + added + `}`, false},
+		{"choice", `container p {leaf o {type string;} choice h {when "%s"; case k {` + added + `}}}`, true},
+		{"case", `container p {leaf o {type string;} choice h {case k {when "%s"; ` + added + `}}}`, true},
+		{"node", `container p {leaf o {type string;} container a {when "%s"; container r {leaf x {type string;}}}}`, false},
+	} {
+		selectors := []string{"not(//m:p/m:a)", "not(/m:p/m:a)", "not(//m:p/m:a/m:r/m:x)"}
+		if tc.local {
+			selectors = append(selectors, "not(m:a)", "not(m:a/m:r/m:x)")
+		}
+		if tc.name == "node" {
+			// The context node stays visible to its own condition.
+			selectors = []string{"//m:p/m:a", "/m:p/m:a"}
+		}
+		for _, selector := range selectors {
+			t.Run(tc.name+"/"+selector, func(t *testing.T) {
+				ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m; `+fmt.Sprintf(tc.body, selector+" and /m:p/m:o = 'on'")+`}`)
+				for _, mode := range []string{"on", "off"} {
+					checkCondition(t, ctx, fmt.Sprintf(`{"m:p":{"o":%q,"a":{"r":{"x":"v"}}}}`, mode), mode == "on")
+				}
+			})
+		}
+	}
+}
+
+// checkCondition runs doc through parse-time and standalone validation. An
+// invalid document must fail on a false when, never on an unresolved one.
+func checkCondition(t *testing.T, ctx *b.Context, doc string, valid bool) {
+	t.Helper()
+	parsed, parseErr := ctx.ParseWithValidation(b.FormatJSONIETF, b.ParseMode{Strict: true}, b.ValidateMode{}, []byte(doc))
+	if parsed != nil {
+		parsed.Close()
+	}
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(doc))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tree.Close()
-	var ve *b.ValidationErrors
-	if err := tree.Validate(b.ValidateMode{}); !errors.As(err, &ve) {
-		t.Fatalf("want rejected y: %v", err)
+	for _, check := range []struct {
+		op  string
+		err error
+	}{{"parse", parseErr}, {"validate", tree.Validate(b.ValidateMode{})}} {
+		if valid {
+			if check.err != nil {
+				t.Errorf("%s rejected valid data %s: %v", check.op, doc, check.err)
+			}
+			continue
+		}
+		var ve *b.ValidationErrors
+		if !errors.As(check.err, &ve) {
+			t.Errorf("%s of %s: want a failed when condition, got %v", check.op, doc, check.err)
+		} else if d, ok := ve.Primary(); !ok || d.ValidationCode != b.ValidationWhen {
+			t.Errorf("%s of %s: wrong error: %+v", check.op, doc, ve.Diagnostics())
+		}
 	}
-	if d, ok := ve.Primary(); !ok || d.DataPath != "/m:top/y" || d.ValidationCode != b.ValidationWhen {
-		t.Fatalf("wrong error: %+v", ve.Diagnostics())
+}
+
+// A failed parent shared by the match and the context cannot remove one
+// without the other. In MultiError mode both independent must checks can run.
+func TestValidateDescendantLocalMustMultiError(t *testing.T) {
+	for _, must := range []string{".//m:x != 'bad'", "not(preceding::m:w = 'bad')", "not(//m:x = 'bad')"} {
+		t.Run(must, func(t *testing.T) {
+			ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf on {type boolean;}
+ container p {
+  when "/m:on = 'true'";
+  container v {leaf w {type string;}}
+  container q {
+   must "`+must+`";
+   container r {leaf x {type string;}}
+  }
+  leaf z {type string; must ". != 'bad'";}
+ }
+ }`)
+			doc := []byte(`{"m:on":false,"m:p":{"v":{"w":"bad"},"q":{"r":{"x":"bad"}},"z":"bad"}}`)
+			tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tree.Close()
+			var ve *b.ValidationErrors
+			if err := tree.Validate(b.ValidateMode{MultiError: true}); !errors.As(err, &ve) {
+				t.Fatalf("expected validation diagnostics: %v", err)
+			}
+			var parent, q, z bool
+			for _, d := range ve.Diagnostics() {
+				parent = parent || d.DataPath == "/m:p" && d.ValidationCode == b.ValidationWhen
+				q = q || d.DataPath == "/m:p/q" && d.ValidationCode == b.ValidationMust
+				z = z || d.DataPath == "/m:p/z" && d.ValidationCode == b.ValidationMust
+			}
+			if !parent || !q || !z {
+				t.Fatalf("want the parent condition and both must diagnostics, got %+v", ve.Diagnostics())
+			}
+		})
 	}
 }
 
@@ -464,5 +627,110 @@ func TestValidateRemoveOpaqueDescendant(t *testing.T) {
 	}
 	if _, ok := tree.TryGet("/m:p"); ok {
 		t.Fatal("disabled parent survived")
+	}
+}
+
+// The pinned compiler can miss a cycle through a descendant selector.
+// Validating during parse must not discard conditions that cannot resolve.
+func TestParseDescendantConditions(t *testing.T) {
+	const cycle = `
+ container top {
+  container p {when "not(../y)"; leaf x {type string;}}
+  leaf y {type string; when "//m:x";}
+ }`
+	const siblings = `
+ leaf mode {type string;}
+ leaf a {type string; when "//m:mode = 'on'";}
+ leaf b {type string; when "//m:mode = 'on'";}`
+	for _, tc := range []struct {
+		name, schema, doc string
+		valid             bool
+	}{
+		{"active", siblings, `{"m:mode":"on","m:a":"a","m:b":"b"}`, true},
+		{"inactive", siblings, `{"m:mode":"off","m:a":"a","m:b":"b"}`, false},
+		{"cycle", cycle, `{"m:top":{"p":{"x":"1"},"y":"1"}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;`+tc.schema+`}`)
+			for _, multi := range []bool{false, true} {
+				mode := b.ParseMode{Strict: true}
+				var tree *b.DataTree
+				var err error
+				if multi {
+					tree, err = ctx.ParseWithValidation(b.FormatJSONIETF, mode, b.ValidateMode{MultiError: true}, []byte(tc.doc))
+				} else {
+					tree, err = ctx.Parse(b.FormatJSONIETF, mode, []byte(tc.doc))
+				}
+				if tree != nil {
+					tree.Close()
+				}
+				if (err == nil) != tc.valid || (tree != nil) != tc.valid {
+					t.Errorf("multi=%t: tree returned=%t, err=%v", multi, tree != nil, err)
+				}
+				if tc.name == "cycle" && err != nil && !strings.Contains(err.Error(), "Unresolved when condition") {
+					t.Errorf("multi=%t: expected unresolved condition, got %v", multi, err)
+				}
+			}
+		})
+	}
+	// A later cycle must not hide a value error recorded during parsing.
+	t.Run("cycle-with-invalid-value", func(t *testing.T) {
+		ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf n {type uint8;}`+cycle+`}`)
+		doc := []byte(`{"m:n":290,"m:top":{"p":{"x":"1"},"y":"1"}}`)
+		tree, err := ctx.ParseWithValidation(b.FormatJSONIETF, b.ParseMode{Strict: true}, b.ValidateMode{MultiError: true}, doc)
+		if tree != nil {
+			tree.Close()
+			t.Fatal("invalid data returned a tree")
+		}
+		var ve *b.ValidationErrors
+		if !errors.As(err, &ve) {
+			t.Fatalf("expected structured parse diagnostics, got %v", err)
+		}
+		if d, ok := ve.Primary(); !ok || d.Code != b.RuleCodeParse || d.SchemaPath != "/m:n" {
+			t.Fatalf("missing original value error: %+v", ve.Diagnostics())
+		}
+		for _, d := range ve.Diagnostics() {
+			if strings.Contains(d.Message, "Unresolved when condition") {
+				return
+			}
+		}
+		t.Fatalf("missing unresolved condition: %+v", ve.Diagnostics())
+	})
+}
+
+// A default added in a later module may wait on an explicit node whose
+// condition already failed. Independent final checks must still run.
+func TestParseCrossModuleWhenMultiError(t *testing.T) {
+	dir := conditionalModels(t, `
+   leaf d {type string; default "v"; when "/p:gate = 'open'";}
+   leaf required {type string; mandatory true;}`)
+	ctx, err := b.LoadModules([]string{dir}, []string{"provider", "consumer"}, b.LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.Close()
+	doc := []byte(`{"provider:enabled":false,"provider:gate":"open"}`)
+	tree, err := ctx.ParseWithValidation(b.FormatJSONIETF, b.ParseMode{Strict: true}, b.ValidateMode{MultiError: true}, doc)
+	if tree != nil {
+		tree.Close()
+		t.Fatal("invalid data returned a tree")
+	}
+	var ve *b.ValidationErrors
+	if !errors.As(err, &ve) {
+		t.Fatalf("expected structured parse diagnostics, got %v", err)
+	}
+	var gate, required bool
+	for _, d := range ve.Diagnostics() {
+		if d.Code != b.RuleCodeParse {
+			t.Fatalf("unexpected diagnostic code: %+v", d)
+		}
+		gate = gate || d.ValidationCode == b.ValidationWhen && d.DataPath == "/provider:gate"
+		required = required || d.ValidationCode == b.ValidationMandatory && d.DataPath == "/consumer:top"
+	}
+	if ve.Len() != 2 || !gate || !required {
+		t.Fatalf("want the failed gate and missing mandatory leaf, got %+v", ve.Diagnostics())
 	}
 }
