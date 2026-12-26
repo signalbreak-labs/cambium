@@ -527,8 +527,8 @@ func (t *DataTree) DiffApply(diff *DataDiff) error {
 }
 
 // Merge merges source into this tree in place.
-// A leaf that exists in both trees with different values is rejected with
-// CAMBIUM_E0003 before any mutation.
+// Different explicit values for the same leaf cause CAMBIUM_E0003 before
+// any mutation. An explicit value can replace an implicit default.
 func (t *DataTree) Merge(source *DataTree, opts MergeOpts) error {
 	if t.owner != source.owner {
 		return &Error{
@@ -537,8 +537,21 @@ func (t *DataTree) Merge(source *DataTree, opts MergeOpts) error {
 			Err:  fmt.Errorf("merge requires both trees to share the same context"),
 		}
 	}
-	// Conflict pre-scan: any leaf value present in both trees but differing is a
-	// Cambium error, not a silent libyang overwrite.
+	if !t.raw.DisjointRoots(source.raw) {
+		if err := t.checkMergeConflicts(source); err != nil {
+			return err
+		}
+	}
+	// MergeOpts is currently inert; source is always borrowed.
+	_ = opts
+	if err := t.raw.Merge(source.raw); err != nil {
+		return wrap("merge", err)
+	}
+	return nil
+}
+
+func (t *DataTree) checkMergeConflicts(source *DataTree) error {
+	// Ignore implicit defaults when checking for conflicting leaf values.
 	conflictDiff, err := t.Diff(source, DiffOpts{})
 	if err != nil {
 		return err
@@ -567,11 +580,6 @@ func (t *DataTree) Merge(source *DataTree, opts MergeOpts) error {
 				Err:  fmt.Errorf("merge conflict at %s", edit.Path()),
 			}
 		}
-	}
-	// MergeOpts is currently inert; source is always borrowed.
-	_ = opts
-	if err := t.raw.Merge(source.raw); err != nil {
-		return wrap("merge", err)
 	}
 	return nil
 }
