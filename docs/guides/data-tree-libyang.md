@@ -282,6 +282,34 @@ To validate an already parsed or edited tree, use `Validate`. It runs full
 RFC 7950 semantic validation. Use `errors.As` to recover a `*ValidationErrors`
 from a validation failure and inspect the structured diagnostics.
 
+Validation collects defaults across the selected modules, resolves
+`when` dependencies, then checks references against the resulting data.
+A conditional default can disappear during this process. So can a previously
+validated node whose condition has become false, along with its descendants.
+If a new explicit node remains under an active parent and its own condition
+is false, validation fails. Inspect the diagnostic paths and codes. The first
+failure can change as dependencies resolve, and even `MultiError` can stop
+early if a later constraint depends on an invalid node.
+
+When an XPath query skips over a parent, the engine waits for the conditions
+of the matching nodes and of any parents in between. This applies to `//m:mode`
+and to the `descendant`, `descendant-or-self`, `preceding`, and `following`
+axes. While a `when` is evaluated, element steps skip the nodes it controls,
+as RFC 7950 section 7.21.5 requires. A `when` written directly on a data node
+still sees that node, but not its value, its children, or its other instances.
+Use `must` to check a node's own value.
+
+Conditions that wait on each other fail with an unresolved condition. Two
+conditional siblings can cause this by selecting each other through `*` or
+`node()`, so name the node you need. A grouping used in two places can do the
+same if its condition uses `//` to find a name that also occurs inside it. Give
+the full path instead. Unless an earlier validation error was collected, this
+failure has no `*ValidationErrors` to recover.
+
+Validation during parsing follows the same rules. It parses the document,
+then validates the result as a whole. To check an assembled candidate, parse
+with `ParseOnly`, finish editing the tree, then call `Validate`.
+
 ```go
 if err := tree.Validate(cambium.ValidateMode{Present: true, MultiError: true}); err != nil {
     var ve *cambium.ValidationErrors

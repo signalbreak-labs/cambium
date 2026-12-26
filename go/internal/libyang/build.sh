@@ -50,7 +50,7 @@ mkdir -p "$BUILD"
 # CMake can update its cache before the new archive or binary is installed.
 # Only a completed install with the current recipe can be reused.
 STAMP="$LIBYANG_INSTALL/.cambium-recipe"
-RECIPE="$(cat "${BASH_SOURCE[0]}" "$HERE/inline-xxhash.cmake" | cksum)"
+RECIPE="$(cat "${BASH_SOURCE[0]}" "$HERE/inline-xxhash.cmake" "$HERE/deferred-when.cmake" | cksum)"
 if [ -f "$LIBYANG_INSTALL/lib/libyang.a" ] && [ -f "$PCRE2_INSTALL/lib/libpcre2-8.a" ] &&
    [ -f "$STAMP" ] && [ "$(<"$STAMP")" = "$RECIPE" ]; then
   echo "already built: $LIBYANG_INSTALL/lib/libyang.a"
@@ -96,7 +96,10 @@ trap 'chmod -R u+w "$STAGE"; rm -rf "$STAGE"' EXIT
 STAGED="$STAGE/source"
 # A symlinked source or plugin must become a private copy before editing.
 cp -RL "$LIBYANG_SRC" "$STAGED"
-chmod u+w "$STAGED/$XPATH_SRC" "$STAGED/$AMEND_SRC"
+chmod u+w "$STAGED/$XPATH_SRC" "$STAGED/$AMEND_SRC" "$STAGED/src/validation.c" \
+    "$STAGED/src/xpath.c" "$STAGED/src/xpath.h" "$STAGED/src/tree_data.c"
+# Validation must revisit conditions blocked on later modules.
+cmake -DSOURCE="$STAGED/src/validation.c" -P "$HERE/deferred-when.cmake"
 sed -e 's/ly_temp_log_options(&temp_lo);/uint32_t *prev_lo = &/' \
     -e 's/ly_temp_log_options(NULL);/ly_temp_log_options(prev_lo);/' \
     "$LIBYANG_SRC/$XPATH_SRC" > "$STAGED/$XPATH_SRC"
