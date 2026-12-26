@@ -140,6 +140,7 @@ func BenchmarkLeafref(bm *testing.B) {
 		{"prefix", "string;", "abcd:%d"}, {"other", "string;", "zz:%d"}, {"address", "inet:ipv6-address;", "abcd::%x"},
 		{"host", "inet:host;", "abcd::%x"}, {"numbers", "union {type uint32; type decimal64 {fraction-digits 1;}}", "%d"},
 		{"instance", "union {type instance-identifier; type uint32;}", "%d"},
+		{"instance last", "union {type decimal64 {fraction-digits 1;} type instance-identifier;}", "%d.0"},
 	} {
 		bm.Run(tc.name, func(bm *testing.B) {
 			ctx := constraintContext(bm, "other", fmt.Sprintf(`module other {

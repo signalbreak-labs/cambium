@@ -70,7 +70,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   to the document root, `deref()` of a union with an `instance-identifier`
   member, and steps, comparisons or `@*` on annotations. Data
   using an annotation with a `leafref` type is now rejected instead of
-  crashing the parser. Rebuild the native archives and relink with
+  crashing the parser. Parsing a `date-and-time` value of a union no longer
+  reads memory after its text. Rebuild the native archives and relink with
   `go build -a` for an in-place upgrade.
 
 - XPath in the native backend reads annotations by their type. Comparing an

@@ -536,6 +536,8 @@ func TestDerefUnionMember(t *testing.T) {
 			`"pending":"up","ref":"/m:p/pending"`},
 		{"bits of a union by optional reference", "bit-is-set(../m:ref, 'up')",
 			"type leafref {path '../either'; require-instance false;} type string;", `"either":"up","ref":"up"`},
+		{"bits before an instance by optional reference", "bit-is-set(../m:ref, 'up')",
+			"type leafref {path '../first'; require-instance false;} type string;", `"first":"up","ref":"up"`},
 	} {
 		for _, stmt := range []string{"when", "must"} {
 			t.Run(tc.name+" "+stmt, func(t *testing.T) {
@@ -557,6 +559,7 @@ func TestDerefUnionMember(t *testing.T) {
   leaf far {type union {type uint8; type leafref {path '../ref';}}}
   leaf pending {when "../gate"; type bits {bit up;}}
   leaf either {when "../gate"; type union {type uint8; type bits {bit up;}}}
+  leaf first {when "../gate"; type union {type bits {bit up;} type instance-identifier;}}
  }
 }`, stmt, tc.when, tc.types))
 				data := []byte(`{"m:p":{"gate":{"kid":"v"},` + tc.data + `}}`)
@@ -584,6 +587,8 @@ func TestKeySearchMatchesComparison(t *testing.T) {
 	types := []struct{ name, key string }{
 		{"type uint8;", "1"}, {"type int64;", `"1"`}, {"type decimal64 {fraction-digits 1;}", `"1.5"`}, {"type boolean;", "true"},
 		{"type string {pattern '1|a|01|c';}", `"c"`}, {"type string;", `""`}, {"type inet:ipv6-address;", `"2001:db8::1"`},
+		{"type inet:ipv4-prefix;", `"10.0.0.0/8"`}, {"type yang:date-and-time;", `"2020-01-01T00:00:00+00:00"`},
+		{"type instance-identifier;", `"/m:p/u"`},
 		{"type identityref {base id;}", `"m:a"`}, {"type bits {bit a; bit b;}", `"b a"`},
 		{"type leafref {path '/m:p/m:u'; require-instance false;}", `"1"`}, {"type leafref {path '/m:p/m:u';}", `"1"`},
 		{"type leafref {path '/m:p/m:n';}", "1"}, {"type instance-identifier {require-instance false;}", `"/m:p"`},
@@ -605,7 +610,7 @@ func TestKeySearchMatchesComparison(t *testing.T) {
 			t.Run(first.name+second.name, func(t *testing.T) {
 				ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
  yang-version 1.1; namespace "urn:m"; prefix m;
- import ietf-inet-types {prefix inet;}
+ import ietf-inet-types {prefix inet;} import ietf-yang-types {prefix yang;}
  identity id;
  identity a {base id;}
  container p {
@@ -674,6 +679,11 @@ func TestKeyLookupByText(t *testing.T) {
 		{"type decimal64 {fraction-digits 18;}", `"1.0"`, "1", "../l[k = 1]", "1.0"},
 		{"type union {type uint8; type boolean;}", "2", "1", "../l[k = 1]", ""},
 		{"type union {type instance-identifier; type uint32;}", "2", "1", "../l[k = '1']", ""},
+		{"type string;", `"2"`, "1", "../l[k = ../q[id = 1]/v]", ""},
+		{"type string;", `"2"`, "1", "../l[k = ../q[id = 2]/v]", "2"},
+		{"type string;", `"2"`, "1", "../l[k = ../q[1]/v]", ""},
+		{"type string;", `"2"`, "1", "../l[k = ../q/v]", "2"},
+		{"type union {type inet:ipv4-prefix; type string;}", `"default"`, "default", "../l[k = current()/../s]", "default"},
 		{"type union {type uint8; type boolean;}", "2", "bad", "../l[k = current()/../s]", ""},
 		{"type union {type uint8; type string;}", `"1"`, "1", "../l[k = current()/../s]", "1"},
 		{"type union {type uint8; type string;}", `"1"`, "1", "../l[k = string(current()/../s)]", "1"},
@@ -696,10 +706,11 @@ func TestKeyLookupByText(t *testing.T) {
 					expr = tc.expr + "/k = '" + tc.want + "'"
 				}
 				ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
- yang-version 1.1; namespace "urn:m"; prefix m;
+ yang-version 1.1; namespace "urn:m"; prefix m; import ietf-inet-types {prefix inet;}
  container p {
   leaf gate {type string; when %q; must %[1]q;}
   leaf s {type string;}
+  list q {key id; leaf id {type uint8;} leaf v {type string;}}
   leaf n {type uint8;}
   leaf u {type union {type uint8; type string;}}
   leaf ptr {type instance-identifier {require-instance false;}}
@@ -711,7 +722,7 @@ func TestKeyLookupByText(t *testing.T) {
 					s = `"s":"` + tc.value + `",`
 				}
 				tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(
-					`{"m:p":{"gate":"go",`+s+`"n":2,"u":"1","ptr":"/m:p/gate","l":[{"k":`+tc.entry+`}]}}`))
+					`{"m:p":{"gate":"go",`+s+`"n":2,"u":"1","ptr":"/m:p/gate","q":[{"id":1,"v":"1"},{"id":2,"v":"2"}],"l":[{"k":`+tc.entry+`}]}}`))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -786,7 +797,7 @@ func TestUnionText(t *testing.T) {
 			`"l":[{"k":"2001:0db8::/64"}],"ref":"2001:0db8::/64"`, "/m:p/m:l[m:k = '2001:db8::/64'] | deref(/m:p/m:ref)",
 			[]string{"/m:p/l[k='2001:db8::/64']", "/m:p/l[k='2001:db8::/64']/k"}, ""},
 		{"second comparison", `list l {key k; leaf k {type uint8;}}`, `"l":[{"k":1},{"k":2}]`,
-			"/m:p/m:l[m:k = 1.5 = false()]", []string{"/m:p/l[k='1']", "/m:p/l[k='2']"}, ""},
+			"/m:p/m:l[m:k = 1 != 2]", []string{"/m:p/l[k='2']"}, ""},
 		{"comparison in the value", `list l {key k; leaf k {type uint8;}}`, `"l":[{"k":1},{"k":2}]`,
 			"/m:p/m:l[m:k = number(1 = 1)]", []string{"/m:p/l[k='1']"}, ""},
 		{"other target", `leaf gate {type string; when "not(deref(../ref))";}
@@ -794,6 +805,8 @@ func TestUnionText(t *testing.T) {
  list l {when "deref(../ptr) = 'go'"; key k; leaf k {type union {type uint32; type decimal64 {fraction-digits 1;}}}}
  leaf ref {type leafref {path "../l/k"; require-instance false;}}`,
 			`"gate":"go","ptr":"/m:p/gate","ref":1,"l":[{"k":"1.0"}]`, "/m:p/m:l", []string{"/m:p/l[k='1.0']"}, ""},
+		{"annotation without a target", `leaf a {type string;}`, `"a":"ok","@a":{"m:kind":"up"}`, "/m:p/m:a[enum-value(@m:kind) = 7]",
+			[]string{"/m:p/a"}, ""},
 		{"annotation", `list l {key k; ordered-by user; leaf k {type string;}}`,
 			`"l":[{"k":"a"},{"k":"b","@":{"m:note":"b"}}]`, "/m:p/m:l[m:k = @m:note]", []string{"/m:p/l[k='b']"}, ""},
 	} {
@@ -802,6 +815,7 @@ func TestUnionText(t *testing.T) {
  yang-version 1.1; namespace "urn:m"; prefix m;
  import ietf-inet-types {prefix inet;} import ietf-yang-metadata {prefix md;}
  md:annotation note {type string;}
+ md:annotation kind {type union {type enumeration {enum up {value 7;}} type leafref {path "/m:p"; require-instance false;}}}
  container p {`+tc.body+`}
 }`)
 			tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{"m:p":{`+tc.data+`}}`))
