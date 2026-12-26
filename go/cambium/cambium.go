@@ -117,12 +117,35 @@ type ValidationMode uint8
 
 const (
 	// ValidationStrict enforces RFC-compatible source validation. It is the
-	// default and rejects duplicate direct revision dates.
+	// default and rejects duplicate or out-of-order revision dates unless
+	// explicitly allowed.
 	ValidationStrict ValidationMode = iota
 	// ValidationVendorCompatible permits selected real-world vendor source
 	// defects and reports each relaxation as a LoadReport warning.
 	ValidationVendorCompatible
 )
+
+// RevisionPolicy controls which direct module and submodule revision declarations
+// the loader accepts with a warning. In strict mode the zero value enforces both
+// checks. Vendor-compatible mode already allows both.
+type RevisionPolicy struct {
+	// AllowDuplicateDates preserves each declaration of a repeated date.
+	AllowDuplicateDates bool
+	// AllowOutOfOrderDates accepts dates outside newest-first order.
+	AllowOutOfOrderDates bool
+}
+
+type sourceValidation struct {
+	validationMode ValidationMode
+	revisionPolicy RevisionPolicy
+}
+
+func (v sourceValidation) effectiveRevisionPolicy() RevisionPolicy {
+	if v.validationMode == ValidationVendorCompatible {
+		return RevisionPolicy{AllowDuplicateDates: true, AllowOutOfOrderDates: true}
+	}
+	return v.revisionPolicy
+}
 
 // DeviationPolicy selects how loaded deviation modules change the effective
 // schema. The zero value applies every deviation. IgnoreAll retains declaration
@@ -241,6 +264,16 @@ func (b *ContextBuilder) SetValidationMode(mode ValidationMode) error {
 	return nil
 }
 
+// SetRevisionPolicy selects the revision checks for subsequent source registrations
+// and loads. Configure it before registering or loading sources for a uniform policy.
+func (b *ContextBuilder) SetRevisionPolicy(policy RevisionPolicy) error {
+	if err := b.ensureMutable(); err != nil {
+		return err
+	}
+	b.ctx.revisionPolicy = policy
+	return nil
+}
+
 // SetDeviationPolicy selects the deviation policy for this builder. The default
 // applies every deviation of every loaded module.
 func (b *ContextBuilder) SetDeviationPolicy(policy DeviationPolicy) error {
@@ -320,6 +353,7 @@ func (b *ContextBuilder) Build() (*Context, error) {
 // stops loading modules; mutators, dirty rebuilds, and Close must not race with
 // other operations.
 type Context struct {
+	sourceValidation
 	searchPaths      []string
 	sourceCatalog    map[sourceIdentity]string
 	modules          map[string]*moduleData
@@ -331,7 +365,6 @@ type Context struct {
 	allImplemented   bool
 	refImplemented   bool
 	searchCwd        bool
-	validationMode   ValidationMode
 	deviationPolicy  DeviationPolicy
 	refinementPolicy RefinementPolicy
 	featurePolicy    FeaturePolicy
@@ -350,17 +383,17 @@ type Context struct {
 }
 
 type contextSnapshot struct {
-	searchPaths     []string
-	modules         map[string]*moduleData
-	modulesByKey    map[string]*moduleData
-	modulesByNS     map[string]*moduleData
-	modulesByNSKey  map[string]*moduleData
-	loadOrder       []*moduleData
-	enabledFeatures map[string]map[string]struct{}
-	validationMode  ValidationMode
-	loadWarnings    []Diagnostic
-	dirty           bool
-	modulesState    []moduleDataSnapshot
+	searchPaths      []string
+	modules          map[string]*moduleData
+	modulesByKey     map[string]*moduleData
+	modulesByNS      map[string]*moduleData
+	modulesByNSKey   map[string]*moduleData
+	loadOrder        []*moduleData
+	enabledFeatures  map[string]map[string]struct{}
+	sourceValidation sourceValidation
+	loadWarnings     []Diagnostic
+	dirty            bool
+	modulesState     []moduleDataSnapshot
 }
 
 type moduleDataSnapshot struct {
@@ -422,16 +455,16 @@ func (c *Context) IsFrozen() bool { return c != nil && c.frozen && !c.closed }
 
 func (c *Context) snapshot() contextSnapshot {
 	snap := contextSnapshot{
-		searchPaths:     append([]string(nil), c.searchPaths...),
-		modules:         cloneModuleMap(c.modules),
-		modulesByKey:    cloneModuleMap(c.modulesByKey),
-		modulesByNS:     cloneModuleMap(c.modulesByNS),
-		modulesByNSKey:  cloneModuleMap(c.modulesByNSKey),
-		loadOrder:       append([]*moduleData(nil), c.loadOrder...),
-		enabledFeatures: cloneFeatureMap(c.enabledFeatures),
-		validationMode:  c.validationMode,
-		loadWarnings:    append([]Diagnostic(nil), c.loadWarnings...),
-		dirty:           c.dirty,
+		searchPaths:      append([]string(nil), c.searchPaths...),
+		modules:          cloneModuleMap(c.modules),
+		modulesByKey:     cloneModuleMap(c.modulesByKey),
+		modulesByNS:      cloneModuleMap(c.modulesByNS),
+		modulesByNSKey:   cloneModuleMap(c.modulesByNSKey),
+		loadOrder:        append([]*moduleData(nil), c.loadOrder...),
+		enabledFeatures:  cloneFeatureMap(c.enabledFeatures),
+		sourceValidation: c.sourceValidation,
+		loadWarnings:     append([]Diagnostic(nil), c.loadWarnings...),
+		dirty:            c.dirty,
 	}
 	for _, mod := range c.loadOrder {
 		if mod == nil {
@@ -463,7 +496,7 @@ func (c *Context) restore(snap contextSnapshot) {
 	c.modulesByNSKey = snap.modulesByNSKey
 	c.loadOrder = snap.loadOrder
 	c.enabledFeatures = snap.enabledFeatures
-	c.validationMode = snap.validationMode
+	c.sourceValidation = snap.sourceValidation
 	c.loadWarnings = snap.loadWarnings
 	c.dirty = snap.dirty
 	for _, state := range snap.modulesState {
@@ -670,7 +703,7 @@ func (c *Context) findSourcePathRevision(kind, name, revision string) (string, e
 		return path, nil
 	}
 	for _, dir := range c.moduleSearchDirs() {
-		path, ok, err := findModuleInSearchDir(dir, name, revision, c.validationMode)
+		path, ok, err := findModuleInSearchDir(dir, name, revision, c.sourceValidation)
 		if err != nil {
 			return "", err
 		}
@@ -684,36 +717,36 @@ func (c *Context) findSourcePathRevision(kind, name, revision string) (string, e
 	return "", fmt.Errorf("module %q not found in search path", name)
 }
 
-func findModuleInSearchDir(dir, name, revision string, mode ValidationMode) (file string, found bool, err error) {
+func findModuleInSearchDir(dir, name, revision string, validation sourceValidation) (file string, found bool, err error) {
 	clean := filepath.Clean(dir)
 	if filepath.Base(clean) == "..." {
-		return findModuleRecursive(moduleSourceDirectory(clean), name, revision, mode)
+		return findModuleRecursive(moduleSourceDirectory(clean), name, revision, validation)
 	}
-	return findModuleDirect(clean, name, revision, mode)
+	return findModuleDirect(clean, name, revision, validation)
 }
 
-func findModuleDirect(dir, name, revision string, mode ValidationMode) (file string, found bool, err error) {
+func findModuleDirect(dir, name, revision string, validation sourceValidation) (file string, found bool, err error) {
 	if revision != "" {
 		revisioned := filepath.Join(dir, name+"@"+revision+".yang")
 		if ok, err := fileExists(revisioned); err != nil {
 			return "", false, err
 		} else if ok {
-			if moduleFileMatchesRevision(revisioned, name, revision, mode) {
+			if moduleFileMatchesRevision(revisioned, name, revision, validation) {
 				return revisioned, true, nil
 			}
-			return "", false, filenameRevisionError(revisioned, revision, mode)
+			return "", false, filenameRevisionError(revisioned, revision, validation)
 		}
 		candidate := filepath.Join(dir, name+".yang")
 		if ok, err := fileExists(candidate); err != nil {
 			return "", false, err
-		} else if ok && moduleFileMatchesRevision(candidate, name, revision, mode) {
+		} else if ok && moduleFileMatchesRevision(candidate, name, revision, validation) {
 			return candidate, true, nil
 		}
 		return "", false, nil
 	}
 	candidate := filepath.Join(dir, name+".yang")
 	if _, err := os.Stat(candidate); err == nil {
-		ok, err := moduleFileDeclaresName(candidate, name, mode)
+		ok, err := moduleFileDeclaresName(candidate, name, validation.validationMode)
 		if err != nil {
 			return "", false, err
 		}
@@ -735,11 +768,11 @@ func findModuleDirect(dir, name, revision string, mode ValidationMode) (file str
 		if !ok {
 			continue
 		}
-		if moduleFileMatchesRevision(match, name, revision, mode) {
+		if moduleFileMatchesRevision(match, name, revision, validation) {
 			valid = append(valid, match)
 			continue
 		}
-		return "", false, filenameRevisionError(match, revision, mode)
+		return "", false, filenameRevisionError(match, revision, validation)
 	}
 	if len(valid) > 0 {
 		return valid[len(valid)-1], true, nil
@@ -747,7 +780,7 @@ func findModuleDirect(dir, name, revision string, mode ValidationMode) (file str
 	return "", false, nil
 }
 
-func findModuleRecursive(dir, name, revision string, mode ValidationMode) (file string, found bool, err error) {
+func findModuleRecursive(dir, name, revision string, validation sourceValidation) (file string, found bool, err error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -769,12 +802,12 @@ func findModuleRecursive(dir, name, revision string, mode ValidationMode) (file 
 			}
 			switch entryName {
 			case revisionedFile:
-				if moduleFileMatchesRevision(path, name, revision, mode) {
+				if moduleFileMatchesRevision(path, name, revision, validation) {
 					return path, true, nil
 				}
-				return "", false, filenameRevisionError(path, revision, mode)
+				return "", false, filenameRevisionError(path, revision, validation)
 			case moduleFile:
-				if moduleFileMatchesRevision(path, name, revision, mode) {
+				if moduleFileMatchesRevision(path, name, revision, validation) {
 					fallback = path
 				}
 			}
@@ -783,7 +816,7 @@ func findModuleRecursive(dir, name, revision string, mode ValidationMode) (file 
 			return fallback, true, nil
 		}
 		for _, dirPath := range dirs {
-			subFile, ok, err := findModuleRecursive(dirPath, name, revision, mode)
+			subFile, ok, err := findModuleRecursive(dirPath, name, revision, validation)
 			if err != nil || ok {
 				return subFile, ok, err
 			}
@@ -801,7 +834,7 @@ func findModuleRecursive(dir, name, revision string, mode ValidationMode) (file 
 			continue
 		}
 		if entryName == moduleFile {
-			ok, err := moduleFileDeclaresName(path, name, mode)
+			ok, err := moduleFileDeclaresName(path, name, validation.validationMode)
 			if err != nil {
 				return "", false, err
 			}
@@ -811,18 +844,18 @@ func findModuleRecursive(dir, name, revision string, mode ValidationMode) (file 
 			return path, true, nil
 		}
 		if filenameRevision, ok := moduleFilenameRevision(entryName, name); ok {
-			if moduleFileMatchesRevision(path, name, filenameRevision, mode) {
+			if moduleFileMatchesRevision(path, name, filenameRevision, validation) {
 				revisions = append(revisions, path)
 				continue
 			}
-			return "", false, filenameRevisionError(path, filenameRevision, mode)
+			return "", false, filenameRevisionError(path, filenameRevision, validation)
 		}
 	}
 	if len(revisions) > 0 {
 		return revisions[len(revisions)-1], true, nil
 	}
 	for _, dirPath := range dirs {
-		subFile, ok, err := findModuleRecursive(dirPath, name, revision, mode)
+		subFile, ok, err := findModuleRecursive(dirPath, name, revision, validation)
 		if err != nil || ok {
 			return subFile, ok, err
 		}
@@ -896,12 +929,12 @@ func moduleFileDeclaresKeywordName(path, name, keyword string, mode ValidationMo
 	return stmt.Argument == name, nil
 }
 
-func moduleFileMatchesRevision(path, name, revision string, mode ValidationMode) bool {
+func moduleFileMatchesRevision(path, name, revision string, validation sourceValidation) bool {
 	raw, err := yangparse.ReadFile(path)
 	if err != nil {
 		return false
 	}
-	stmts, _, err := yangparse.ParseWithOptions(raw, path, parseOptionsForMode(mode))
+	stmts, _, err := yangparse.ParseWithOptions(raw, path, parseOptionsForMode(validation.validationMode))
 	if err != nil || len(stmts) != 1 {
 		return false
 	}
@@ -909,11 +942,11 @@ func moduleFileMatchesRevision(path, name, revision string, mode ValidationMode)
 	if (stmt.Keyword != "module" && stmt.Keyword != "submodule") || stmt.Argument != name {
 		return false
 	}
-	effectiveRevision, _, err := moduleRevisionValidatedMode(stmt, mode)
+	effectiveRevision, _, err := moduleRevisionValidated(stmt, validation.effectiveRevisionPolicy())
 	if err != nil {
 		return false
 	}
-	if mode == ValidationVendorCompatible {
+	if validation.validationMode == ValidationVendorCompatible {
 		return moduleDeclaresRevision(stmt, revision)
 	}
 	return effectiveRevision == revision
@@ -922,17 +955,17 @@ func moduleFileMatchesRevision(path, name, revision string, mode ValidationMode)
 // filenameRevisionError explains why the file at path failed
 // moduleFileMatchesRevision: its own read, parse or revision error when it
 // has one, rather than a claim about its revision statements.
-func filenameRevisionError(path, revision string, mode ValidationMode) error {
+func filenameRevisionError(path, revision string, validation sourceValidation) error {
 	raw, err := yangparse.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	stmts, _, err := yangparse.ParseWithOptions(raw, path, parseOptionsForMode(mode))
+	stmts, _, err := yangparse.ParseWithOptions(raw, path, parseOptionsForMode(validation.validationMode))
 	if err != nil {
 		return err
 	}
 	if len(stmts) == 1 {
-		if _, _, err := moduleRevisionValidatedMode(stmts[0], mode); err != nil {
+		if _, _, err := moduleRevisionValidated(stmts[0], validation.effectiveRevisionPolicy()); err != nil {
 			return err
 		}
 	}
@@ -1067,7 +1100,7 @@ func (c *Context) loadModuleSource(source, sourceName string, implemented, reque
 	if err := validateNoStandardChildStatements(stmt); err != nil {
 		return nil, err
 	}
-	orderWarnings, err := validateTopLevelStatementOrderMode(stmt, c.validationMode)
+	orderWarnings, err := validateTopLevelStatementOrder(stmt, c.effectiveRevisionPolicy())
 	if err != nil {
 		return nil, err
 	}
@@ -1105,7 +1138,7 @@ func (c *Context) loadModuleSource(source, sourceName string, implemented, reque
 	if existing := c.namespaceOwner(namespace, name); existing != "" {
 		return nil, fmt.Errorf("namespace %q already belongs to module %q", namespace, existing)
 	}
-	revision, revisionWarnings, err := moduleRevisionValidatedMode(stmt, c.validationMode)
+	revision, revisionWarnings, err := moduleRevisionValidated(stmt, c.effectiveRevisionPolicy())
 	if err != nil {
 		return nil, err
 	}
@@ -1225,7 +1258,7 @@ func moduleRevision(stmt *yangparse.Statement) string {
 	return revision
 }
 
-func moduleRevisionValidatedMode(stmt *yangparse.Statement, mode ValidationMode) (string, []Diagnostic, error) {
+func moduleRevisionValidated(stmt *yangparse.Statement, policy RevisionPolicy) (string, []Diagnostic, error) {
 	revision := ""
 	seen := make(map[string]*yangparse.Statement)
 	var warnings []Diagnostic
@@ -1237,7 +1270,7 @@ func moduleRevisionValidatedMode(stmt *yangparse.Statement, mode ValidationMode)
 			return "", nil, err
 		}
 		if previous := seen[r.Argument]; previous != nil {
-			if mode != ValidationVendorCompatible {
+			if !policy.AllowDuplicateDates {
 				return "", nil, diagnosticErrorf(
 					r,
 					[]*yangparse.Statement{previous},
@@ -1465,7 +1498,7 @@ type submoduleValidation struct {
 	revision   string
 }
 
-func validateSubmoduleSource(path string, stmt *yangparse.Statement, parent *moduleData, mode ValidationMode) (submoduleValidation, []Diagnostic, error) {
+func validateSubmoduleSource(path string, stmt *yangparse.Statement, parent *moduleData, policy RevisionPolicy) (submoduleValidation, []Diagnostic, error) {
 	info := submoduleValidation{name: stmt.Argument}
 	name := info.name
 	allowXMLPrefix := childArg(stmt, "yang-version") == "1.1"
@@ -1475,7 +1508,7 @@ func validateSubmoduleSource(path string, stmt *yangparse.Statement, parent *mod
 	if err := validateNoStandardChildStatements(stmt); err != nil {
 		return submoduleValidation{}, nil, err
 	}
-	orderWarnings, err := validateTopLevelStatementOrderMode(stmt, mode)
+	orderWarnings, err := validateTopLevelStatementOrder(stmt, policy)
 	if err != nil {
 		return submoduleValidation{}, nil, err
 	}
@@ -1528,7 +1561,7 @@ func validateSubmoduleSource(path string, stmt *yangparse.Statement, parent *mod
 	if err := validateSubmoduleIncludeStatements(stmt, allowXMLPrefix); err != nil {
 		return submoduleValidation{}, nil, err
 	}
-	revision, revisionWarnings, err := moduleRevisionValidatedMode(stmt, mode)
+	revision, revisionWarnings, err := moduleRevisionValidated(stmt, policy)
 	if err != nil {
 		return submoduleValidation{}, nil, err
 	}
@@ -1538,7 +1571,7 @@ func validateSubmoduleSource(path string, stmt *yangparse.Statement, parent *mod
 }
 
 func (c *Context) rejectDirectSubmoduleSource(path string, stmt *yangparse.Statement) error {
-	info, _, err := validateSubmoduleSource(path, stmt, nil, c.validationMode)
+	info, _, err := validateSubmoduleSource(path, stmt, nil, c.effectiveRevisionPolicy())
 	if err != nil {
 		return err
 	}
@@ -1546,7 +1579,7 @@ func (c *Context) rejectDirectSubmoduleSource(path string, stmt *yangparse.State
 }
 
 func (c *Context) loadDirectSubmoduleSource(path string, stmt *yangparse.Statement, implemented, requested bool) (*moduleData, error) {
-	info, warnings, err := validateSubmoduleSource(path, stmt, nil, c.validationMode)
+	info, warnings, err := validateSubmoduleSource(path, stmt, nil, c.effectiveRevisionPolicy())
 	if err != nil {
 		return nil, err
 	}
@@ -1568,7 +1601,7 @@ func (c *Context) loadDirectSubmoduleSource(path string, stmt *yangparse.Stateme
 }
 
 func (c *Context) loadSubmodule(path string, stmt, inc *yangparse.Statement, parent *moduleData, resolved map[string]*submoduleData) error {
-	info, warnings, err := validateSubmoduleSource(path, stmt, parent, c.validationMode)
+	info, warnings, err := validateSubmoduleSource(path, stmt, parent, c.effectiveRevisionPolicy())
 	if err != nil {
 		return err
 	}
@@ -1789,7 +1822,7 @@ func (c *Context) resolveIncludedSubmodule(parent *moduleData, inc *yangparse.St
 	if stmt.Argument != inc.Argument {
 		return nil, fmt.Errorf("%s: included submodule is %q, want %q", abs, stmt.Argument, inc.Argument)
 	}
-	if _, _, err := validateSubmoduleSource(abs, stmt, parent, c.validationMode); err != nil {
+	if _, _, err := validateSubmoduleSource(abs, stmt, parent, c.effectiveRevisionPolicy()); err != nil {
 		return nil, err
 	}
 	// Defer the warnings to attachment: a candidate resolved only to
