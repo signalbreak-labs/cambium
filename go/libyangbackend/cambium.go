@@ -10,6 +10,7 @@
 package libyangbackend
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -319,30 +320,29 @@ func (c *Context) SetSearchPath(path string) error {
 // context construction and must not race with reads or parses. Once the Context
 // has created a data tree it fails with ErrContextFrozen (RuleCodeContext) and
 // leaves the schema unchanged. Module and SchemaNodeRef handles obtained
-// before a successful load are snapshots of the earlier schema; fetch new ones.
+// before a load are snapshots of the earlier schema; fetch new ones even if
+// the load fails, since libyang may have recompiled existing modules.
 func (c *Context) LoadModule(name string) error {
-	if err := c.raw.LoadModule(name); err != nil {
-		return wrap("load module", err)
-	}
-	c.forestMu.Lock()
-	c.forest = nil
-	c.forestMu.Unlock()
-	return nil
+	return c.finishModuleLoad(c.raw.LoadModule(name))
 }
 
 // LoadModuleFromPath loads a YANG module from a file path into the context.
 // The path may be absolute or relative to the current working directory. It is
 // part of context construction and must not race with reads or parses. Like
 // LoadModule, it fails with ErrContextFrozen once the Context has created a
-// data tree.
+// data tree. A failed compilation may also require refreshing schema handles.
 func (c *Context) LoadModuleFromPath(path string) error {
-	if err := c.raw.LoadModuleFromPath(path); err != nil {
-		return wrap("load module", err)
+	return c.finishModuleLoad(c.raw.LoadModuleFromPath(path))
+}
+
+func (c *Context) finishModuleLoad(err error) error {
+	if !errors.Is(err, libyang.ErrContextFrozen) && !errors.Is(err, libyang.ErrContextClosed) {
+		// A failed compilation may still rebuild existing native schema nodes.
+		c.forestMu.Lock()
+		c.forest = nil
+		c.forestMu.Unlock()
 	}
-	c.forestMu.Lock()
-	c.forest = nil
-	c.forestMu.Unlock()
-	return nil
+	return wrap("load module", err)
 }
 
 // Modules returns handles for every implemented module in the context. The
