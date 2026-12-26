@@ -486,33 +486,75 @@ func TestDescendantWhenIgnoresOwnNodes(t *testing.T) {
  yang-version 1.1; namespace "urn:m"; prefix m; `+fmt.Sprintf(tc.body, selector+" = 'on'")+`}`)
 				for _, mode := range []string{"on", "off"} {
 					// The added leaves always hold "on". Only c/x may satisfy the condition.
-					doc := []byte(fmt.Sprintf(`{"m:p":{"c":{"x":%q},"a":{"r":{"x":"on"}},"e":{"r":{"x":"on"}}}}`, mode))
-					parsed, parseErr := ctx.ParseWithValidation(b.FormatJSONIETF, b.ParseMode{Strict: true}, b.ValidateMode{}, doc)
-					if parsed != nil {
-						parsed.Close()
-					}
-					tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, doc)
-					if err != nil {
-						t.Fatal(err)
-					}
-					validateErr := tree.Validate(b.ValidateMode{})
-					tree.Close()
-					for op, err := range map[string]error{"parse": parseErr, "validate": validateErr} {
-						if mode == "on" {
-							if err != nil {
-								t.Errorf("%s rejected valid data: %v", op, err)
-							}
-							continue
-						}
-						var ve *b.ValidationErrors
-						if !errors.As(err, &ve) {
-							t.Errorf("%s: want a failed when condition, got %v", op, err)
-						} else if d, ok := ve.Primary(); !ok || d.ValidationCode != b.ValidationWhen {
-							t.Errorf("%s: wrong error: %+v", op, ve.Diagnostics())
-						}
-					}
+					checkCondition(t, ctx, fmt.Sprintf(`{"m:p":{"c":{"x":%q},"a":{"r":{"x":"on"}},"e":{"r":{"x":"on"}}}}`, mode), mode == "on")
 				}
 			})
+		}
+	}
+}
+
+// Named child steps use a hash lookup, which needs the same rule. The outside
+// leaf decides the result, so the condition is evaluated and not skipped.
+func TestChildWhenIgnoresOwnNodes(t *testing.T) {
+	const added = `container a {container r {leaf x {type string;}}}`
+	for _, tc := range []struct {
+		name, body string
+		local      bool // the compiler accepts a relative path to the added node
+	}{
+		{"uses", `grouping g {` + added + `} container p {leaf o {type string;} uses g {when "%s";}}`, false},
+		{"augment", `container p {leaf o {type string;}} augment "/m:p" {when "%s"; ` + added + `}`, false},
+		{"choice", `container p {leaf o {type string;} choice h {when "%s"; case k {` + added + `}}}`, true},
+		{"case", `container p {leaf o {type string;} choice h {case k {when "%s"; ` + added + `}}}`, true},
+		{"node", `container p {leaf o {type string;} container a {when "%s"; container r {leaf x {type string;}}}}`, false},
+	} {
+		selectors := []string{"not(//m:p/m:a)", "not(/m:p/m:a)", "not(//m:p/m:a/m:r/m:x)"}
+		if tc.local {
+			selectors = append(selectors, "not(m:a)", "not(m:a/m:r/m:x)")
+		}
+		if tc.name == "node" {
+			// The context node stays visible to its own condition.
+			selectors = []string{"//m:p/m:a", "/m:p/m:a"}
+		}
+		for _, selector := range selectors {
+			t.Run(tc.name+"/"+selector, func(t *testing.T) {
+				ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m; `+fmt.Sprintf(tc.body, selector+" and /m:p/m:o = 'on'")+`}`)
+				for _, mode := range []string{"on", "off"} {
+					checkCondition(t, ctx, fmt.Sprintf(`{"m:p":{"o":%q,"a":{"r":{"x":"v"}}}}`, mode), mode == "on")
+				}
+			})
+		}
+	}
+}
+
+// checkCondition runs doc through parse-time and standalone validation. An
+// invalid document must fail on a false when, never on an unresolved one.
+func checkCondition(t *testing.T, ctx *b.Context, doc string, valid bool) {
+	t.Helper()
+	parsed, parseErr := ctx.ParseWithValidation(b.FormatJSONIETF, b.ParseMode{Strict: true}, b.ValidateMode{}, []byte(doc))
+	if parsed != nil {
+		parsed.Close()
+	}
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	for _, check := range []struct {
+		op  string
+		err error
+	}{{"parse", parseErr}, {"validate", tree.Validate(b.ValidateMode{})}} {
+		if valid {
+			if check.err != nil {
+				t.Errorf("%s rejected valid data %s: %v", check.op, doc, check.err)
+			}
+			continue
+		}
+		var ve *b.ValidationErrors
+		if !errors.As(check.err, &ve) {
+			t.Errorf("%s of %s: want a failed when condition, got %v", check.op, doc, check.err)
+		} else if d, ok := ve.Primary(); !ok || d.ValidationCode != b.ValidationWhen {
+			t.Errorf("%s of %s: wrong error: %+v", check.op, doc, ve.Diagnostics())
 		}
 	}
 }

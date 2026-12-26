@@ -381,6 +381,24 @@ replace_once([=[
         }
     }
 ]=])
+# Named child steps find a single instance by hash. Apply the same rules,
+# including visibility of the context node.
+replace_once([=[
+        if (!(options & LYXP_IGNORE_WHEN) && sub && lysc_has_when(sub->schema) && !(sub->flags & LYD_WHEN_TRUE)) {
+            ret = LY_EINCOMPLETE;
+            goto cleanup;
+        }
+]=] [=[
+        if (!(options & LYXP_IGNORE_WHEN) && sub && sub->schema && (sub != set->cur_node)) {
+            if (cam_when_governs(set->when, sub->schema)) {
+                continue;
+            }
+            if (lysc_has_when(sub->schema) && !(sub->flags & LYD_WHEN_TRUE)) {
+                ret = LY_EINCOMPLETE;
+                goto cleanup;
+            }
+        }
+]=])
 replace_once([=[
             } else if (rc == LY_EINCOMPLETE) {
                 return rc;
