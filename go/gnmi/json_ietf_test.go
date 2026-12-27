@@ -67,6 +67,49 @@ func TestJSONIETFAtomicUpdateRejectsPredicatedPath(t *testing.T) {
 	}
 }
 
+// If a tree has nodes of both sides of an operation, the value is that of the
+// node that Get finds.
+func TestJSONIETFAtomicUpdateOfRequest(t *testing.T) {
+	dir := t.TempDir()
+	module := `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ rpc r {
+  input {container box {leaf-list tag {type string; ordered-by user;}}}
+  output {container box {leaf-list tag {type string; ordered-by user;} leaf d {type string; default d;}}}
+ }
+}`
+	if err := os.WriteFile(filepath.Join(dir, "a.yang"), []byte(module), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := backend.LoadModules([]string{dir}, []string{"a"}, backend.LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.Close()
+	tree, err := ctx.ParseOp(backend.FormatJSONIETF, backend.OpTypeRPC, []byte(`{"a:r":{"box":{"tag":["b","a"]}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	other := "z"
+	for name, change := range map[string]func() error{
+		"defaults": func() error { return tree.AddDefaults(backend.ImplicitOpts{Output: true}) },
+		"node of the output": func() error {
+			_, err := tree.NewPath("/a:r/box/tag", &other, backend.NewPathOpts{Output: true})
+			return err
+		},
+	} {
+		if err := change(); err != nil {
+			t.Fatal(err)
+		}
+		for path, want := range map[string]string{"/a:r/box": `{"tag":["b","a"]}`, "/a:r/box/tag": `["b","a"]`} {
+			update, err := gnmi.JSONIETFAtomicUpdate(tree, path, backend.SerializeFlags{Siblings: true, Shrink: true})
+			if err != nil || string(update.Value) != want {
+				t.Errorf("%s, %s: got %s, %v, want %s", name, path, update.Value, err, want)
+			}
+		}
+	}
+}
+
 func TestJSONIETFAtomicUpdateTellsModulesApart(t *testing.T) {
 	dir := t.TempDir()
 	for name, text := range map[string]string{

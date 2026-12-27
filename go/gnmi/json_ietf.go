@@ -9,6 +9,7 @@
 package gnmi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,8 +62,8 @@ func jsonIETFValueAt(tree *backend.DataTree, path string, flags backend.Serializ
 	raw := json.RawMessage(doc)
 	module := "" // of the parent
 	for _, seg := range segments {
-		obj := map[string]json.RawMessage{}
-		if err := json.Unmarshal(raw, &obj); err != nil {
+		obj, err := decodeObject(raw)
+		if err != nil {
 			return nil, dataPathError(fmt.Sprintf("path %q descends through non-object segment %q", path, seg.name))
 		}
 		key, ok := findJSONIETFKey(obj, seg, module)
@@ -77,6 +78,35 @@ func jsonIETFValueAt(tree *backend.DataTree, path string, flags backend.Serializ
 	out := make(json.RawMessage, len(raw))
 	copy(out, raw)
 	return out, nil
+}
+
+// decodeObject keeps the first member of each name. A tree with nodes of both
+// sides of an operation can have two, and Get finds the first one.
+func decodeObject(raw json.RawMessage) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	start, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if start != json.Delim('{') {
+		return nil, errors.New("not an object")
+	}
+	obj := map[string]json.RawMessage{}
+	for dec.More() {
+		token, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, err
+		}
+		name, ok := token.(string)
+		if _, seen := obj[name]; ok && !seen {
+			obj[name] = value
+		}
+	}
+	return obj, nil
 }
 
 type pathSegment struct {

@@ -62,24 +62,6 @@ static const char *cam_lyd_get_meta_value(const struct lyd_meta *meta) {
 	return lyd_get_meta_value(meta);
 }
 
-static ly_bool cam_can_quote(const char *value) {
-	return !value || !strchr(value, '\'') || !strchr(value, '"');
-}
-
-// The quoted strings in a path have no escapes (RFC 7950 section 14), so the
-// canonical path finds no node if a key has both kinds of quotes. No argument
-// finds such an entry of a leaf-list, except a position, which stays in its path.
-static ly_bool cam_has_path(const struct lyd_node *node) {
-	for (; node; node = lyd_parent(node)) {
-		for (const struct lyd_node *key = lyd_child(node); key && key->schema && lysc_is_key(key->schema); key = key->next) {
-			if (!cam_can_quote(lyd_get_value(key))) {
-				return 0;
-			}
-		}
-	}
-	return 1;
-}
-
 // The type of a value of a union is that of the member which accepted it.
 static const struct lysc_type *cam_value_type(const struct lyd_node *node) {
 	const struct lyd_value *value = &((const struct lyd_node_term *)node)->value;
@@ -700,7 +682,7 @@ func (t *RawDataTree) AddDefaults(options uint32) error {
 	if ctxErr != nil {
 		return ctxErr
 	}
-	rc := C.lyd_new_implicit_all(&t.tree, t.ctx, C.uint32_t(options), nil) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+	rc := t.addDefaults(options)
 	// An implicit node may be inserted before the current first sibling;
 	// re-anchor so serialize and Close see the canonical root.
 	t.changed()
@@ -1157,10 +1139,7 @@ func (t *RawDataTree) FindNode(path string) (RawNode, bool, error) {
 	if err != nil || !ok {
 		return RawNode{}, false, err
 	}
-	if canonical := lydPathStd(node); canonical != "" && C.cam_has_path(node) != 0 {
-		path = canonical
-	}
-	return t.rawNode(node, path), true, nil
+	return t.rawNode(node, t.canonicalPath(path, node)), true, nil
 }
 
 // RootNodes returns the top-level sibling chain in declaration order.

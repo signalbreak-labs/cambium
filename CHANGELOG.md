@@ -383,7 +383,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     for state data without keys in another order.
   - `Path` returns the canonical path. After `Get` or `TryGet`, it returned the
     argument, such as `/m:item[k='+01']` for `/m:item[k='1']`. It still does if
-    a key has both kinds of quotes, because no path can contain this key.
+    the canonical path does not find the node, for example because a key has both
+    kinds of quotes.
   - `Value` of a union returns the type of the member that accepted the value,
     such as `ValueUint8` for the number `1` and `ValueStr` for the string `"1"`.
     It returned `ValueStr` for all of them. `ValueStr()` still returns the text.
@@ -406,11 +407,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and a reply only the output nodes (RFC 7950 section 6.4.1). `Slice` returns
   `CAMBIUM_E0006` for other paths. It returned an empty tree for a reply if the
   path was valid for the input.
-- An operation can have nodes of its input and its output, for example after
-  `AddDefaults` with the other side. The nodes of each side now stay together, the
-  input first. An insert, `NewPath` and `Slice` could put a new entry of a list on
-  the other side of these nodes. JSON output then had the list twice, and lookups
-  missed entries.
+- `AddDefaults` adds the defaults of the input to a request and those of the
+  output to a reply (RFC 7950 sections 7.14.2 and 7.14.3). It added those of the
+  other side if `ImplicitOpts.Output` did not match the data. The option now only
+  decides for an operation without nodes.
+- `NewPath` can add nodes of the other side to an operation. The nodes of each
+  side now stay together, the input first. An insert, `NewPath` and `Slice` could
+  put a new entry of a list on the other side of these nodes. JSON output then had
+  the list twice, and lookups missed entries.
 - `gnmi.JSONIETFAtomicUpdate` tells apart nodes with the same name from two
   modules. For `/m:c/n:tag` it returned the value of `/m:c/m:tag`.
 - Native schema and diff handles now report user ordering only for lists

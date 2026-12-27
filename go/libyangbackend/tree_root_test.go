@@ -452,7 +452,7 @@ func TestPathsInBothSides(t *testing.T) {
 	reply := parse(b.OpTypeReply, `{"a:r":{"out":"o","res":{"x":"r"},"item":[{"k":"a"}],"entry":{"k":"e"},"num":[{"k":1}]}}`)
 	unknown := rootTree(t, ctx, `{"a:other":"o"}`)
 	both := parse(b.OpTypeReply, `{"a:r":{"box":{"x":5}}}`)
-	if err := both.AddDefaults(b.ImplicitOpts{}); err != nil { // adds the box of the input
+	if _, err := both.NewPath("/a:r/box", nil, b.NewPathOpts{}); err != nil { // an empty container is implicit
 		t.Fatal(err)
 	}
 	bodies, body := parse(b.OpTypeRPC, `{"a:r":{"body":{"a:cfg":{"note":"n"}}}}`), `{"a:cfg":{"x":"5"}}`
@@ -554,8 +554,8 @@ func TestPathsInBothSides(t *testing.T) {
 	}
 }
 
-// AddDefaults can add nodes of the other side to an operation. The nodes of one
-// side stay together, those of the input first.
+// NewPath can add nodes of the other side to an operation. The nodes of one side
+// stay together, those of the input first.
 func TestInsertBesideOtherSide(t *testing.T) {
 	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
  grouping g {
@@ -581,7 +581,8 @@ func TestInsertBesideOtherSide(t *testing.T) {
 				}
 				values := strings.Split("a,b,c,d,e,f", ",")[:count]
 				tree := parse(values...)
-				if err := tree.AddDefaults(b.ImplicitOpts{Output: !reply}); err != nil {
+				other := map[bool]string{true: "/a:r/i", false: "/a:r/o"}[reply]
+				if _, err := tree.NewPath(other, nil, b.NewPathOpts{Output: !reply}); err != nil {
 					t.Fatal(err)
 				}
 				bad, end := "bad", "}"
@@ -647,6 +648,82 @@ func TestInsertBesideOtherSide(t *testing.T) {
 	}
 }
 
+// The defaults of the input belong to a request and those of the output to a reply
+// (RFC 7950 sections 7.14.2 and 7.14.3).
+func TestAddDefaultsOfOperation(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ grouping g {leaf x {type string;}}
+ grouping in {uses g; leaf in {type string; default i;}}
+ grouping out {uses g; leaf out {type string; default o;}}
+ rpc r {input {uses in;} output {uses out;}}
+ list l {key id; leaf id {type string;} leaf d {type string; default d;}
+  action r {input {uses in;} output {uses out;}}}
+}`)
+	for _, tc := range []struct {
+		name string
+		op   b.OpType
+		doc  string
+		opts b.ImplicitOpts
+		want string // the nodes with defaults
+	}{
+		{"request", b.OpTypeRPC, `{"a:r":{"x":"x"}}`, b.ImplicitOpts{}, "i"},
+		{"request with Output", b.OpTypeRPC, `{"a:r":{"x":"x"}}`, b.ImplicitOpts{Output: true}, "i"},
+		{"reply", b.OpTypeReply, `{"a:r":{"x":"x"}}`, b.ImplicitOpts{}, "o"},
+		{"reply with Output", b.OpTypeReply, `{"a:r":{"x":"x"}}`, b.ImplicitOpts{Output: true}, "o"},
+		{"no nodes", b.OpTypeReply, `{"a:r":{}}`, b.ImplicitOpts{}, "i"},
+		{"no nodes with Output", b.OpTypeReply, `{"a:r":{}}`, b.ImplicitOpts{Output: true}, "o"},
+		{"action", b.OpTypeRPC, `{"a:l":[{"id":"1","r":{"x":"x"}}]}`, b.ImplicitOpts{Output: true}, "d i"},
+		{"reply of an action", b.OpTypeReply, `{"a:l":[{"id":"1","r":{"x":"x"}}]}`, b.ImplicitOpts{}, "d o"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree, err := ctx.ParseOp(b.FormatJSONIETF, tc.op, []byte(tc.doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tree.Close()
+			for range 2 { // the defaults do not change the side
+				if err := tree.AddDefaults(tc.opts); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := strings.Join(nodeValues(t, selectNodes(t, tree, "//a:d | //a:in | //a:out")), " "); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// A path of the engine can be the one of another node, so it is only used if it
+// finds the node again.
+func TestPathFindsItsNode(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ rpc r {input {leaf-list tag {type string;}} output {leaf-list tag {type string;}}}
+}`)
+	reply, err := ctx.ParseOp(b.FormatJSONIETF, b.OpTypeReply, []byte(`{"a:r":{"tag":["blue"]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reply.Close()
+	red := "red"
+	if _, err := reply.NewPath("/a:r/tag", &red, b.NewPathOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	node, err := reply.Get("/a:r/tag[.='blue']")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := node.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reply.SetValue(path, "green"); err != nil {
+		t.Fatal(err)
+	}
+	if got := nodeValues(t, selectNodes(t, reply, "//a:tag")); !slices.Equal(got, []string{"red", "green"}) {
+		t.Errorf("%s changed another node: got %q", path, got)
+	}
+}
+
 // The engine writes its errors to the standard error output.
 func TestSuccessfulLookupIsQuiet(t *testing.T) {
 	const child = "CAMBIUM_TEST_QUIET_LOOKUP"
@@ -679,6 +756,18 @@ func TestSuccessfulLookupIsQuiet(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(part.Close)
+	}
+	reply, err := ctx.ParseOp(b.FormatJSONIETF, b.OpTypeReply, []byte(`{"a:r":{"out":"o"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(reply.Close)
+	node, err := reply.Get("/a:r/a:out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path, err := node.Path(); err != nil || path != "/a:r/out" {
+		t.Errorf("got the path %s, %v", path, err)
 	}
 	// without data of the operation, the path can belong to both sides
 	part, err := ctx.NewData().Slice([]string{"/a:r/in", "/a:r/out"})

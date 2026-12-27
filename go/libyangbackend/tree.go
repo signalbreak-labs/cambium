@@ -110,7 +110,9 @@ func (o NewPathOpts) raw() uint32 {
 type ImplicitOpts struct {
 	// NoState skips state data while adding defaults.
 	NoState bool
-	// Output targets RPC/action output instead of normal data tree.
+	// Output adds the defaults of the output of an RPC or action that has no
+	// nodes yet. Otherwise its nodes decide: a request gets the defaults of the
+	// input and a reply those of the output.
 	Output bool
 }
 
@@ -289,8 +291,8 @@ func (n NodeRef) assertValid(op string) error {
 // Path returns the absolute canonical path of this node. Two entries of a list
 // have the same path if their keys differ only in the type, like the number 1
 // and the string "1" in a union. The handle still refers to its own entry.
-// A key with both kinds of quotes has no such path, so a handle from Get or
-// TryGet returns their argument if one of the keys has them.
+// A handle from Get or TryGet returns their argument if the canonical path does
+// not find the node, for example if a key has both kinds of quotes.
 func (n NodeRef) Path() (string, error) {
 	if err := n.assertValid("path"); err != nil {
 		return "", err

@@ -87,6 +87,35 @@ static const struct lyd_node *cam_operation(const struct lyd_node *node) {
     return node;
 }
 
+// The sides of the explicit nodes of an operation, or of the implicit ones if
+// there are no others.
+static uint16_t cam_operation_sides(const struct lyd_node *operation) {
+    uint16_t explicit = 0, implicit = 0;
+    for (const struct lyd_node *child = lyd_child(operation); child; child = child->next) {
+        if (child->schema) *((child->flags & LYD_DEFAULT) ? &implicit : &explicit) |= child->schema->flags;
+    }
+    return (explicit ? explicit : implicit) & (LYS_IS_INPUT | LYS_IS_OUTPUT);
+}
+
+// The defaults of the input belong to a request and those of the output to a
+// reply (RFC 7950 sections 7.14.2 and 7.14.3). The caller only decides if the
+// operation has no side yet.
+static uint32_t cam_implicit_options(const struct lyd_node *tree, uint32_t options) {
+    for (const struct lyd_node *root = lyd_first_sibling(tree); root; root = root->next) {
+        const struct lyd_node *node;
+        LYD_TREE_DFS_BEGIN(root, node) {
+            if (cam_operation(node) == node) {
+                uint16_t sides = cam_operation_sides(node);
+                if (sides == LYS_IS_INPUT) options &= ~LYD_IMPLICIT_OUTPUT;
+                if (sides == LYS_IS_OUTPUT) options |= LYD_IMPLICIT_OUTPUT;
+                return options;
+            }
+            LYD_TREE_DFS_END(root, node);
+        }
+    }
+    return options;
+}
+
 // Paths do not tell the input of an operation from its output. A request has only
 // the input nodes and a reply only the output nodes (RFC 7950 section 6.4.1), so
 // a path without a node must be valid for the side that the data have. If they
@@ -110,12 +139,7 @@ static ly_bool cam_path_output(const struct lyd_node *tree, const char *path, ly
         }
     }
     free(prefix);
-    // the sides of the explicit nodes, because implicit ones can be of the other side
-    uint16_t explicit = 0, implicit = 0;
-    for (const struct lyd_node *child = lyd_child(operation); child; child = child->next) {
-        if (child->schema) *((child->flags & LYD_DEFAULT) ? &implicit : &explicit) |= child->schema->flags;
-    }
-    uint16_t sides = (explicit ? explicit : implicit) & (LYS_IS_INPUT | LYS_IS_OUTPUT);
+    uint16_t sides = cam_operation_sides(operation);
     return (sides == LYS_IS_INPUT) || (sides == LYS_IS_OUTPUT) ? sides == LYS_IS_OUTPUT : only_output;
 }
 
@@ -134,6 +158,18 @@ static LY_ERR cam_find_path(const struct lyd_node *tree, const char *path, struc
     }
     ly_temp_log_options(options);
     return done ? output : lyd_find_path(tree, path, side, match);
+}
+
+// The path of a node can be the one of another node, for example if both sides of
+// an operation have a leaf-list, whose entries have a position in the path. A key
+// with both kinds of quotes has no path at all, because the quoted strings have
+// no escapes (RFC 7950 section 14).
+static ly_bool cam_path_finds(const struct lyd_node *tree, const char *path, const struct lyd_node *node) {
+    uint32_t quiet = 0, *options = ly_temp_log_options(&quiet);
+    struct lyd_node *match = NULL;
+    ly_bool found = !lyd_find_path(tree, path, 0, &match) || !lyd_find_path(tree, path, 1, &match);
+    ly_temp_log_options(options);
+    return found && (match == node);
 }
 
 struct cam_slice_steps {
@@ -287,6 +323,28 @@ func (t *RawDataTree) findNode(path string) (*C.struct_lyd_node, bool, error) {
 		return nil, false, nil
 	}
 	return node, true, nil
+}
+
+// addDefaults adds the defaults of the side that an operation in the tree has.
+func (t *RawDataTree) addDefaults(options uint32) C.LY_ERR {
+	options = uint32(C.cam_implicit_options(t.tree, C.uint32_t(options)))
+	return C.lyd_new_implicit_all(&t.tree, t.ctx, C.uint32_t(options), nil) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+}
+
+// canonicalPath returns the canonical path of a node that path found, or path if
+// the canonical one does not find the node.
+func (t *RawDataTree) canonicalPath(path string, node *C.struct_lyd_node) string {
+	defer pinToOSThread()()
+	canonical := lydPathStd(node)
+	if canonical == "" || canonical == path {
+		return path
+	}
+	cpath := C.CString(canonical)
+	defer C.free(unsafe.Pointer(cpath))
+	if C.cam_path_finds(t.tree, cpath, node) == 0 { //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+		return path
+	}
+	return canonical
 }
 
 // Slice copies selected instance subtrees with their ancestor nodes and keys.

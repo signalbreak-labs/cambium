@@ -1439,6 +1439,8 @@ Backend/data-tier fixtures where both sides have a comparable backend.
   position, so a freshly built tree already serializes in declaration order. `select()` returns
   document order (I5). `set_value` reports changed-vs-same for idempotency/diff. **Reordering stays
   exclusively on the ordered-by-user handle** (§D); the CRUD layer never reorders.
+  `add_defaults` adds the defaults of the input to a request and those of the output to a reply
+  (RFC 7950 sections 7.14.2 and 7.14.3). The caller only selects the side of an operation without nodes.
   The native Go backend's `DataTree.Slice(paths)` copies the union of exact
   instance subtrees and their ancestor chains, including ancestor keys, into
   an independent tree. Preserve source order, metadata and selected subtree
