@@ -1137,6 +1137,8 @@ func leavesMatter(steps []*xStep) (leaves, texts bool) {
 		return true, true
 	}
 	switch step := steps[0]; {
+	case step.axis == "self":
+		return leavesMatter(steps[1:])
 	case step.axis != "child":
 		return true, true
 	case step.test != "node()":
@@ -1146,11 +1148,22 @@ func leavesMatter(steps []*xStep) (leaves, texts bool) {
 	return texts, false
 }
 
+// excludesLeaves reports whether a predicate holds for no leaf, such as [name].
+func excludesLeaves(pred xExpr) bool {
+	loc, ok := pred.(*xLocation)
+	if !ok || loc.abs || loc.start != nil {
+		return false
+	}
+	leaves, _ := leavesMatter(loc.steps)
+	return !leaves
+}
+
 // evalStep returns the nodes that a step selects from the nodes in cur, in
 // document order. cur has no node twice. rest has the steps that follow: a leaf that is
 // nothing to them is left out, as it may not be known whether the tree has it.
 func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error) {
 	leaves, texts := leavesMatter(rest)
+	leaves = leaves && !slices.ContainsFunc(step.preds, excludesLeaves)
 	texts = texts || len(step.preds) > 0 // they have a position too
 	out := xval{kind: kNodeset, more: cur.more}
 	if cur.more != 0 && step.axis == "parent" {
@@ -1307,6 +1320,8 @@ func (ev *evaluator) applyPredicates(nodes []*xnode, more, all int64, preds []xE
 		}
 		if _, position := pred.(*xNumber); position && len(kept) > 0 {
 			unknown, all = 0, 0 // no other node has this position
+		} else if excludesLeaves(pred) {
+			all = unknown
 		}
 		nodes, more = kept, unknown
 	}

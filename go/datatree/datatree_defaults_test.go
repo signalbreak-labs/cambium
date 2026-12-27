@@ -164,6 +164,31 @@ func TestApplyDefaultsIsFinal(t *testing.T) {
 	}
 }
 
+// A leaf that a condition cannot select makes no difference for it, wherever the leaf is.
+func TestApplyDefaultsWithoutLeavesOfNoUse(t *testing.T) {
+	const ids = "identity base; identity up {base base;} "
+	const box = "container box {leaf x {type string;}} "
+	const b = `leaf b {type string; default two; when "not(derived-from(../w, 'm:base'))";} `
+	const w = "leaf w {type union {type leafref {path /m:a;} type identityref {base base;}}} "
+	for _, expr := range []string{
+		"count(../*/x) = 1", "count(../*/./x) = 1", "count(../*[x][1]/x) = 1", "count(../*[./x][1]/x) = 1", "../*[x][1]/x = 'ok'", "count(../*[x][1]) = 1",
+	} {
+		a := `leaf a {type string; default up; when "` + expr + `";} `
+		for _, body := range []string{b + box + a + w, box + b + a + w, w + a + box + b, w + a + b + box} {
+			tree := parseModules(t, unionModule(t, ids+body), datatree.FormatJSONIETF, `{"m:box":{"x":"ok"},"m:w":"up"}`)
+			if err := tree.ApplyDefaults(); err != nil {
+				t.Fatal(err)
+			}
+			got, _ := serializeTree(t, tree)
+			for _, want := range []string{`"m:a":"up"`, `"m:b":"two"`} {
+				if !strings.Contains(got, want) {
+					t.Errorf("%s: %s: got %s, want it to have %s", expr, body, got, want)
+				}
+			}
+		}
+	}
+}
+
 // Validate only sees the data that there is. A default that is not in it yet can make a
 // condition false for data that has been given, and then the result is not valid. For
 // the same data, yanglint 5.4.9 gives the same verdicts, as it always adds the defaults.

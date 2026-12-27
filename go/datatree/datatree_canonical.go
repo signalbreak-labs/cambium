@@ -313,42 +313,41 @@ func (r *valueReader) read(t *leafType, check bool) (v leafValue, valid bool, er
 
 // withTextOnly returns the readings with some more for those of a leafref to a union, which
 // start at first: if the other leaf has the value with none of these member types, the first
-// one counts for which it has the same text, as in libyang. That is no identity or path if
-// another type of the union t can have the text, as the value would belong to the type of
-// the identity or path if the other leaf had it.
+// one counts for which it has the same text, as in libyang.
 func (r *valueReader) withTextOnly(t *leafType, readings []leafValue, first int) []leafValue {
 	of := readings[first:]
 	for _, v := range of {
 		if m := v.details().member; m.target != 0 && !m.targetNeeded {
-			plain, found := r.plainText(t, v)
-			if len(of) == 1 && !found {
+			others := r.sameTexts(t, v)
+			if len(of) == 1 && others == nil {
 				readings = readings[:first]
 			}
-			about := *plain.details()
+			about := *v.details()
 			about.textOnly = true
-			readings = append(readings, leafValue{token: plain.token, about: &about})
+			readings = append(append(readings, others...), leafValue{token: v.token, about: &about})
 		}
 	}
 	return readings
 }
 
-// plainText returns the value of another type in the union t with the text of an identity
-// or path, if there is one, or else v.
-func (r *valueReader) plainText(t *leafType, v leafValue) (plain leafValue, found bool) {
+// sameTexts returns the values with the text of an identity or path that the other leaf can
+// have with another type of its union, such as a string.
+func (r *valueReader) sameTexts(t *leafType, v leafValue) []leafValue {
 	if !v.isIdentity() && v.details().path == nil {
-		return v, false
+		return nil
 	}
+	var same []leafValue
 	text := valueReader{module: r.module, names: r.names, text: v.text()}
 	for i := range t.members {
 		m := &t.members[i]
 		if base := m.Base(); m.leafRef != v.details().member.leafRef || base == cambium.BaseTypeIdentityRef || base == cambium.BaseTypeInstanceIdentifier {
 			continue
 		}
-		if plain, valid, err := text.readAs(m, true); valid && err == nil && plain.text() == v.text() {
-			return plain, true
+		if other, valid, err := text.readAs(m, true); valid && err == nil && other.text() == v.text() {
+			same = append(same, r.keep(other))
 		}
 	}
-	return v, false
+	return same
 }
 
 // firstReading returns the first reading of a value that the tree decides, with all of

@@ -435,6 +435,11 @@ func TestMeaningIsStable(t *testing.T) {
 			ids + `identity zzz {base base;} leaf s {type string {pattern 'm:up';}} list l {key k; leaf k {type union {type leafref {path /m:s;} type identityref {base base;}}}} leaf z {type string; must "../l[1]/k = 'm:zzz'";}`,
 			`{"m:l":[{"k":"m:up"},{"k":"zzz"}],"m:z":"x"}`, `{"m:l":[{"k":"zzz"},{"k":"m:up"}],"m:z":"x"}`, "",
 		},
+		"path with the text of the one that the target of a leafref has": {
+			ids + `leaf t {type union {type identityref {base base;} type instance-identifier {require-instance false;} type string;}}
+ leaf-list v {type union {type leafref {path /m:t;} type string;}}`,
+			`{"m:t":"/m:v[.='m:up']","m:v":["/m:v[.='up']"]}`, "", "",
+		},
 		"path with an identity": {
 			ids + `list l {key k; leaf k {type identityref {base base;}}} leaf r {type union {type string {pattern '.*m:up.*';} type instance-identifier;} default "/m:l[m:k='m:up']"; must ". = \"/m:l[m:k='up']\"";}
  leaf z {type string; default ok; when "../r = \"/m:l[m:k='m:up']\"";}`,
@@ -451,17 +456,29 @@ func TestMeaningIsStable(t *testing.T) {
 	}
 }
 
-// The place of a path in an order can depend on the form that it is written in. In XML, no
+// The place of a value in an order can depend on the form that it is written in. In XML, no
 // other form has the same place here.
-func TestOutputKeepsOrderOfPaths(t *testing.T) {
-	mods := unionModule(t, `identity base; identity up {base base;} identity zzz {base base;} list l {key k; leaf k {type identityref {base base;}}} leaf s {type string {pattern ".*='up'.*";}}
- leaf-list v {type union {type leafref {path /m:s;} type instance-identifier;}} leaf z {type string; must "../v[1] = \"/m:l[m:k='m:zzz']\"";}`)
-	const out = `{"m:l":[{"k":"up"},{"k":"zzz"}],"m:v":["/m:l[k='m:zzz']","/m:l[k='up']"],"m:z":"x"}`
-	for _, doc := range []string{`{"m:l":[{"k":"up"},{"k":"zzz"}],"m:v":["/m:l[k='up']","/m:l[k='zzz']"],"m:z":"x"}`, out} {
-		if got, _ := serializeTree(t, parseModules(t, mods, datatree.FormatJSONIETF, doc)); got != out {
-			t.Errorf("got %s, want %s", got, out)
+func TestOutputKeepsOrderInJSON(t *testing.T) {
+	const ids = "identity base; identity up {base base;} identity zzz {base base;} "
+	for name, tc := range map[string]struct{ body, doc, out string }{
+		"key of a path": {
+			`list l {key k; leaf k {type identityref {base base;}}} leaf s {type string {pattern ".*='up'.*";}}
+ leaf-list v {type union {type leafref {path /m:s;} type instance-identifier;}} leaf z {type string; must "../v[1] = \"/m:l[m:k='m:zzz']\"";}`,
+			`{"m:l":[{"k":"up"},{"k":"zzz"}],"m:v":["/m:l[k='up']","/m:l[k='zzz']"],"m:z":"x"}`,
+			`{"m:l":[{"k":"up"},{"k":"zzz"}],"m:v":["/m:l[k='m:zzz']","/m:l[k='up']"],"m:z":"x"}`,
+		},
+		"string that the target of a leafref has": {
+			`leaf t {type union {type string {pattern 'm:up';} type identityref {base base;}}} leaf-list v {type union {type string {pattern 'm:up';} type leafref {path /m:t;} type string;}}`,
+			`{"m:t":"m:up","m:v":["n","up"]}`, `{"m:t":"m:up","m:v":["n","up"]}`,
+		},
+	} {
+		mods := unionModule(t, ids+tc.body)
+		for _, doc := range []string{tc.doc, tc.out} {
+			if got, _ := serializeTree(t, parseModules(t, mods, datatree.FormatJSONIETF, doc)); got != tc.out {
+				t.Errorf("%s: got %s, want %s", name, got, tc.out)
+			}
+			checkViolation(t, mods, datatree.FormatJSONIETF, doc, "")
 		}
-		checkViolation(t, mods, datatree.FormatJSONIETF, doc, "")
 	}
 }
 
