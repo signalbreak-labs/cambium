@@ -31,12 +31,12 @@ the parse uses another context. A failed batch may never reach compilation,
 so the frame is restored on every exit from the helper. A checksum on the
 upstream helper body requires review when it changes.
 
-`deferred-when.cmake` also edits `validation.c`, `xpath.c`, `xpath.h`, `path.c`,
-`tree_data.c`, `tree_data_new.c`, `parser_lyb.c`, `plugins_types.c`,
-`plugins_types/leafref.c` and `plugins_types/union.c` in that copy. It resolves conditions once all selected
-modules have added their defaults, hides the nodes a condition controls while
-evaluating it, and keeps earlier diagnostics when a condition cannot be
-resolved. Parsing with validation parses first, then runs standalone
+`deferred-when.cmake` also edits more files in that copy. They are the ones for
+which it has a checksum, such as `validation.c`, `xpath.c`, `path.c`,
+`plugins_types.c` and the plugins for the types `leafref`, `union` and
+`instance-identifier`. It resolves conditions once all selected modules have
+added their defaults, hides the nodes a condition controls while evaluating it,
+and keeps earlier diagnostics when a condition cannot be resolved. Parsing with validation parses first, then runs standalone
 validation, so errors for duplicate nodes and choices carry no input line
 number. The edits also fix memory errors in XPath evaluation, for example when
 sorting nodes or reading metadata, compare metadata by the type of its

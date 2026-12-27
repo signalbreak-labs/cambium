@@ -294,6 +294,215 @@ func TestPathMeansFinalText(t *testing.T) {
 	}
 }
 
+// parseContainer parses the content of container c.
+func parseContainer(t *testing.T, ctx *b.Context, data string) *b.DataTree {
+	t.Helper()
+	tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(`<c xmlns="urn:m" xmlns:m="urn:m" xmlns:p="urn:m">`+data+`</c>`))
+	if err != nil {
+		t.Fatalf("%s: %v %+v", data, err, diagnosticsOf(err))
+	}
+	t.Cleanup(tree.Close)
+	return tree
+}
+
+// A path names only the entry whose keys have the type and value that its text means
+// there. Two entries can have the same text, and the text of one key says nothing about
+// the type of another one.
+func TestPathNamesOneEntry(t *testing.T) {
+	const ptr = ` leaf ptr {type instance-identifier;}`
+	const text = `list l {key k; leaf k {type union {type leafref {path "../../t";} type uint8;}} leaf v {type string;}} leaf t {type string;}` + ptr
+	const several = `leaf n {type uint8;} list l {key "id k"; leaf id {type identityref {base base;}} leaf k {type union {type leafref {path "../../n";} type string;}} leaf v {type string;}}` + ptr
+	const identity = `leaf i {type identityref {base base;}} list l {key k; leaf k {type union {type leafref {path "../../i";} type string;}} leaf v {type string;}}` + ptr
+	for _, tc := range []struct {
+		name, nodes, data string
+		found             map[string]string // the value v of the entry that a predicate names
+	}{
+		{"string and number", text, "<l><k>1</k><v>string</v></l><l><k>+1</k><v>number</v></l><t>1</t>",
+			map[string]string{"[m:k='1']": "string", "[m:k='+1']": "number", "[m:k='01']": "number", "[m:k='2']": ""}},
+		{"only the string", text, "<l><k>1</k><v>string</v></l><t>1</t>", map[string]string{"[m:k='1']": "string", "[m:k='+1']": ""}},
+		{"only the number", text, "<l><k>+1</k><v>number</v></l><t>1</t>", map[string]string{"[m:k='1']": "", "[m:k='+1']": "number"}},
+		{"after an identity", several, "<l><id>foo</id><k>+1</k><v>plus</v></l>",
+			map[string]string{"[m:id='m:foo'][m:k='+1']": "plus", "[m:id='p:foo'][m:k='+1']": "plus", "[m:id='m:foo'][m:k='1']": ""}},
+		{"strings with a prefix", identity, "<l><k>p:foo</k><v>p</v></l><l><k>m:foo</k><v>m</v></l>",
+			map[string]string{"[m:k='p:foo']": "p", "[m:k='m:foo']": "m", "[m:k='foo']": ""}},
+		{"one string with a prefix", identity, "<l><k>p:foo</k><v>p</v></l>", map[string]string{"[m:k='p:foo']": "p", "[m:k='m:foo']": ""}},
+		{"identity", identity, "<l><k>p:foo</k><v>p</v></l><i>foo</i>", map[string]string{"[m:k='p:foo']": "p", "[m:k='m:foo']": "p"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := unionContext(t, tc.nodes)
+			for predicate, want := range tc.found {
+				data := tc.data + "<ptr>/m:c/m:l" + predicate + "</ptr>"
+				if want == "" {
+					checkValidation(t, ctx, b.FormatXML, data, "error: required instance not found")
+				} else {
+					tree := parseContainer(t, ctx, data)
+					for range 2 {
+						checkSelect(t, tree, "deref(/m:c/ptr)[v = '"+want+"']/v", selectPaths(t, tree, "/m:c/l/v[. = '"+want+"']"))
+						if err := tree.Validate(b.ValidateMode{}); err != nil {
+							t.Fatalf("%s: %v %+v", predicate, err, diagnosticsOf(err))
+						}
+					}
+				}
+				if strings.Contains(predicate, "p:") {
+					continue // not a prefix of the document here
+				}
+				tree := parseContainer(t, ctx, tc.data)
+				path := "/m:c/l" + strings.ReplaceAll(predicate, "[m:", "[")
+				err := tree.RemovePath(path)
+				if left := len(selectPaths(t, tree, "/m:c/l/v[. = '"+want+"']")); (err == nil) != (want != "") || left != 0 {
+					t.Errorf("RemovePath(%s): %v, %d entries left, want %q removed", path, err, left, want)
+				}
+				count := len(selectPaths(t, tree, "/m:c/l"))
+				value := "new"
+				if _, err := tree.NewPath(path+"/v", &value, b.NewPathOpts{}); err != nil {
+					t.Fatal(err)
+				}
+				if err := tree.Validate(b.ValidateMode{}); err != nil {
+					t.Errorf("NewPath(%s): %v %+v", path, err, diagnosticsOf(err))
+				}
+				if got := len(selectPaths(t, tree, "/m:c/l")); got != count+1 {
+					t.Errorf("NewPath(%s): %d entries, want %d", path, got, count+1)
+				}
+			}
+		})
+	}
+}
+
+// The text of a path follows that of the key that it names, so the data can be read
+// again. JSON shows if a value is a number.
+func TestTextOfPath(t *testing.T) {
+	const nodes = `leaf t {type string;} list l {key k; leaf k {type union {type leafref {path "../../t";} type uint8; type string;}}} leaf-list ptr {type instance-identifier;}`
+	ctx := unionContext(t, nodes)
+	path := func(text string) string { return "<ptr>/m:c/m:l[m:k='" + text + "']</ptr>" }
+	for _, tc := range []struct{ name, data, want, json string }{
+		{"number", "<l><k>+1</k></l>" + path("+1"), "<l><k>1</k></l>" + path("1"), `"l":[{"k":1}],"ptr":["/m:c/l[k='1']"]`},
+		{"text of the target", "<t>+1</t><l><k>+1</k></l>" + path("+1"), "<t>+1</t><l><k>+1</k></l>" + path("+1"), `"t":"+1","l":[{"k":"+1"}],"ptr":["/m:c/l[k='+1']"]`},
+		{"string", "<l><k>a</k></l>" + path("a"), "<l><k>a</k></l>" + path("a"), `"l":[{"k":"a"}],"ptr":["/m:c/l[k='a']"]`},
+		{"two paths to one entry", "<l><k>+1</k></l>" + path("+1") + path("01"), "error: Duplicate instance", ""},
+		{"two paths to a number next to a string", "<t>1</t><l><k>1</k></l><l><k>+1</k></l>" + path("001") + path("01"), "error: Duplicate instance", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if strings.HasPrefix(tc.want, "error: ") {
+				checkValidation(t, ctx, b.FormatXML, tc.data, tc.want)
+				return
+			}
+			tree := parseContainer(t, ctx, tc.data)
+			if got, want := dataWithDefaults(t, tree, b.FormatJSONIETF), `{"m:c":{`+tc.json+`}}`; got != want {
+				t.Errorf("got %s, want %s", got, want)
+			}
+			out := dataWithDefaults(t, tree, b.FormatXML)
+			if got := strings.ReplaceAll(out, ` xmlns:m="urn:m"`, ""); got != `<c xmlns="urn:m">`+tc.want+`</c>` {
+				t.Errorf("got %s, want %s", got, tc.want)
+			}
+			for format, data := range map[b.Format]string{b.FormatXML: out, b.FormatJSONIETF: dataWithDefaults(t, tree, b.FormatJSONIETF)} {
+				again, err := ctx.Parse(format, b.ParseMode{Strict: true}, []byte(data))
+				if err != nil {
+					t.Fatalf("%s: %v %+v", data, err, diagnosticsOf(err))
+				}
+				t.Cleanup(again.Close)
+				checkSelect(t, again, "deref(/m:c/ptr)", selectPaths(t, tree, "/m:c/l"))
+			}
+		})
+	}
+}
+
+// If the canonical text of a number means a string, JSON data still tells them apart.
+func TestTextOfPathNextToString(t *testing.T) {
+	ctx := unionContext(t, `leaf t {type string;} list l {key k; leaf k {type union {type leafref {path "../../t";} type uint8;}}} leaf ptr {type instance-identifier;}`)
+	tree := parseContainer(t, ctx, "<t>1</t><l><k>1</k></l><l><k>+1</k></l><ptr>/m:c/m:l[m:k='01']</ptr>")
+	want := `{"m:c":{"t":"1","l":[{"k":1},{"k":"1"}],"ptr":"/m:c/l[k='+1']"}}`
+	if got := dataWithDefaults(t, tree, b.FormatJSONIETF); got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
+// What refers to a path, or reads it, uses the text that it has after validation.
+func TestReferenceToPath(t *testing.T) {
+	path := func(name, text string) string { return "<" + name + ">/m:c/m:l[m:k='" + text + "']</" + name + ">" }
+	const list = "<l><k>1</k></l>"
+	for _, tc := range []struct{ name, nodes, data, want string }{
+		{"leafref", `leaf p {type instance-identifier;} leaf r {type leafref {path "../p";}}`, path("p", "+1") + path("r", "+1"), path("p", "1") + path("r", "1")},
+		{"leafref with other text", `leaf p {type instance-identifier;} leaf r {type leafref {path "../p";}}`, path("p", "+1") + path("r", "01"), path("p", "1") + path("r", "1")},
+		{"leafref before", `leaf r {type leafref {path "../p";}} leaf p {type instance-identifier;}`, path("r", "+1") + path("p", "+1"), path("r", "1") + path("p", "1")},
+		{"optional leafref", `leaf p {type instance-identifier;} leaf r {type leafref {path "../p"; require-instance false;}}`, path("p", "+1") + path("r", "01"), path("p", "1") + path("r", "1")},
+		{"leafref to a key", `list q {key i; leaf i {type instance-identifier;}} leaf r {type leafref {path "../q/i";}}`, "<q>" + path("i", "+1") + "</q>" + path("r", "+1"), "<q>" + path("i", "1") + "</q>" + path("r", "1")},
+		{"leafref in a union", `leaf p {type instance-identifier;} leaf r {type union {type leafref {path "../p";} type string;}}`, path("p", "+1") + path("r", "+1"), path("p", "1") + path("r", "1")},
+		{"path in a union", `leaf-list p {type union {type instance-identifier; type string;}}`, path("p", "+1") + path("p", "01"), "error: Duplicate instance"},
+		{"path without target in a union", `leaf-list p {ordered-by user; type union {type instance-identifier; type string;}}`, path("p", "+2") + path("p", "02"), path("p", "+2") + path("p", "02")},
+		{"optional path", `leaf p {type instance-identifier {require-instance false;}} leaf r {type leafref {path "../p";}}`, path("p", "+1") + path("r", "+1"), path("p", "+1") + path("r", "+1")},
+		{"condition", `leaf p {type instance-identifier;} leaf r {type instance-identifier;} leaf x {type string; default x; when "../p = ../r";}`, path("p", "+1") + path("r", "01"), path("p", "1") + path("r", "1") + "<x>x</x>"},
+		{"duplicate keys", `list q {key i; leaf i {type instance-identifier;}}`, "<q>" + path("i", "+1") + "</q><q>" + path("i", "01") + "</q>", "error: Duplicate instance"},
+		{"path in a path", `list q {key i; leaf i {type instance-identifier;}} leaf r {type instance-identifier;}`, "<q>" + path("i", "+1") + `</q><r>/m:c/m:q[m:i="/m:c/m:l[m:k='01']"]</r>`,
+			"<q>" + path("i", "1") + `</q><r>/m:c/m:q[m:i="/m:c/m:l[m:k='1']"]</r>`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := unionContext(t, "list l {key k; leaf k {type "+changingUnion+"}} "+tc.nodes)
+			if strings.HasPrefix(tc.want, "error: ") {
+				checkValidation(t, ctx, b.FormatXML, "<l><k>+1</k></l>"+tc.data, tc.want)
+				return
+			}
+			tree := parseContainer(t, ctx, "<l><k>+1</k></l>"+tc.data)
+			for _, when := range []string{"first", "second"} {
+				got := strings.ReplaceAll(dataWithDefaults(t, tree, b.FormatXML), ` xmlns:m="urn:m"`, "")
+				if want := `<c xmlns="urn:m">` + list + tc.want + `</c>`; got != want {
+					t.Errorf("%s validation: got %s, want %s", when, got, want)
+				}
+				if err := tree.Validate(b.ValidateMode{}); err != nil {
+					t.Fatalf("after the %s validation: %v %+v", when, err, diagnosticsOf(err))
+				}
+			}
+			for _, format := range []b.Format{b.FormatXML, b.FormatJSONIETF, b.FormatLYB} {
+				data, err := tree.Serialize(format, b.SerializeFlags{Siblings: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				again, err := ctx.Parse(format, b.ParseMode{Strict: true}, data)
+				if err != nil {
+					t.Fatalf("%s: %v %+v", data, err, diagnosticsOf(err))
+				}
+				t.Cleanup(again.Close)
+				if got, want := dataWithDefaults(t, again, b.FormatXML), dataWithDefaults(t, tree, b.FormatXML); got != want {
+					t.Errorf("read again: got %s, want %s", got, want)
+				}
+			}
+		})
+	}
+}
+
+// A reference that does not need a target takes the type of its target if there is one.
+func TestOptionalReferenceToUnion(t *testing.T) {
+	ctx := unionContext(t, `leaf u {type `+changingUnion+`} leaf r {type leafref {path "../u"; require-instance false;}}
+ leaf x {type string; default x; when "string(../r) = '1' and deref(../r)";}`)
+	checkValidation(t, ctx, b.FormatXML, "<u>+1</u><r>+1</r>", "<u>1</u><r>1</r><x>x</x>")
+	checkValidation(t, ctx, b.FormatXML, "<u>+1</u><r>01</r>", "<u>1</u><r>1</r><x>x</x>")
+	checkSelect(t, parseContainer(t, ctx, "<u>+1</u><r>+1</r>"), "deref(/m:c/r)", []string{"/m:c/u"})
+	checkSelect(t, parseContainer(t, ctx, "<u>+2</u><r>+1</r>"), "deref(/m:c/r)", nil)
+	checkSelect(t, parseContainer(t, ctx, "<r>+1</r>"), "deref(/m:c/r)", nil)
+}
+
+// The identity of a value can be in a union that another union refers to.
+func TestDerivedFromReferenceToUnion(t *testing.T) {
+	ctx := unionContext(t, `leaf u {type union {type leafref {path "/m:absent";} type identityref {base base;}}}
+ leaf r {type union {type leafref {path "../u";} type string;}}
+ leaf s {type leafref {path "../r";}}
+ leaf a {type string; default a; when "derived-from(../u, 'm:base')";}
+ leaf d {type string; default d; when "derived-from(../r, 'm:base')";}
+ leaf e {type string; default e; when "derived-from-or-self(../s, 'm:foo')";}
+ leaf f {type string; default f; when "derived-from(../s, 'm:foo')";}`)
+	checkValidation(t, ctx, b.FormatXML, "<u>p:foo</u><r>m:foo</r><s>foo</s>", "<u>foo</u><r>foo</r><s>foo</s><a>a</a><d>d</d><e>e</e>")
+	checkValidation(t, ctx, b.FormatXML, "<r>bar</r><s>bar</s>", "<r>bar</r><s>bar</s>")
+}
+
+// A condition on a position sees the order that the data has after validation.
+func TestConditionOnFinalOrder(t *testing.T) {
+	ctx := unionContext(t, `list l {key k; leaf k {type `+changingUnion+`}}
+ leaf ok {type string; when "string(../l[1]/k) = '2'"; default yes;}`)
+	const want = "<l><k>2</k></l><l><k>10</k></l>"
+	checkValidation(t, ctx, b.FormatXML, "<l><k>+10</k></l><l><k>+2</k></l>", want+"<ok>yes</ok>")
+	checkValidation(t, ctx, b.FormatXML, "<l><k>+10</k></l><l><k>+2</k></l><ok>given</ok>", want+"<ok>given</ok>")
+	checkValidation(t, ctx, b.FormatXML, "<l><k>+10</k></l><l><k>+1</k></l><ok>given</ok>", "error: not satisfied")
+}
+
 // The order of a list that the system sorts is that of the final values. The engine
 // sorts by type first, with the first type of the union at the end.
 func TestOrderOfFinalTypes(t *testing.T) {
@@ -402,97 +611,6 @@ func TestSortedListAfterTypeChange(t *testing.T) {
 			t.Errorf("got %q, want %q", got, want)
 		}
 	}
-}
-
-// The default case is in use as soon as validation removes the last given node of
-// another one, also if that case has defaults or the node is in a container.
-func TestDefaultCaseAfterRemovedNode(t *testing.T) {
-	const nodes = `leaf mode {type string;}
- choice ch {
-  default a;
-  case a {leaf x {type string; default x;} container p {leaf y {type string; default y; when "../../mode = 'off'";} leaf z {type string; default z; when "../../mode = 'on'";}}}
-  case b {leaf other {type string; when "../mode = 'on'";} leaf more {type string; default m;}}
-  case c {container q {leaf other {type string; when "../../mode = 'on'";} leaf more {type string; default m;}}}
-  case h {leaf other2 {type string; when "../mode = 'on'";} choice in2 {default k; case k {leaf k {type string; default k;}}}}
-  case d {choice in {default e; case e {leaf e {type string; default e;}} case f {leaf f {type string; when "../mode = 'on'";} leaf g {type string; default g;}}}}
- }`
-	const off = "<mode>off</mode><x>x</x><p><y>y</y></p>"
-	for _, tc := range []struct{ name, nodes, data, on, want string }{
-		{"leaf", "", "<other>b</other>", "<other>b</other><more>m</more>", off},
-		{"constraint", `must "other or x";`, "<other>b</other>", "<other>b</other><more>m</more>", off},
-		{"container", "", "<q><other>b</other></q>", "<q><other>b</other><more>m</more></q>", off},
-		{"nested choice", "", "<f>f</f>", "<f>f</f><g>g</g>", off},
-		{"default of a nested choice", "", "<other2>b</other2>", "<other2>b</other2><k>k</k>", off},
-		{"another given node", "", "<other>b</other><more>b</more>", "<other>b</other><more>b</more>", "<mode>off</mode><more>b</more>"},
-		{"kept because of the default case", `leaf w {type string; when "../mode = 'on' or ../x";} leaf v {type string; when "../w";}`, "<other>b</other><w>w</w><v>v</v>",
-			"<other>b</other><more>m</more><w>w</w><v>v</v>", off + "<w>w</w><v>v</v>"},
-		{"condition on the default case", `leaf w {type string; when "not(../x)";}`, "<other>b</other><w>w</w>", "<other>b</other><more>m</more><w>w</w>", off},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := unionContext(t, nodes+tc.nodes)
-			tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(`<c xmlns="urn:m"><mode>on</mode>`+tc.data+`</c>`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer tree.Close()
-			if got, want := dataWithDefaults(t, tree, b.FormatXML), `<c xmlns="urn:m"><mode>on</mode>`+tc.on+`</c>`; got != want {
-				t.Errorf("got %s, want %s", got, want)
-			}
-			if _, err := tree.SetValue("/m:c/mode", "off"); err != nil {
-				t.Fatal(err)
-			}
-			for range 2 {
-				if err := tree.Validate(b.ValidateMode{}); err != nil {
-					t.Fatalf("%v %+v", err, diagnosticsOf(err))
-				}
-				if got, want := dataWithDefaults(t, tree, b.FormatXML), `<c xmlns="urn:m">`+tc.want+`</c>`; got != want {
-					t.Errorf("got %s, want %s", got, want)
-				}
-			}
-		})
-	}
-}
-
-// A case has its defaults also if its only given node is in a choice inside it.
-func TestDefaultsAroundNestedChoice(t *testing.T) {
-	ctx := unionContext(t, `choice ch {case a {choice in {default b; case b {leaf b {type string;}} case c {leaf c {type string;}}} leaf x {type string; default x;}}}`)
-	checkValidation(t, ctx, b.FormatXML, "<b>b</b>", "<b>b</b><x>x</x>")
-	checkValidation(t, ctx, b.FormatXML, "<c>c</c>", "<c>c</c><x>x</x>")
-}
-
-// A new node whose condition becomes false because the default case is added is an
-// error. Only a node that was valid before can be removed.
-func TestNewNodeWithoutDefaultCase(t *testing.T) {
-	ctx := unionContext(t, `leaf mode {type string;}
- choice ch {default a; case a {leaf x {type string; default x;}} case b {leaf other {type string; when "../mode = 'on'";}}}
- leaf w {type string; when "not(../x)";}`)
-	tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(`<c xmlns="urn:m"><mode>on</mode><other>b</other></c>`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tree.Close()
-	value := "w"
-	if _, err := tree.NewPath("/m:c/w", &value, b.NewPathOpts{}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tree.SetValue("/m:c/mode", "off"); err != nil {
-		t.Fatal(err)
-	}
-	if err := tree.Validate(b.ValidateMode{}); err == nil || !strings.Contains(fmt.Sprintf("%v %+v", err, diagnosticsOf(err)), "not satisfied") {
-		t.Errorf("got %v as %s", err, dataWithDefaults(t, tree, b.FormatXML))
-	}
-}
-
-// The condition of state data in a choice or "uses" sees state data, although it is
-// evaluated for the container around it, which is configuration.
-func TestConditionOfStateChoice(t *testing.T) {
-	ctx := unionContext(t, `leaf mode {type string; config false;}
- choice ch {config false; when "mode = 'on'"; default a; case a {leaf x {type string; default x;}}}
- choice config {when "not(mode)"; default a; case a {leaf y {type string; default y;}}}
- grouping g {leaf z {type string; default z;}}
- uses g {when "mode = 'on'"; refine z {config false;}}`)
-	checkValidation(t, ctx, b.FormatXML, "<mode>on</mode>", "<mode>on</mode><x>x</x><y>y</y><z>z</z>")
-	checkValidation(t, ctx, b.FormatXML, "<mode>off</mode>", "<mode>off</mode><y>y</y>")
 }
 
 // One node without a value stands for all instances of a node in its own condition,

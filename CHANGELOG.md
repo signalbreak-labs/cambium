@@ -85,11 +85,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `leafref` or `instance-identifier`. Native validation now uses the final type
   everywhere. A `leafref` to such a leaf takes the value that it has there, as
   RFC 7950 requires, and is resolved also if its own text is another form of
-  this value, such as `+1` for the number `1`. An `instance-identifier`,
-  `NewPath` and `RemovePath` find a list entry by each such text of its key.
-  They used the first type that accepts the text. Entries that are equal only
-  with their final types are rejected as duplicates, and a sorted list has the
-  order of the final values.
+  this value, such as `+1` for the number `1`. This includes a `leafref` with
+  `require-instance false` if its target exists. An `instance-identifier`,
+  `NewPath` and `RemovePath` find a list entry by each such text of its key,
+  and only the entry whose key has the type and value that the text means
+  there. They used the first type that accepts the text, or confused the string
+  `1` with the number `1`. Such a path has the text of the key after
+  validation. Entries that are equal only with their final types are rejected
+  as duplicates, and a sorted list has the order of the final values, also for
+  a condition on a position.
 
 - XPath in the native backend reads annotations by their type. Comparing an
   `identityref` or `instance-identifier` annotation uses the prefixes of the
@@ -106,7 +110,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `enum-value()` in the native backend also returns the number of an enum in a
   union or behind a `leafref`. It returned `NaN`. Both it and `bit-is-set()`
-  accept a union that refers to another union, also in a `when`. A text node,
+  accept a union that refers to another union, also in a `when`, and so do
+  `derived-from()` and `derived-from-or-self()`. A text node,
   as in `deref(x/text())`, no longer counts as the leaf that contains it in
   `deref()`, `enum-value()` and `bit-is-set()`.
 
@@ -151,7 +156,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   removes the target of a `leafref` in the union, and is resolved again if
   necessary. The default case of a choice is added as soon as a false condition
   removes the last given node of another case, not with the next validation,
-  and before other conditions decide what is removed. The condition of a
+  and before other conditions decide what is removed. A given node stays if
+  its condition is true with the final default cases. The condition of a
   choice, case or `uses` of state data sees state data. Conditions that wait on
   each other are rejected, including conditional siblings that select each
   other through `*` or `node()`. `enum-value()`, `bit-is-set()` and `deref()`
