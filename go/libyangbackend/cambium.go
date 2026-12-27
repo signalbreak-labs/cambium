@@ -123,7 +123,8 @@ func (o OpType) raw() libyang.OpType {
 type WithDefaults int
 
 const (
-	// WithDefaultsExplicit prints explicit nodes only (value 0).
+	// WithDefaultsExplicit prints explicit nodes, and the defaults of state data
+	// (RFC 6243 section 3.3). It is the zero value.
 	WithDefaultsExplicit WithDefaults = iota
 	// WithDefaultsTrim suppresses leaves and leaf-list entries whose value equals
 	// the schema default, also inside anydata. Reading the output can then give
