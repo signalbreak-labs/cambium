@@ -23,8 +23,8 @@ restores the previous options in a private source copy under `.build/_deps/`.
 It checks the two upstream calls before applying the change. Revisit this
 workaround when changing the pin. The vendored snapshot and the standalone
 yanglint oracle in `.build/yanglint-oracle-install` keep their original
-sources. The yanglint in `.build/libyang-install`, which generates the
-conformance goldens, is built from the private copy.
+sources. The yanglint in `.build/libyang-install`, which generates the XML, JSON
+and JSON_IETF conformance goldens, is built from the private copy.
 
 The same private copy gives the augment/deviation preparation helper its own
 thread-local logging frame. Libyang 5.4.9 can otherwise leave a trailing
