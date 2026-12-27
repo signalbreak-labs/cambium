@@ -200,7 +200,7 @@ struct cam_values {
 };
 
 /* Whether the value that a type gives depends on the text of other values. */
-ly_bool
+static ly_bool
 cam_reads_values(const struct lysc_type *type)
 {
     const struct lysc_type_leafref *type_l = (const struct lysc_type_leafref *)type;
@@ -1029,7 +1029,6 @@ ly_bool cam_union_try(const struct lysc_type_union *type, const struct lyd_value
         uint32_t *index);
 ly_bool cam_needs_instance(const struct lysc_type *type);
 ly_bool cam_can_change(const struct lysc_type *type);
-ly_bool cam_reads_values(const struct lysc_type *type);
 ly_bool cam_keeps_type(const struct lysc_type *type, struct lyd_value *value);
 ly_bool cam_type_names_modules(const struct lysc_type *type);
 LY_ERR cam_compile_key(const struct lysc_node *schema, const char *text, uint32_t len, LY_VALUE_FORMAT format,
@@ -2555,10 +2554,32 @@ cam_same_path_keys(const struct ly_ctx *ctx, const struct lyd_value *value1, con
     return LY_SUCCESS;
 }
 
+/* Whether a value inside anydata can be given its type: that depends at most on leaves whose
+ * type is known, so not on ones with a union or a path, and on no comparison of values. */
+static ly_bool
+cam_can_settle(const struct lysc_type *type)
+{
+    const struct lysc_type_leafref *type_l = (const struct lysc_type_leafref *)type;
+    const struct lysc_type_union *type_u = (const struct lysc_type_union *)type;
+    LY_ARRAY_COUNT_TYPE u;
+
+    if (!cam_needs_instance(type)) {
+        return 1;
+    } else if (type->basetype == LY_TYPE_LEAFREF) {
+        return (type_l->realtype->basetype != LY_TYPE_UNION) && (type_l->realtype->basetype != LY_TYPE_INST) &&
+               !strchr(type_l->path->expr, '[');
+    } else if (type->basetype != LY_TYPE_UNION) {
+        return 0;
+    }
+    LY_ARRAY_FOR(type_u->types, u) {
+        LY_CHECK_RET(!cam_can_settle(type_u->types[u]), 0);
+    }
+    return 1;
+}
+
 /* Do the same as cam_compare_wanted for one key inside anydata, where validation has not
  * settled the values. If they are not surely the same, their types can still make them the
- * same, as with +1 and 1. That is not certain if it depends on other values, which are not
- * settled either, so then they are different. */
+ * same, as with +1 and 1. If these types cannot be known, they are different. */
 static LY_ERR
 cam_compare_unsettled(const struct lyd_value *wanted, const struct lyd_node *key, const struct lyd_node *tree,
         ly_bool *equal)
@@ -2570,7 +2591,7 @@ cam_compare_unsettled(const struct lyd_value *wanted, const struct lyd_node *key
     LY_ERR rc;
 
     LY_CHECK_RET(cam_same_readings(ctx, wanted, value, equal));
-    if (*equal || cam_reads_values(((const struct lysc_node_leaf *)key->schema)->type)) {
+    if (*equal || !cam_can_settle(((const struct lysc_node_leaf *)key->schema)->type)) {
         return LY_SUCCESS;
     }
     LY_CHECK_RET(cam_settle_at(wanted, key, tree, &read1, &valid1));

@@ -1068,6 +1068,8 @@ func TestDerefUnsettledKeyInAnydata(t *testing.T) {
  list alt {key k; ordered-by user; leaf k {type union {type leafref {path "/m:n";} type leafref {path "/m:s";}}} leaf v {type string;}}
  leaf x {type union {type leafref {path "/m:n";} type string;}}
  list far {key k; ordered-by user; leaf k {type union {type leafref {path "/m:x";} type int64;}} leaf v {type string;}}
+ leaf w {type union {type string {pattern "1";} type int64;}}
+ list fixed {key k; ordered-by user; leaf k {type union {type leafref {path "/m:w";} type string;}} leaf v {type string;}}
  leaf p {type instance-identifier {require-instance false;}} anydata a;
 }`)
 	for _, tc := range []struct{ inner, path, want string }{
@@ -1082,9 +1084,12 @@ func TestDerefUnsettledKeyInAnydata(t *testing.T) {
 		{`"m:n":"5","m:x":"01"`, "/m:far[k='01']/v", "2"},
 		{`"m:x":"01"`, "/m:far[k='+1']/v", "1"},
 		{`"m:x":"01"`, "/m:far[k='001']/v", ""},
+		{`"m:w":"1"`, "/m:fixed[k='01']/v", "2"},
+		{`"m:w":"1"`, "/m:fixed[k='001']/v", ""},
+		{`"m:w":"1"`, "/m:fixed[k='1']/v", ""},
 	} {
 		const rows = `[{"k":"+1","v":"1"},{"k":"01","v":"2"}]`
-		doc := `{"m:a":{` + tc.inner + `,"m:row":` + rows + `,"m:alt":` + rows + `,"m:far":` + rows + `,"m:p":"` + tc.path + `"}}`
+		doc := `{"m:a":{` + tc.inner + `,"m:row":` + rows + `,"m:alt":` + rows + `,"m:far":` + rows + `,"m:fixed":` + rows + `,"m:p":"` + tc.path + `"}}`
 		tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
 		if err != nil {
 			t.Fatal(err)
