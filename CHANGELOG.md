@@ -448,13 +448,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   that it has, also for the keys of a list. It dropped them if the target had the node.
   They are new data for `Validate`.
 - `Merge` keeps opaque nodes with the same name from different modules apart, as well as
-  the opaque entries of a leaf-list. It replaced the value of the first one.
+  the opaque entries of a leaf-list. It replaced the value of the first one. Opaque entries
+  of a leaf-list or list stay grouped in one JSON array per module, and XML-parsed opaque
+  entries serialize as arrays with per-entry annotations.
 - `Merge` does not add defaults of the source to a leaf-list with given entries or beside
-  data of another case, and given entries replace the defaults of a leaf-list at once
-  (RFC 7950 sections 7.7.2 and 7.9.3).
+  data of another case (including below an annotated source container), and given entries
+  replace the defaults of a leaf-list at once (RFC 7950 sections 7.7.2 and 7.9.3).
 - `Validate` returns an error if new data in two cases of a choice are in the tree, also if
   one of them is in a container or list entry that was there before (RFC 7950 section
-  8.3.1). It removed this container with the new data and returned no error.
+  8.3.1). It removed this container with the new data and returned no error. After a failed
+  validation, new data in one case (also inside an older container or list entry, or in a
+  third case) removes all older cases (sections 7.9 and 8.2).
 - `Validate` removes an empty container whose condition is false. It returned an error if
   the container was parsed (RFC 7950 section 7.5.1).
 - `Validate` with `MultiError` reports duplicate entries each time. It returned no error if

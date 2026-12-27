@@ -849,32 +849,9 @@ replace_once([=[
     if (ext_val && ext_val->count) {
 ]=])
 
-# A hidden node does not select its case.
-replace_once([=[
-        while ((match = lys_getnext_data(match, *first, &iter, scase, NULL))) {
-            if (match->flags & LYD_NEW) {
-]=] [=[
-        while ((match = lys_getnext_data(match, *first, &iter, scase, NULL))) {
-            if (cam_is_gone(match) || ((match->flags & LYD_DEFAULT) && !cam_stays(match, 0))) {
-                continue;
-            } else if ((match->flags & (LYD_NEW | CAM_CHECKED)) == LYD_NEW) {
-]=])
-# The creation of a node deletes those of other cases (RFC 7950 section 7.9), but an empty
-# container is no such node (section 7.5.1). With metadata it is not removed silently either.
-replace_once([=[
-                /* a new case data found, nothing more to look for */
-                found = 2;
-                break;
-]=] [=[
-                found = 2;
-                if (match->flags & LYD_DEFAULT) {
-                    continue;
-                }
-                /* a new case data found, nothing more to look for */
-                new_given = 1;
-                break;
-]=])
-# Neither is a node with new data in it: this is data for two cases (RFC 7950 section 8.3.1).
+# A hidden node or empty default container does not select its case. After a failed
+# validation, new case-selecting data in one case removes all older cases (RFC 7950
+# sections 7.5.1, 7.9, 8.2 and 8.3.1).
 replace_once([=[
 /**
  * @brief Validate multiple case data existence with possible autodelete.
@@ -885,9 +862,28 @@ cam_has_new(const struct lyd_node *node)
 {
     const struct lyd_node *child;
 
-    LY_CHECK_RET(((node->flags & (LYD_NEW | CAM_CHECKED)) == LYD_NEW) && cam_stays(node, 0), 1);
+    LY_CHECK_RET(!cam_is_gone(node) && ((node->flags & (LYD_NEW | CAM_CHECKED)) == LYD_NEW) && cam_stays(node, 0), 1);
     LY_LIST_FOR(lyd_child(node), child) {
         LY_CHECK_RET(cam_has_new(child), 1);
+    }
+    return 0;
+}
+
+/* Whether a node has new data that selects its case. */
+static ly_bool
+cam_selects_new(const struct lyd_node *node)
+{
+    const struct lyd_node *child;
+
+    if (cam_is_gone(node) || (node->flags & LYD_DEFAULT)) {
+        return 0;
+    }
+    if ((!node->schema || !lysc_is_np_cont(node->schema)) &&
+            ((node->flags & (LYD_NEW | CAM_CHECKED)) == LYD_NEW)) {
+        return 1;
+    }
+    LY_LIST_FOR(lyd_child(node), child) {
+        LY_CHECK_RET(cam_selects_new(child), 1);
     }
     return 0;
 }
@@ -896,28 +892,150 @@ cam_has_new(const struct lyd_node *node)
  * @brief Validate multiple case data existence with possible autodelete.
 ]=])
 replace_once([=[
+    const struct lysc_node *scase, *iter, *old_case = NULL, *new_case = NULL;
     struct lyd_node *match, *to_del;
     ly_bool found;
-]=] [=[
-    struct lyd_node *match, *to_del;
-    ly_bool found, new_given = 0;
-]=])
-replace_once([=[
+
+    LY_LIST_FOR((struct lysc_node *)choic->cases, scase) {
+        found = 0;
+        iter = NULL;
+        match = NULL;
+        while ((match = lys_getnext_data(match, *first, &iter, scase, NULL))) {
+            if (match->flags & LYD_NEW) {
+                /* a new case data found, nothing more to look for */
+                found = 2;
+                break;
+            } else {
+                /* and old case data found */
+                if (found == 0) {
+                    found = 1;
+                }
+            }
+        }
+
+        if (found == 1) {
+            /* there should not be 2 old cases */
+            if (old_case) {
+                /* old data from 2 cases */
+                LOG_LOCSET(&choic->node);
+                LOGVAL(choic->module->ctx, NULL, LY_VCODE_DUPCASE, old_case->name, scase->name);
+                LOG_LOCBACK(1);
+                return LY_EVALID;
+            }
+
+            /* remember an old existing case */
+            old_case = scase;
+        } else if (found == 2) {
+            if (new_case) {
+                /* new data from 2 cases */
+                LOG_LOCSET(&choic->node);
+                LOGVAL(choic->module->ctx, NULL, LY_VCODE_DUPCASE, new_case->name, scase->name);
+                LOG_LOCBACK(1);
+                return LY_EVALID;
+            }
+
+            /* remember a new existing case */
+            new_case = scase;
+        }
+    }
+
     if (old_case && new_case) {
         /* auto-delete old case */
-]=] [=[
-    iter = NULL;
-    match = NULL;
-    while (old_case && new_given && (match = lys_getnext_data(match, *first, &iter, old_case, NULL))) {
-        new_given = !cam_has_new(match);
+        iter = NULL;
+        match = NULL;
+        to_del = NULL;
+        while ((match = lys_getnext_data(match, *first, &iter, old_case, NULL))) {
+            lyd_del_move_root(first, to_del, mod);
+
+            /* free previous node */
+            lyd_free_tree(to_del);
+            if (diff) {
+                /* add into diff */
+                LY_CHECK_RET(lyd_val_diff_add(match, LYD_DIFF_OP_DELETE, diff));
+            }
+            to_del = match;
+        }
+        lyd_del_move_root(first, to_del, mod);
+        lyd_free_tree(to_del);
     }
+]=] [=[
+    const struct lysc_node *scase, *iter, *old_case = NULL, *old_case2 = NULL, *new_case = NULL;
+    struct lyd_node *match, *to_del;
+    ly_bool has_old, has_new, new_given = 0;
+
+    LY_LIST_FOR((struct lysc_node *)choic->cases, scase) {
+        has_old = 0;
+        has_new = 0;
+        iter = NULL;
+        match = NULL;
+        while ((match = lys_getnext_data(match, *first, &iter, scase, NULL))) {
+            if (cam_is_gone(match) || ((match->flags & LYD_DEFAULT) && !cam_stays(match, 0))) {
+                continue;
+            }
+            if (cam_has_new(match)) {
+                has_new = 1;
+                if (cam_selects_new(match)) {
+                    new_given = 1;
+                }
+            } else {
+                has_old = 1;
+            }
+        }
+
+        if (has_new) {
+            if (new_case) {
+                /* new data from 2 cases */
+                LOG_LOCSET(&choic->node);
+                LOGVAL(choic->module->ctx, NULL, LY_VCODE_DUPCASE, new_case->name, scase->name);
+                LOG_LOCBACK(1);
+                return LY_EVALID;
+            }
+
+            /* remember a new existing case */
+            new_case = scase;
+        } else if (has_old) {
+            if (!old_case) {
+                old_case = scase;
+            } else if (!old_case2) {
+                old_case2 = scase;
+            }
+        }
+    }
+
     if (old_case && new_case && !new_given) {
         LOG_LOCSET(&choic->node);
         LOGVAL(choic->module->ctx, NULL, LY_VCODE_DUPCASE, old_case->name, new_case->name);
         LOG_LOCBACK(1);
         return LY_EVALID;
+    } else if (old_case2 && !new_case) {
+        LOG_LOCSET(&choic->node);
+        LOGVAL(choic->module->ctx, NULL, LY_VCODE_DUPCASE, old_case->name, old_case2->name);
+        LOG_LOCBACK(1);
+        return LY_EVALID;
     } else if (old_case && new_case) {
-        /* auto-delete old case */
+        /* auto-delete all older cases */
+        LY_LIST_FOR((struct lysc_node *)choic->cases, scase) {
+            if (scase == new_case) {
+                continue;
+            }
+            iter = NULL;
+            match = NULL;
+            to_del = NULL;
+            while ((match = lys_getnext_data(match, *first, &iter, scase, NULL))) {
+                lyd_del_move_root(first, to_del, mod);
+
+                /* free previous node */
+                lyd_free_tree(to_del);
+                if (diff) {
+                    /* add into diff */
+                    LY_CHECK_RET(lyd_val_diff_add(match, LYD_DIFF_OP_DELETE, diff));
+                }
+                to_del = match;
+            }
+            lyd_del_move_root(first, to_del, mod);
+            lyd_free_tree(to_del);
+        }
+    }
 ]=])
 replace_once([=[
         /* some data of a choice case exist */
@@ -1089,6 +1207,49 @@ replace_once([=[
         rc = LY_EINT;
 ]=] [=[
         LOGERR(snode->module->ctx, LY_EINCOMPLETE, "Unresolved when condition on %s.", snode->name);
+]=])
+# A temporary node that checks the condition of a missing mandatory node is no given child of
+# the containers around it, so it must not clear their recorded true conditions or mark them new.
+replace_once([=[
+    struct lyd_node *tree, *dummy = NULL;
+    uint32_t xp_opts;
+]=] [=[
+    struct lyd_node *tree, *dummy = NULL;
+    uint32_t xp_opts;
+    ly_bool was_dflt = parent && (parent->flags & LYD_DEFAULT);
+]=])
+replace_once([=[
+    /* create dummy opaque node */
+    rc = lyd_new_opaq((struct lyd_node *)parent, snode->module->ctx, snode->name, NULL, NULL, snode->module->name, &dummy);
+    LY_CHECK_GOTO(rc, cleanup);
+]=] [=[
+    /* create dummy opaque node */
+    rc = lyd_new_opaq(NULL, snode->module->ctx, snode->name, NULL, NULL, snode->module->name, &dummy);
+    LY_CHECK_GOTO(rc, cleanup);
+    dummy->flags = LYD_DEFAULT;
+    if (parent) {
+        lyd_insert_node((struct lyd_node *)parent, NULL, dummy, LYD_INSERT_NODE_LAST);
+    }
+]=])
+replace_once([=[
+cleanup:
+    lyd_free_tree(dummy);
+    return rc;
+}
+
+/**
+ * @brief Validate mandatory node existence.
+]=] [=[
+cleanup:
+    lyd_free_tree(dummy);
+    if (parent && !was_dflt) {
+        ((struct lyd_node *)parent)->flags &= ~LYD_DEFAULT;
+    }
+    return rc;
+}
+
+/**
+ * @brief Validate mandatory node existence.
 ]=])
 # Preserve the validation diagnostics in MultiError mode when a subsequent
 # constraint depends on an explicit node whose when failed.
@@ -5600,6 +5761,19 @@ if(NOT digest STREQUAL "0816c1481e7bd0a9f5f4ccdeea2d4cf898bf71607346afdc8eaf654e
     message(FATAL_ERROR "Review the libyang implicit node workaround for this version")
 endif()
 file(READ "${new}" source)
+# A newly created opaque node from lyd_new_path2 is new data until validation checks it.
+replace_once([=[
+        if (p[path_idx].ext) {
+            node->flags |= LYD_EXT;
+        }
+]=] [=[
+        if (!node->schema) {
+            node->flags |= LYD_NEW;
+        }
+        if (p[path_idx].ext) {
+            node->flags |= LYD_EXT;
+        }
+]=])
 # The value of a leaf-list entry becomes a predicate to find it.
 replace_once([=[
                 r = lyd_value_validate3(schema, value, LYPLG_BITS2BYTES(value_size_bits), format, NULL, LYD_HINT_DATA,
@@ -7093,15 +7267,15 @@ cam_merge_annotations(struct lyd_node *trg, const struct lyd_node *src)
         if (!old_meta) {
             cam_mark_implicit(trg);
             LY_CHECK_RET(lyd_dup_meta_single(meta, trg, NULL));
-            cam_mark_new(trg);
         }
+        cam_mark_new(trg);
     }
     return LY_SUCCESS;
 }
 
 /* The schema node that an opaque source node names, NULL if there is none. If an operation has
  * it on both sides, other nodes of the operation tell the side. */
-static const struct lysc_node *
+const struct lysc_node *
 cam_opaque_schema(const struct lyd_node *parent_trg, const struct lyd_node *src)
 {
     const struct lys_module *mod = lyd_node_module(src);
@@ -7124,17 +7298,17 @@ cam_opaque_schema(const struct lyd_node *parent_trg, const struct lyd_node *src)
 }
 
 /* Whether two opaque nodes are the same one, for the entries of a list this includes the content. */
-static ly_bool
+ly_bool
 cam_same_opaque(const struct lyd_node *node1, const struct lyd_node *node2, ly_bool is_entry)
 {
-    const struct ly_opaq_name *name1, *name2;
+    const struct lyd_node_opaq *onode1, *onode2;
 
     LY_CHECK_RET(node1->schema || node2->schema || strcmp(LYD_NAME(node1), LYD_NAME(node2)), 0);
     LY_CHECK_RET(lyd_node_module(node1) != lyd_node_module(node2), 0);
     if (!lyd_node_module(node1)) {
-        name1 = &((const struct lyd_node_opaq *)node1)->name;
-        name2 = &((const struct lyd_node_opaq *)node2)->name;
-        LY_CHECK_RET(name1->module_ns != name2->module_ns, 0);
+        onode1 = (const struct lyd_node_opaq *)node1;
+        onode2 = (const struct lyd_node_opaq *)node2;
+        LY_CHECK_RET((onode1->format != onode2->format) || (onode1->name.module_ns != onode2->name.module_ns), 0);
     }
     return !is_entry || !lyd_compare_single(node1, node2, LYD_COMPARE_FULL_RECURSION);
 }
@@ -7217,13 +7391,60 @@ cam_has_given(const struct lyd_node *siblings, const struct lysc_node *schema)
     if ((schema->nodetype != LYS_LEAFLIST) && !(schema->parent && (schema->parent->nodetype == LYS_CASE))) {
         return 0;
     }
-    LY_LIST_FOR(siblings, iter) {
+    LY_LIST_FOR(lyd_first_sibling(siblings), iter) {
         if (iter->schema && !(iter->flags & LYD_DEFAULT) &&
                 (((iter->schema == schema) && (schema->nodetype == LYS_LEAFLIST)) || cam_other_case(iter->schema, schema))) {
             return 1;
         }
     }
     return 0;
+}
+
+/* Whether a default target parent is in a case that another case has replaced. */
+static ly_bool
+cam_in_other_case(const struct lyd_node *parent)
+{
+    for ( ; parent && (parent->flags & LYD_DEFAULT); parent = parent->parent) {
+        if (parent->schema && cam_has_given(lyd_first_sibling(parent), parent->schema)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Remove implicit descendants from a default node whose case is not in use. */
+static void
+cam_strip_defaults(struct lyd_node *node)
+{
+    struct lyd_node *child, *next;
+
+    LY_LIST_FOR_SAFE(lyd_child(node), next, child) {
+        if (!cam_stays(child, 0)) {
+            lyd_free_tree(child);
+        } else {
+            cam_strip_defaults(child);
+        }
+    }
+}
+
+/* Whether a matched non-presence container has only new staying data in it. */
+static ly_bool
+cam_all_new(const struct lyd_node *node)
+{
+    const struct lyd_node *child;
+
+    if (!node->schema || !lysc_is_np_cont(node->schema)) {
+        return (node->flags & (LYD_NEW | CAM_CHECKED)) == LYD_NEW;
+    }
+    if (node->meta && ((node->flags & (LYD_NEW | CAM_CHECKED)) != LYD_NEW)) {
+        return 0;
+    }
+    LY_LIST_FOR(lyd_child(node), child) {
+        if (cam_stays(child, 0) && !cam_all_new(child)) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /**
@@ -7235,7 +7456,7 @@ replace_once([=[
 ]=] [=[
     sibling_src = *sibling_src_p;
     if (!cam_stays(sibling_src, 0) && !(options & LYD_MERGE_DEFAULTS) &&
-            cam_has_given(*first_trg, sibling_src->schema)) {
+            (cam_has_given(*first_trg, sibling_src->schema) || cam_in_other_case(parent_trg))) {
         return LY_SUCCESS;
     }
     if (sibling_src->schema && (sibling_src->schema->nodetype == LYS_LEAFLIST) &&
@@ -7274,10 +7495,22 @@ replace_once([=[
 ]=] [=[
         lyd_dup_inst_free(child_dup_inst);
         LY_CHECK_RET(r);
-        if (sibling_src->schema && !(options & LYD_MERGE_WITH_FLAGS) && cam_stays(sibling_src, 0)) {
+        if (sibling_src->schema && !(options & LYD_MERGE_WITH_FLAGS) && cam_stays(sibling_src, 0) &&
+                (!lysc_is_np_cont(sibling_src->schema) || cam_all_new(match_trg))) {
             cam_mark_new(match_trg);
         }
     } else {
+]=])
+replace_once([=[
+        if (!(options & LYD_MERGE_WITH_FLAGS)) {
+            /* set LYD_NEW for all the new nodes, required for validation */
+]=] [=[
+        if (!(options & LYD_MERGE_DEFAULTS) && dup_src->schema && (dup_src->flags & LYD_DEFAULT) &&
+                (cam_has_given(*first_trg, dup_src->schema) || cam_in_other_case(parent_trg))) {
+            cam_strip_defaults(dup_src);
+        }
+        if (!(options & LYD_MERGE_WITH_FLAGS)) {
+            /* set LYD_NEW for all the new nodes, required for validation */
 ]=])
 replace_once([=[
         if (lyds->rbn) {
@@ -7300,7 +7533,11 @@ replace_once([=[
 ]=])
 # Validation passes the first node of a module, not that of the whole data, to search only
 # there. A default without a node to insert before was put after the module before this one.
+# Opaque siblings of the same module and name stay grouped together in user order.
 replace_once([=[
+static void
+lyd_insert_node_last(struct lyd_node *parent, struct lyd_node **first_sibling, struct lyd_node *node)
+{
     struct lyd_node *anchor;
 
     assert(first_sibling && node);
@@ -7308,8 +7545,14 @@ replace_once([=[
     if (*first_sibling) {
         /* keep some order: data nodes, ext nodes, opaque nodes */
         anchor = (*first_sibling)->prev;
+        if (node->flags & LYD_EXT) {
 ]=] [=[
-    struct lyd_node *anchor, *first;
+ly_bool cam_same_opaque(const struct lyd_node *node1, const struct lyd_node *node2, ly_bool is_entry);
+
+static void
+lyd_insert_node_last(struct lyd_node *parent, struct lyd_node **first_sibling, struct lyd_node *node)
+{
+    struct lyd_node *anchor, *first, *iter;
 
     assert(first_sibling && node);
 
@@ -7317,6 +7560,15 @@ replace_once([=[
         /* keep some order: data nodes, ext nodes, opaque nodes */
         first = lyd_first_sibling(*first_sibling);
         anchor = first->prev;
+        if (!node->schema) {
+            node->parent = first->parent;
+            for (iter = anchor; iter && !iter->schema; iter = (iter == first) ? NULL : iter->prev) {
+                if (cam_same_opaque(iter, node, 0)) {
+                    anchor = iter;
+                    break;
+                }
+            }
+        } else if (node->flags & LYD_EXT) {
 ]=])
 replace_once("            lyd_insert_after_node(first_sibling, anchor, node);"
              "            lyd_insert_after_node(&first, anchor, node);")
@@ -7778,8 +8030,95 @@ if(NOT digest STREQUAL "f38f928285b40f5ad9b69382614a4ac53aee74e00ff631cc10a76cd0
     message(FATAL_ERROR "Review the libyang leaf-list annotation workaround for this version")
 endif()
 file(READ "${json}" source)
+# Compare opaque nodes by module as well as name so different modules print separate arrays.
+replace_once([=[
+static int
+matching_node(const struct lyd_node *node1, const struct lyd_node *node2)
+]=] [=[
+const struct lysc_node *cam_opaque_schema(const struct lyd_node *parent_trg, const struct lyd_node *src);
+ly_bool cam_same_opaque(const struct lyd_node *node1, const struct lyd_node *node2, ly_bool is_entry);
+
+static int
+matching_node(const struct lyd_node *node1, const struct lyd_node *node2)
+]=])
+replace_once([=[
+    if (!node1->schema) {
+        /* compare node names */
+        struct lyd_node_opaq *onode1 = (struct lyd_node_opaq *)node1;
+        struct lyd_node_opaq *onode2 = (struct lyd_node_opaq *)node2;
+
+        if ((onode1->name.name != onode2->name.name) || (onode1->name.prefix != onode2->name.prefix)) {
+            return 0;
+        }
+    }
+]=] [=[
+    if (!node1->schema) {
+        return cam_same_opaque(node1, node2, 0);
+    }
+]=])
 # The name of an annotation always has its module (RFC 7952 section 5.2.1).
 replace_once("json_print_member2(pctx, &node->node, attr->format, &attr->name, 0);" "json_print_member2(pctx, NULL, attr->format, &attr->name, 0);")
+replace_once([=[
+        if ((iter->schema && (node_has_printable_meta(iter) || iter_wdmod)) || (opaq && opaq->attr)) {
+]=] [=[
+        if ((iter->schema && (node_has_printable_meta(iter) || iter_wdmod)) || (!iter->schema && ((const struct lyd_node_opaq *)iter)->attr)) {
+]=])
+# Resolve schema array hints for opaque entries and keep array open/close balanced.
+replace_once([=[
+static LY_ERR
+json_print_opaq(struct jsonpr_ctx *pctx, const struct lyd_node_opaq *node)
+]=] [=[
+static uint32_t
+cam_opaq_hints(const struct lyd_node *parent, const struct lyd_node_opaq *node)
+{
+    const struct lysc_node *snode;
+    uint32_t hints = (node->hints == LYD_HINT_DATA) ? 0 : node->hints;
+
+    if (!(hints & (LYD_NODEHINT_LIST | LYD_NODEHINT_LEAFLIST | LYD_NODEHINT_CONTAINER))) {
+        snode = cam_opaque_schema(parent, &node->node);
+        if (snode && (snode->nodetype == LYS_LEAFLIST)) {
+            hints |= LYD_NODEHINT_LEAFLIST;
+        } else if (snode && (snode->nodetype == LYS_LIST)) {
+            hints |= LYD_NODEHINT_LIST;
+        }
+    }
+    return hints;
+}
+
+static LY_ERR
+json_print_opaq(struct jsonpr_ctx *pctx, const struct lyd_node_opaq *node)
+]=])
+replace_once([=[
+    if (node->hints == LYD_HINT_DATA) {
+        /* useless and confusing hints */
+        hints = 0;
+    } else {
+        hints = node->hints;
+    }
+
+    if (hints & (LYD_NODEHINT_LIST | LYD_NODEHINT_LEAFLIST)) {
+        if (node->prev->next && matching_node(node->prev, &node->node)) {
+            first = 0;
+        }
+        if (node->next && matching_node(&node->node, node->next)) {
+            last = 0;
+        }
+    }
+]=] [=[
+    hints = cam_opaq_hints(node->parent, node);
+
+    if (hints & (LYD_NODEHINT_LIST | LYD_NODEHINT_LEAFLIST)) {
+        if (is_open_array(pctx, &node->node)) {
+            first = 0;
+        }
+        if (!cam_only_root(pctx, &node->node) && node->next &&
+                lyd_node_should_print(node->next, pctx->options) && matching_node(&node->node, node->next) &&
+                (cam_opaq_hints(node->parent, (const struct lyd_node_opaq *)node->next) &
+                (LYD_NODEHINT_LIST | LYD_NODEHINT_LEAFLIST))) {
+            last = 0;
+        }
+    }
+]=])
 replace_once([=[
 /**
  * @brief Print leaf-list's metadata or opaque nodes attributes.
