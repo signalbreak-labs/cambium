@@ -137,7 +137,8 @@ const (
 type SerializeFlags struct {
 	// Siblings includes all siblings of the root (LYD_PRINT_WITHSIBLINGS).
 	Siblings bool
-	// Shrink removes insignificant whitespace (LYD_PRINT_SHRINK).
+	// Shrink removes insignificant whitespace (LYD_PRINT_SHRINK). In LYB, it
+	// leaves out the defaults that validation adds again.
 	Shrink bool
 	// KeepEmptyContainers preserves empty non-presence containers.
 	KeepEmptyContainers bool

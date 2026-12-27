@@ -5992,6 +5992,10 @@ replace_once([=[
 # The place of a node in a top-level choice is among the nodes of the module that
 # has the choice.
 string(REPLACE "new_node->schema->module->compiled" "lysc_owner_module(new_node->schema)->compiled" source "${source}")
+# Validation passes the first node of a module, not that of the whole data. Without a node
+# to insert before, a default was put after the module before this one.
+replace_once("    first_sibling = parent ? lyd_child_any(parent) : *first_sibling_p;"
+             "    first_sibling = parent ? lyd_child_any(parent) : lyd_first_sibling(*first_sibling_p);")
 file(WRITE "${parser}" "${source}")
 
 # The size of a leafref value in LYB comes from its target. Without one, the
@@ -6172,4 +6176,8 @@ replace_once([=[
 ]=])
 replace_once("(node->schema->module != prev_mod)" "(lysc_owner_module(node->schema) != prev_mod)")
 replace_once("prev_mod = node->schema ? node->schema->module : NULL;" "prev_mod = lysc_owner_module(node->schema);")
+# Compact LYB left out given nodes with the default value, too. Reading it again could
+# then select another case of a choice. Validation only adds defaults that were not given.
+replace_once("lybctx->print_ctx->shrink && !lyd_node_should_print(node, LYD_PRINT_WD_TRIM)"
+             "lybctx->print_ctx->shrink && (node->flags & LYD_DEFAULT)")
 file(WRITE "${printer}" "${source}")

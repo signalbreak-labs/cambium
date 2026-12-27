@@ -151,6 +151,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Their defaults were added, but not in schema order, and the output with
   defaults could not be parsed again.
 
+- Native validation adds a default at the end of a module after the given nodes
+  of this module. If the data also had nodes of an earlier module, a top-level
+  default came first, for example before the entries of a top-level list.
+
+- LYB output with `Shrink` in the native backend keeps given nodes that have the
+  default value. It left them out like defaults that validation adds. Reading
+  the data again could then select the default case of a choice, or fail because
+  a mandatory choice had no data.
+
 - XPath in the native backend now selects the nodes that XPath 1.0 defines in
   more cases. Existing `must` and `when` expressions and `Select` queries can
   give a different result:

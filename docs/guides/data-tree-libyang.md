@@ -352,9 +352,10 @@ Use `DefaultSerializeFlags()` for the conformance-golden profile. The Go zero
 value of `SerializeFlags` is **not** that default — in particular its `Siblings`
 field is `false`, which serializes only the first root and its descendants. Call
 `DefaultSerializeFlags()` (which sets `Siblings: true`) or set `Siblings`
-explicitly. The other fields are `Shrink` (drop insignificant whitespace),
-`KeepEmptyContainers`, and `WithDefaults` — one of `WithDefaultsExplicit`
-(the default), `WithDefaultsTrim`, `WithDefaultsAll`, or `WithDefaultsAllTagged`.
+explicitly. The other fields are `Shrink` (drop insignificant whitespace, and
+in LYB the defaults that validation adds again), `KeepEmptyContainers`, and
+`WithDefaults` — one of `WithDefaultsExplicit` (the default), `WithDefaultsTrim`,
+`WithDefaultsAll`, or `WithDefaultsAllTagged`.
 You can also start from the default and adjust a field:
 
 ```go
