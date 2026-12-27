@@ -5342,7 +5342,8 @@ cam_compile_key(const struct lysc_node *schema, const char *text, uint32_t len, 
     if (!same && (typed->realtype->basetype == LY_TYPE_UNION) && cam_keeps_type(type, typed) &&
             !cam_store_text(schema, value, strlen(value), LY_VALUE_JSON, NULL, &canonical)) {
         same = cam_keeps_type(type, &canonical) &&
-                (canonical.subvalue->value.realtype == typed->subvalue->value.realtype);
+                (canonical.subvalue->value.realtype == typed->subvalue->value.realtype) &&
+                (cam_final_type(&canonical) == cam_final_type(typed));
         LYSC_GET_TYPE_PLG(canonical.realtype->plugin_ref)->free(ctx, &canonical);
     }
     if (same) {

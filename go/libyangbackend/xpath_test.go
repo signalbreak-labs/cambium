@@ -1312,6 +1312,43 @@ func TestDerefKeysInCircleInAnydata(t *testing.T) {
 	}
 }
 
+// A key keeps its type if that is a member of a union in a union, also outside of anydata.
+func TestDerefKeyWithInnerUnion(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf source {type union {type string {pattern "1";} type int64;}}
+ typedef key {type union {type leafref {path "/m:source"; require-instance false;} type boolean;}}
+ list row {key k; ordered-by user; leaf k {type key;} leaf v {type string;}} leaf-list tag {type key; ordered-by user;}
+ leaf p {type instance-identifier {require-instance false;}} leaf q {type instance-identifier {require-instance false;}} anydata a;
+}`)
+	for _, tc := range []struct{ keys, key, want string }{
+		{"1", "+1", ""}, {"1", "1", "1"}, {"+1", "1", ""}, {"+1", "+1", "1"}, {"+1", "01", "1"}, {"1 +1", "01", "2"}, {"+1 1", "1", "2"},
+	} {
+		content := ""
+		for i, k := range strings.Fields(tc.keys) {
+			content += fmt.Sprintf(`<row xmlns="urn:m"><k>%[1]s</k><v>%[2]d</v></row><tag xmlns="urn:m">%[1]s</tag>`, k, i+1)
+		}
+		content += fmt.Sprintf(`<p xmlns="urn:m" xmlns:m="urn:m">/m:row[m:k='%[1]s']/m:v</p><q xmlns="urn:m" xmlns:m="urn:m">/m:tag[.='%[1]s']</q>`, tc.key)
+		for root, doc := range map[string]string{"": content, "/m:a": `<a xmlns="urn:m">` + content + `</a>`} {
+			tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, v := range []string{"1", "2"} {
+				for _, expr := range []string{"deref(" + root + "/m:p)[. = '" + v + "']", root + "/m:tag[" + v + "][count(. | deref(" + root + "/m:q)) = 1][deref(" + root + "/m:q)]"} {
+					set, err := tree.Select(expr)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := len(set.Iter()) == 1; got != (v == tc.want) {
+						t.Errorf("%s in %s: found %t, want the entry %q", expr, doc, got, tc.want)
+					}
+				}
+			}
+			tree.Close()
+		}
+	}
+}
+
 // The content of anyxml belongs to the data around it.
 func TestDerefInAnyxml(t *testing.T) {
 	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
