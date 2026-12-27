@@ -1066,6 +1066,8 @@ func TestDerefUnsettledKeyInAnydata(t *testing.T) {
  leaf-list u {type union {type leafref {path "/m:n";} type string;} ordered-by user;}
  list row {key k; ordered-by user; leaf k {type leafref {path "/m:u";}} leaf v {type string;}}
  list alt {key k; ordered-by user; leaf k {type union {type leafref {path "/m:n";} type leafref {path "/m:s";}}} leaf v {type string;}}
+ leaf x {type union {type leafref {path "/m:n";} type string;}}
+ list far {key k; ordered-by user; leaf k {type union {type leafref {path "/m:x";} type int64;}} leaf v {type string;}}
  leaf p {type instance-identifier {require-instance false;}} anydata a;
 }`)
 	for _, tc := range []struct{ inner, path, want string }{
@@ -1077,9 +1079,12 @@ func TestDerefUnsettledKeyInAnydata(t *testing.T) {
 		{`"m:n":"5"`, "/m:alt[k='001']/v", ""},
 		{`"m:s":"+1"`, "/m:alt[k='+1']/v", "1"},
 		{`"m:s":"+1"`, "/m:alt[k='1']/v", ""},
+		{`"m:n":"5","m:x":"01"`, "/m:far[k='01']/v", "2"},
+		{`"m:x":"01"`, "/m:far[k='+1']/v", "1"},
+		{`"m:x":"01"`, "/m:far[k='001']/v", ""},
 	} {
 		const rows = `[{"k":"+1","v":"1"},{"k":"01","v":"2"}]`
-		doc := `{"m:a":{` + tc.inner + `,"m:row":` + rows + `,"m:alt":` + rows + `,"m:p":"` + tc.path + `"}}`
+		doc := `{"m:a":{` + tc.inner + `,"m:row":` + rows + `,"m:alt":` + rows + `,"m:far":` + rows + `,"m:p":"` + tc.path + `"}}`
 		tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
 		if err != nil {
 			t.Fatal(err)
@@ -1131,6 +1136,76 @@ func TestDerefUnsettledNameInAnydata(t *testing.T) {
 			}
 			tree.Close()
 		}
+	}
+}
+
+// The same with paths as keys, which are valid, but have such a string as a key themselves.
+// If it can be a name, the path does not tell how it was written, so no entry is found.
+func TestDerefPathAsKeyInAnydata(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ identity base; identity red {base base;} leaf n {type identityref {base base;}} leaf u {type uint8;}
+ list name {key k; ordered-by user; leaf k {type union {type leafref {path "/m:n";} type string;}}}
+ list num {key k; ordered-by user; leaf k {type union {type leafref {path "/m:u";} type string;}}}
+ list ix {key i; ordered-by user; leaf i {type instance-identifier;} leaf v {type string;}}
+ leaf p {type instance-identifier {require-instance false;}} anydata a;
+}`)
+	for _, tc := range []struct{ list, k1, k2, key, want string }{
+		{"name", "a1:red", "m:red", "a1:red", ""},
+		{"name", "a1:red", "m:red", "m:red", ""},
+		{"name", "a1:red", "m:red", "a2:red", ""},
+		{"num", "01", "+1", "01", "1"},
+		{"num", "01", "+1", "+1", "2"},
+		{"num", "01", "+1", "001", ""},
+		{"num", "blue", "red", "red", "2"},
+	} {
+		doc := `<a xmlns="urn:m" xmlns:m="urn:m" xmlns:a1="urn:m" xmlns:a2="urn:m">`
+		for i, k := range []string{tc.k1, tc.k2} {
+			doc += fmt.Sprintf(`<%[1]s><k>%[2]s</k></%[1]s><ix><i>/m:%[1]s[m:k='%[2]s']</i><v>%[3]d</v></ix>`, tc.list, k, i+1)
+		}
+		doc += fmt.Sprintf(`<p>/m:ix[m:i="/m:%s[m:k='%s']"]/m:v</p></a>`, tc.list, tc.key)
+		tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range []string{"1", "2"} {
+			set, err := tree.Select("deref(/m:a/m:p)[. = '" + v + "']")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := len(set.Iter()) == 1; got != (v == tc.want) {
+				t.Errorf("%s: entry %s found: %t, want the entry %q", doc, v, got, tc.want)
+			}
+		}
+		tree.Close()
+	}
+}
+
+// To know the key of an entry, the entry that this key leads to has to be found, which can be
+// the same one.
+func TestDerefKeysInCircleInAnydata(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf n {type uint8;}
+ list row {key k; ordered-by user; leaf k {type union {type leafref {path "/m:n";} type instance-identifier; type string;}} leaf v {type string;}}
+ leaf p {type instance-identifier {require-instance false;}} anydata a;
+}`)
+	const doc = `<a xmlns="urn:m" xmlns:m="urn:m"><row><k>/m:row[m:k='1']</k><v>1</v></row><row><k>/m:row[m:k='x']</k><v>2</v></row><row><k>x</k><v>3</v></row>` +
+		`<p>/m:row[m:k="%s"]/m:v</p></a>`
+	for key, want := range map[string]string{"x": "3", "y": "", "/m:row[m:k='2']": "", "/m:row[m:k='y']": "", "/m:row[m:k='x']": "2"} {
+		tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, fmt.Appendf(nil, doc, key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		set, err := tree.Select("deref(/m:a/m:p)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := len(set.Iter()); got > 1 || got == 1 && want == "" {
+			t.Errorf("%s: got %d nodes, want the entry %q", key, got, want)
+		}
+		if set, err = tree.Select("deref(/m:a/m:p)[. = '" + want + "']"); err != nil || want != "" && len(set.Iter()) != 1 {
+			t.Errorf("%s: entry %s not found, %v", key, want, err)
+		}
+		tree.Close()
 	}
 }
 
