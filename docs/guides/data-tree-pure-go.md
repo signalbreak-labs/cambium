@@ -206,9 +206,10 @@ on the device. Verify those patterns separately.
   nor one whose condition needs to know about them. This also holds if they agree, as in
   two leaves with a default that each exist `when` the other one does. A condition such as
   `"../on or ../b"` does not need to know about `b` if the data has `on`. A leaf that is not
-  decided yet counts as one that each predicate can select, except for a predicate that is
-  only a path of names, such as `[x]`. So `"count(../*[x or y]) = 1"` needs to know about
-  all the leaves beside it, and `"count(../*[x]) = 1"` does not.
+  decided yet can count as one that a predicate selects, even if it could never do so. So
+  `"count(../*[x or y]) = 1"` needs to know about all the leaves beside it. A predicate that
+  is only a path of names, such as `[x]`, never selects a leaf, so `"count(../*[x]) = 1"`
+  does not.
 
   `Validate` does not add defaults, so data that was valid before can violate a
   constraint with them, for example a leaf with `when "not(../a)"` if `a` has a default.

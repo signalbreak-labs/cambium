@@ -255,7 +255,7 @@ func (r *valueReader) read(t *leafType, check bool) (v leafValue, valid bool, er
 	}
 	var readings []leafValue
 	isForm := func(v leafValue, m *leafType) bool { // that has to be kept
-		if !v.isIdentity() && v.details().path == nil || v.details().written != nil {
+		if !v.isIdentity() && v.details().path == nil && !r.isKey || v.details().written != nil {
 			return false
 		}
 		return t.ordered && !r.isKey && len(readings) > 0 || r.isAmbiguous(v, m, t.members[:m.place-1])

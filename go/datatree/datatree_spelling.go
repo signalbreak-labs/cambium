@@ -60,10 +60,17 @@ type formSearch struct {
 }
 
 // isAmbiguous reports whether the usual form of a value of the member m can belong to one
-// of the earlier members of the union, in one of the encodings.
+// of the earlier members of the union, in one of the encodings. If it is not an identity or
+// a path, it is a key.
 func (r *valueReader) isAmbiguous(value leafValue, m *leafType, earlier []leafType) bool {
 	if len(earlier) == 0 {
 		return false
+	}
+	if !value.isIdentity() && value.details().path == nil {
+		// A string can begin like a name with a prefix that the path around it declares.
+		return strings.ContainsRune(r.text, ':') && slices.ContainsFunc(earlier, func(t leafType) bool {
+			return t.Base() == cambium.BaseTypeIdentityRef || t.Base() == cambium.BaseTypeInstanceIdentifier
+		})
 	}
 	if id := value.details().identity; value.isIdentity() && !r.isKey {
 		// Many leaves can have the same identity, and its usual forms are always the same.
@@ -437,7 +444,7 @@ func (v leafValue) xmlForm(suffix string) (form xmlForm, ok bool) {
 		}
 		d := xmlNSDecl{prefix: m.Prefix() + suffix, uri: m.Namespace()}
 		taken := func(other xmlNSDecl) bool { return other.prefix == d.prefix }
-		for i := 1; slices.ContainsFunc(form.declarations, taken) || v.hasInKey(d.prefix+":"); i++ {
+		for i := 1; slices.ContainsFunc(form.declarations, taken); i++ {
 			d.prefix = m.Prefix() + suffix + strconv.Itoa(i)
 		}
 		form.declarations = append(form.declarations, d)
@@ -445,24 +452,6 @@ func (v leafValue) xmlForm(suffix string) (form xmlForm, ok bool) {
 	}
 	form.text, ok = v.prefixedText(prefix)
 	return form, ok
-}
-
-// hasInKey reports whether a key of a path has the text and is no identity or path itself,
-// so that a prefix in it would have no meaning.
-func (v leafValue) hasInKey(text string) bool {
-	path := v.details().path
-	if path == nil {
-		return false
-	}
-	for _, n := range path.nodes {
-		for _, p := range n.preds {
-			plain := !p.value.isIdentity() && p.value.details().path == nil
-			if plain && strings.Contains(p.value.text(), text) || p.value.hasInKey(text) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // declarations returns the bindings of the prefixes that a value can use, in the order in

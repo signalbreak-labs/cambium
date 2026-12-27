@@ -460,6 +460,15 @@ func TestOutputKeepsStringKeyOfPath(t *testing.T) {
 			ids + `leaf r {type instance-identifier;}`,
 			`{"m:l":[{"k":"z:up"},{"k":"up"}],"m:r":"/m:l[k='z:up']"}`, `<r xmlns="urn:m" xmlns:q="urn:m">/q:l[q:k='z:up']</r>`,
 		},
+		"other key needs a prefix too": {
+			ids + `list o {key "k i"; leaf k {type union {type identityref {base base;} type string;}} leaf i {type union {type string {pattern 'q1:up';} type identityref {base base;}}}}
+ leaf r {type instance-identifier;}`,
+			`{"m:o":[{"k":"q:up","i":"up"}],"m:r":"/m:o[k='q:up'][i='m:up']"}`, `<r xmlns="urn:m" xmlns:q2="urn:m">/q2:o[q2:k='q:up'][q2:i='q2:up']</r>`,
+		},
+		"always a string": {
+			`list l {key "s e"; leaf s {type string;} leaf e {type enumeration {enum "q:up";}}} leaf r {type instance-identifier;}`,
+			`{"m:l":[{"s":"q:up","e":"q:up"}],"m:r":"/m:l[s='q:up'][e='q:up']"}`, `<r xmlns="urn:m" xmlns:q="urn:m">/q:l[q:s='q:up'][q:e='q:up']</r>`,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			mods := loadModules(t, []string{`module m {yang-version 1.1; namespace "urn:m"; prefix q; ` + tc.body + `}`}, "m")
