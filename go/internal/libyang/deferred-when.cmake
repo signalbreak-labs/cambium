@@ -6396,7 +6396,8 @@ cam_has_default(const struct lyd_node *node, const struct lysc_value *dflt)
     rc = plugin->store(ctx, type, dflt->str, strlen(dflt->str) * 8, 0, LY_VALUE_SCHEMA_RESOLVED, dflt->prefixes,
             LYD_HINT_SCHEMA, node->schema, &other, NULL, &err);
     stored = !rc || (rc == LY_EINCOMPLETE);
-    if (rc == LY_EINCOMPLETE) {
+    if (stored) {
+        /* an optional leafref does not tell that its target decides about the member type */
         rc = plugin->validate_tree(ctx, type, node, node, &other, &err);
     }
     ly_err_free(err);

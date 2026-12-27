@@ -205,6 +205,40 @@ func TestTrimKeepsTextOfOtherMemberType(t *testing.T) {
 	}
 }
 
+// The type of a leafref is that of its target, also if it needs no instance. Then nothing
+// told that the default had not been settled yet, and trim took it for a string.
+func TestTrimSettlesDefaultOfOptionalLeafref(t *testing.T) {
+	for _, typ := range []string{
+		`leafref {path "../t"; require-instance false;}`,
+		`union {type leafref {path "../t"; require-instance false;} type boolean;}`,
+	} {
+		ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf absent {type string;}
+ container p {
+  presence "given"; leaf t {type union {type leafref {path "/m:absent";} type uint8;}}
+  leaf r {type `+typ+` default 1;}
+ }
+}`)
+		for _, tc := range []struct{ doc, json, xml string }{
+			{`{"m:p":{"t":1}}`, `{"m:p":{"t":1}}`, `<p xmlns="urn:m"><t>1</t></p>`},
+			{`{"m:p":{"t":1,"r":1}}`, `{"m:p":{"t":1}}`, `<p xmlns="urn:m"><t>1</t></p>`},
+			{`{"m:p":{"t":1,"r":"1"}}`, `{"m:p":{"t":1,"r":"1"}}`, `<p xmlns="urn:m"><t>1</t><r>1</r></p>`},
+		} {
+			tree, err := ctx.Parse(cambium.FormatJSONIETF, cambium.ParseMode{Strict: true}, []byte(tc.doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for format, want := range map[cambium.Format]string{cambium.FormatJSONIETF: tc.json, cambium.FormatXML: tc.xml} {
+				got, err := tree.Serialize(format, cambium.SerializeFlags{Siblings: true, Shrink: true, WithDefaults: cambium.WithDefaultsTrim})
+				if err != nil || string(got) != want {
+					t.Errorf("%s %s: got %s %v, want %s", typ, tc.doc, got, err, want)
+				}
+			}
+			tree.Close()
+		}
+	}
+}
+
 // RFC 7952 section 5.1: a container can have annotations, also without any child.
 func TestPrintAnnotatedContainer(t *testing.T) {
 	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;

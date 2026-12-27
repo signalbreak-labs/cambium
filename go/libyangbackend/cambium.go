@@ -148,7 +148,8 @@ type SerializeFlags struct {
 	// an annotation stays, for a leaf-list with all its entries, unless
 	// WithDefaultsTrim leaves it out. It is a given node when it is read.
 	Shrink bool
-	// KeepEmptyContainers preserves empty non-presence containers.
+	// KeepEmptyContainers preserves empty non-presence containers. FormatJSONIETF
+	// always does. WithDefaultsTrim leaves out the ones that have no given data.
 	KeepEmptyContainers bool
 	// WithDefaults selects how default-valued nodes are printed. LYB only
 	// honors WithDefaultsTrim. Without it and without Shrink, LYB has all of
