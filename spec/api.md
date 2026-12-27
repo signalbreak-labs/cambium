@@ -1453,11 +1453,15 @@ Backend/data-tier fixtures where both sides have a comparable backend.
   A node has no defaults if its condition or that of an ancestor is false (sections 7.6.1 and 7.7.2).
   A given entry replaces the defaults of its leaf-list at once. Opaque nodes come after all other siblings.
   Data of another tree (`merge`, list inserts, `Slice`, `unlink_path`) and changed values are new data for
-  validation, until the next one has checked them, successfully or not. A false condition of a new node is
-  an error (section 8.3.1). If the condition of a node was true before, the node is removed with all nodes
-  in it (section 8.2). New data in one case of a choice remove the older data of the other cases (sections
-  7.9 and 8.2). New data in two cases are an error, also if one of them is in a container that was there
-  before (section 8.3.1).
+  validation, until the next one ends, successfully or not. This includes merged data that are equal to
+  those of the target, and an implicit container that gets a child or an annotation. A false condition of
+  a new node is an error (section 8.3.1). If an earlier validation found the condition of a node true, the
+  node is removed with all nodes in it (section 8.2). A validation that ends with an error may not have
+  evaluated all conditions. New data in one case of a choice remove the older data of the other cases
+  (sections 7.9 and 8.2). New data in two cases are an error, also if one of them is in a container that
+  was there before (section 8.3.1). A validation that ends with an error can have removed nodes by these
+  rules too. The next one checks the data that were not accepted again. After an error, the tree has
+  the defaults that `add_defaults` gives.
   The native Go backend's `DataTree.Slice(paths)` copies the union of exact
   instance subtrees and their ancestor chains, including ancestor keys, into
   an independent tree. Preserve source order, metadata and selected subtree
@@ -1518,8 +1522,9 @@ Backend/data-tier fixtures where both sides have a comparable backend.
   `is_ordered_by_user` edits and preserves libyang's `yang:insert` metadata so a consumer carries
   user-ordered changes **atomically**, never as N scalar updates (I6). `merge` preserves user-ordered
   order; a conflicting leaf value is an error. It adds the annotations that a node of the target does not
-  have, and keeps those that it has. Implicit nodes of the source do not replace given ones of the target. This is instance-data diffing; schema/module diffing
-  is part of the Schema-IR tier contract above.
+  have, and keeps those that it has. Implicit nodes of the source do not replace given ones of the target.
+  An opaque leaf-list entry is the same as another one if both have the same value. This is instance-data
+  diffing; schema/module diffing is part of the Schema-IR tier contract above.
 - **H · Typed-struct codegen.** `generate(ctx, module, opts)` emits typed structs + a per-struct
   field-order manifest (keys-first, declaration order) and a **native** serializer (D-4).
   Bindings also expose a public planning API before rendering. The planning

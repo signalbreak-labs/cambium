@@ -2705,6 +2705,7 @@ func TestMergeAnnotations(t *testing.T) {
 		{"leaf", `{"a:c":{"l":1}}`, `{"a:c":{"l":1,"@l":{"a:note":"s"}}}`, `{"a:c":{"l":1,"@l":{"a:note":"s"}}}`},
 		{"entry of a leaf-list", `{"a:c":{"n":[1,2]}}`, `{"a:c":{"n":[2],"@n":[{"a:note":"s"}]}}`, `{"a:c":{"n":[1,2],"@n":[null,{"a:note":"s"}]}}`},
 		{"list entry", `{"a:c":{"e":[{"k":"x"}]}}`, `{"a:c":{"e":[{"@":{"a:note":"s"},"k":"x"}]}}`, `{"a:c":{"e":[{"@":{"a:note":"s"},"k":"x"}]}}`},
+		{"list key", `{"a:c":{"e":[{"k":"x"}]}}`, `{"a:c":{"e":[{"k":"x","@k":{"a:note":"s"}}]}}`, `{"a:c":{"e":[{"k":"x","@k":{"a:note":"s"}}]}}`},
 		{"opaque leaf", `{"a:c":{"l":"bad"}}`, `{"a:c":{"l":"bad","@l":{"a:note":"s"}}}`, `{"a:c":{"l":"bad","@l":{"a:note":"s"}}}`},
 		{"annotated opaque leaf", `{"a:c":{"l":"bad","@l":{"a:note":"t"}}}`, `{"a:c":{"l":"bad","@l":{"a:note":"s","a:other":"s"}}}`, `{"a:c":{"l":"bad","@l":{"a:note":"t","a:other":"s"}}}`},
 	} {
@@ -2871,6 +2872,216 @@ func TestValidateRemovesEmptyContainer(t *testing.T) {
 		}
 		if got := allJSON(t, tree); got != `{"a:c":{}}` {
 			t.Errorf("got %s", got)
+		}
+	}
+}
+
+// Opaque nodes are the same only with the same module, and an opaque entry of a leaf-list only with
+// the same value. They replace defaults like the nodes that they name.
+func TestMergeOpaqueNodes(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ import ietf-yang-metadata {prefix md;} md:annotation note {type string;}
+ container c {presence "yes"; leaf n {type uint8;} leaf z {type uint8; default 3;}
+  leaf-list l {type uint8; ordered-by user;} leaf-list t {type uint8; default 1; default 2;}
+  choice ch {default a; case a {leaf d {type string; default D;}} case b {leaf y {type uint8;}}}}
+}`, "b", `module b {yang-version 1.1; namespace "urn:b"; prefix b; import a {prefix a;}
+ augment "/a:c" {leaf n {type uint8;}}
+}`)
+	for _, tc := range []struct {
+		name, target, source  string
+		implicit, implicitSrc bool
+		want                  string
+	}{
+		{"same leaf", `"n":"bad"`, `"n":"other"`, false, false, `"n":"other"`},
+		{"leaf of another module", `"n":"bad"`, `"b:n":"other","@b:n":{"a:note":"s"}`, false, false, `"n":"bad","b:n":"other","@b:n":{"a:note":"s"}`},
+		{"entries", `"l":["x"]`, `"l":["y","x","z"]`, false, false, `"l":["x","y","z"]`},
+		{"repeated entry", `"l":["x"]`, `"l":["x","x"]`, false, false, `"l":["x","x"]`},
+		{"default of the leaf", "", `"z":"bad"`, true, false, `"t":[1,2],"d":"D","z":"bad"`},
+		{"default entries", "", `"t":["bad"]`, true, false, `"z":3,"d":"D","t":["bad"]`},
+		{"implicit leaf", `"z":"bad"`, "", false, true, `"t":[1,2],"d":"D","z":"bad"`},
+		{"implicit entries", `"t":["bad"]`, "", false, true, `"z":3,"d":"D","t":["bad"]`},
+		{"implicit case", `"y":"bad"`, "", false, true, `"z":3,"t":[1,2],"y":"bad"`},
+	} {
+		parse := func(body string, implicit bool) *b.DataTree {
+			tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Opaque: true, ParseOnly: true}, []byte(`{"a:c":{`+body+`}}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(tree.Close)
+			if implicit {
+				if err := tree.AddDefaults(b.ImplicitOpts{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return tree
+		}
+		tree := parse(tc.target, tc.implicit)
+		if err := tree.Merge(parse(tc.source, tc.implicitSrc), b.MergeOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := allJSON(t, tree), `{"a:c":{`+tc.want+`}}`; got != want {
+			t.Errorf("%s: got %s, want %s", tc.name, got, want)
+		}
+	}
+}
+
+// An opaque input node and an output node of another module can have the same name.
+func TestMergeRefusesOpaqueNodeOfOtherSide(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ rpc r {input {leaf n {type uint8;}} output {leaf o {type string;}}}
+}`, "b", `module b {yang-version 1.1; namespace "urn:b"; prefix b; import a {prefix a;}
+ augment "/a:r/a:output" {leaf n {type uint8;}}
+}`)
+	trees := map[bool]*b.DataTree{}
+	for output, op := range map[bool]b.OpType{false: b.OpTypeRPC, true: b.OpTypeReply} {
+		tree, value := operationTree(t, ctx, op, `{"a:r":{}}`), "bad"
+		if _, err := tree.NewPath(map[bool]string{false: "/a:r/n", true: "/a:r/b:n"}[output], &value, b.NewPathOpts{Opaque: true, Output: output}); err != nil {
+			t.Fatal(err)
+		}
+		trees[output] = tree
+	}
+	for output, tree := range trees {
+		before := allJSON(t, tree)
+		wantCode(t, "merge", tree.Merge(trees[!output], b.MergeOpts{}), b.RuleCodeValidate)
+		if got := allJSON(t, tree); got != before {
+			t.Errorf("got %s, want %s", got, before)
+		}
+	}
+}
+
+// An implicit container is new when it gets an annotation, also if it is from another tree where
+// its condition was true.
+func TestAnnotationOnImplicitContainerIsNew(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ import ietf-yang-metadata {prefix md;} md:annotation note {type string;}
+ container c {presence "yes"; leaf no {type string;}
+  container box {when "not(../no)"; container in {leaf d {type string; default D;}}}}
+}`)
+	for _, implicit := range []bool{false, true} {
+		tree, empty := rootTree(t, ctx, `{"a:c":{"no":"1"}}`), rootTree(t, ctx, `{"a:c":{}}`)
+		if implicit {
+			if err := empty.AddDefaults(b.ImplicitOpts{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, source := range []*b.DataTree{empty, rootTree(t, ctx, `{"a:c":{"box":{"in":{"@":{"a:note":"M"}}}}}`)} {
+			if err := tree.Merge(source, b.MergeOpts{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wantCode(t, "validate", tree.Validate(b.ValidateMode{}), b.RuleCodeValidate)
+		if got, want := allJSON(t, tree), `{"a:c":{"no":"1","box":{"in":{"@":{"a:note":"M"}}}}}`; got != want {
+			t.Errorf("implicit %t: got %s, want %s", implicit, got, want)
+		}
+	}
+}
+
+// A child that was added and removed leaves no new data, so an annotated container is as old as before.
+func TestRemovedChildIsNoNewData(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ import ietf-yang-metadata {prefix md;} md:annotation note {type string;}
+ container c {presence "yes"; choice ch {default a;
+  case a {container box {container in {leaf x {type string;}} leaf d {type string; default D;}}} case b {leaf y {type string;}}}}
+}`)
+	for _, note := range []string{`"box":{"@":{"a:note":"M"}}`, `"box":{"in":{"@":{"a:note":"M"}}}`} {
+		for _, keep := range []bool{false, true} {
+			tree, value := rootTree(t, ctx, `{"a:c":{`+note+`}}`), "v"
+			if err := tree.Validate(b.ValidateMode{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tree.NewPath("/a:c/box/in/x", &value, b.NewPathOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			if !keep {
+				if err := tree.RemovePath("/a:c/box/in/x"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := tree.NewPath("/a:c/y", &value, b.NewPathOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			err := tree.Validate(b.ValidateMode{})
+			if keep {
+				wantCode(t, "validate", err, b.RuleCodeValidate)
+			} else if got := allJSON(t, tree); err != nil || got != `{"a:c":{"y":"v"}}` {
+				t.Errorf("%s: got %s and %v", note, got, err)
+			}
+		}
+	}
+}
+
+// Merged data are new also if the target had the same.
+func TestMergedEqualDataAreNew(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ container c {presence "yes"; leaf on {type string;} leaf w {type string; when "../on";}
+  choice ch {case a {leaf x {type string;} leaf-list l {type string;} list e {key k; leaf k {type string;}}
+    container p {presence "yes";}} case b {leaf y {type string;}} case d {container box {leaf v {type string;}}}}}
+}`)
+	for _, tc := range []struct{ name, valid, remove, source, want string }{
+		{"leaf", `"x":"1"`, "", `"x":"1","y":"2"`, `"x":"1","y":"2"`},
+		{"leaf-list", `"l":["1"]`, "", `"l":["1"],"y":"2"`, `"l":["1"],"y":"2"`},
+		{"list", `"e":[{"k":"1"}]`, "", `"e":[{"k":"1"}],"y":"2"`, `"e":[{"k":"1"}],"y":"2"`},
+		{"presence", `"p":{}`, "", `"p":{},"y":"2"`, `"p":{},"y":"2"`},
+		{"container", `"box":{"v":"1"}`, "", `"box":{"v":"1"},"y":"2"`, `"y":"2","box":{"v":"1"}`},
+		{"condition", `"on":"1","w":"1"`, "/a:c/on", `"w":"1"`, `"w":"1"`},
+	} {
+		tree := rootTree(t, ctx, `{"a:c":{`+tc.valid+`}}`)
+		if err := tree.Validate(b.ValidateMode{}); err != nil {
+			t.Fatal(err)
+		}
+		if tc.remove != "" {
+			if err := tree.RemovePath(tc.remove); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tree.Merge(rootTree(t, ctx, `{"a:c":{`+tc.source+`}}`), b.MergeOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		wantCode(t, tc.name, tree.Validate(b.ValidateMode{}), b.RuleCodeValidate)
+		if got, want := allJSON(t, tree), `{"a:c":{`+tc.want+`}}`; got != want {
+			t.Errorf("%s: got %s, want %s", tc.name, got, want)
+		}
+	}
+}
+
+// An error does not make data valid, and the next validation reports it again. The defaults are
+// those of AddDefaults. What was checked is older than what follows.
+func TestValidateAfterError(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ container c {presence "yes"; leaf on {type string;}
+  container box {when "../on"; leaf v {type string;} leaf d {type string; default D;} leaf-list t {type string; default A; default B;}}
+  leaf-list l {type string;} list e {key k; leaf k {type string;}} choice ch {leaf x {type string;} leaf y {type string;}}}
+}`)
+	for _, multi := range []bool{false, true} {
+		mode := b.ValidateMode{MultiError: multi}
+		for _, doc := range []string{
+			`{"a:c":{"box":{"v":"1"}}}`,
+			`{"a:c":{"l":["1","1"]}}`,
+			`{"a:c":{"e":[{"k":"1"},{"k":"1"}]}}`,
+			`{"a:c":{"x":"1","y":"1"}}`,
+		} {
+			tree := rootTree(t, ctx, doc)
+			for i := range 3 {
+				wantCode(t, fmt.Sprint(doc, multi, i), tree.Validate(mode), b.RuleCodeValidate)
+				if got := allJSON(t, tree); got != doc {
+					t.Errorf("multi %t: got %s, want %s", multi, got, doc)
+				}
+			}
+		}
+
+		tree, value := rootTree(t, ctx, `{"a:c":{"x":"1","y":"1"}}`), "2"
+		wantCode(t, "two cases", tree.Validate(mode), b.RuleCodeValidate)
+		if err := tree.RemovePath("/a:c/y"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tree.NewPath("/a:c/y", &value, b.NewPathOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tree.Validate(mode); err != nil {
+			t.Errorf("multi %t: %v", multi, err)
+		}
+		if got, want := allJSON(t, tree), `{"a:c":{"y":"2"}}`; got != want {
+			t.Errorf("multi %t: got %s, want %s", multi, got, want)
 		}
 	}
 }

@@ -432,10 +432,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and 8.3.1). It removed the data and returned no error. It also finds an entry
   with the same key or value as another one after an insert into a
   `UserOrderedList` or a `SetValue` of a key, if the data was valid before.
-- Data from another tree is new for `Validate`, also if it was valid there. So a
-  false condition of a node from `Merge`, `UnlinkPath`, `Slice` or an insert into a
-  `UserOrderedList` is an error (RFC 7950 section 8.3.1), and so is one of a node
-  that got another value. `Validate` removed these nodes and returned no error.
+- Data from another tree is new for `Validate`, also if it was valid there or if the
+  tree had the same data. So a false condition of a node from `Merge`, `UnlinkPath`,
+  `Slice` or an insert into a `UserOrderedList` is an error (RFC 7950 section 8.3.1),
+  and so is one of a node that got another value. `Validate` removed these nodes and returned no error.
 - For `Validate`, an empty container without a `presence` statement is no data of
   its case (RFC 7950 section 7.5.1). It returned an error if another case had data,
   or removed this data if it was there first.
@@ -445,8 +445,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `Validate` keeps it too, and returns an error if new data of this kind are beside
   data of another case. It removed both the container and the data.
 - `Merge` adds the annotations that a node of the target does not have, and keeps those
-  that it has. It dropped them if the target had the node. They are new data for
-  `Validate`.
+  that it has, also for the keys of a list. It dropped them if the target had the node.
+  They are new data for `Validate`.
+- `Merge` keeps opaque nodes with the same name from different modules apart, as well as
+  the opaque entries of a leaf-list. It replaced the value of the first one.
 - `Merge` does not add defaults of the source to a leaf-list with given entries or beside
   data of another case, and given entries replace the defaults of a leaf-list at once
   (RFC 7950 sections 7.7.2 and 7.9.3).
@@ -455,8 +457,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   8.3.1). It removed this container with the new data and returned no error.
 - `Validate` removes an empty container whose condition is false. It returned an error if
   the container was parsed (RFC 7950 section 7.5.1).
+- `Validate` with `MultiError` reports duplicate entries each time. It returned no error if
+  it was called again.
+- After `Validate` returned an error, the tree has the defaults that `AddDefaults` gives. It
+  could have others, such as those below a node with a false condition.
 - `NewPath`, `SetValue` and an insert into a `UserOrderedList` replace the defaults
-  of a leaf-list at once (RFC 7950 section 7.7.2). `NewPath` with the value of a default it
+  of a leaf-list at once (RFC 7950 section 7.7.2). With the value of a default, `NewPath`
   returned no error, but the entry was not printed. A position in the path counts
   only given entries, and is an error below a new node if it is not the first one.
   It updated or replaced another entry, or created the first one.
