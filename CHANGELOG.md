@@ -201,6 +201,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     `type = ../label`, also uses the text with the prefix. A prefix in the
     expression that is the name of another module no longer matches its
     identities.
+  - The result of a function such as `concat()` or `substring()` is compared as
+    text, like that of `string()`. Only text that is written in the expression
+    is converted, so `type = 'identity'` finds an identity of the own module,
+    but `type = concat('identity', '')` does not.
+  - In `derived-from()` and `derived-from-or-self()`, an identity without a
+    prefix is one of the module that has the expression. It was looked up in
+    the module that uses a grouping from another one.
   - A `when` that reads the text of a container waits for conditional nodes
     inside it that have text. Before, it could see a default that was about to
     be removed. Two conditional siblings with text that both read the text of
