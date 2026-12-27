@@ -54,14 +54,26 @@ static struct lyd_node *cam_lyd_child(const struct lyd_node *node) {
 	return lyd_child(node);
 }
 
-// The next default node for which NewPath added an opaque node.
-static struct lyd_node *cam_replaced_default(const struct lyd_node *added) {
-    if (!added || added->schema) return NULL;
+// The next node that a node from NewPath replaces: a default, or the opaque node
+// of a leaf. A leaf-list can have entries of both kinds.
+static struct lyd_node *cam_replaced(const struct lyd_node *added) {
+    if (!added) return NULL;
+    ly_bool leaf = added->schema ? added->schema->nodetype == LYS_LEAF :
+        !(((const struct lyd_node_opaq *)added)->hints & (LYD_NODEHINT_LEAFLIST | LYD_NODEHINT_LIST));
+    if (!leaf && added->schema && (added->schema->nodetype != LYS_LEAFLIST ||
+        !((const struct lysc_node_leaflist *)added->schema)->dflts)) return NULL;
     for (struct lyd_node *node = lyd_first_sibling(added); node; node = node->next) {
-        if (node->schema && (node->flags & LYD_DEFAULT) && node->schema->module == lyd_node_module(added) &&
-            !strcmp(node->schema->name, LYD_NAME(added))) return node;
+        if (node != added && (node->schema ? node->flags & LYD_DEFAULT : leaf) &&
+            lyd_node_module(node) == lyd_node_module(added) && !strcmp(LYD_NAME(node), LYD_NAME(added))) return node;
     }
     return NULL;
+}
+
+// Validation compares only new entries with the others. An entry with another key
+// is one, and so is an entry of another tree.
+static void cam_check_entry(struct lyd_node *node) {
+    if (lysc_is_key(node->schema)) node = lyd_parent(node);
+    if (node && !(node->flags & LYD_DEFAULT)) node->flags |= LYD_NEW;
 }
 
 static ly_bool cam_any_metadata(const struct lyd_node *tree) {
@@ -581,7 +593,7 @@ func (t *RawDataTree) NewPath(path string, value *string, options uint32) error 
 	} else {
 		t.tree = C.lyd_first_sibling(t.tree)
 	}
-	for old := C.cam_replaced_default(newNode); old != nil; old = C.cam_replaced_default(newNode) {
+	for old := C.cam_replaced(newNode); old != nil; old = C.cam_replaced(newNode) {
 		t.reanchorBeforeDetach(old)
 		C.lyd_free_tree(old)
 	}
@@ -614,6 +626,7 @@ func (t *RawDataTree) SetValue(path, value string) (bool, error) {
 	rc := C.lyd_change_term(node, cvalue)
 	switch rc {
 	case C.LY_SUCCESS, C.LY_EEXIST:
+		C.cam_check_entry(node)
 		// LY_EEXIST means same value but default flag cleared: a real state change.
 		// An entry with a new key or value can move, also the first one of the tree.
 		t.changed()
@@ -1734,6 +1747,7 @@ func (l *RawUserOrderedList) take(entry *RawDataTree) (*C.struct_lyd_node, error
 		return nil, errors.New("entry is not one entry of this list")
 	}
 	node := entries[0]
+	C.cam_check_entry(node)
 	entry.intoRaw()
 	if rest := node.prev; rest != node {
 		C.lyd_unlink_tree(node)

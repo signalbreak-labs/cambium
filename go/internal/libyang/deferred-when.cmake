@@ -62,6 +62,7 @@ static LY_ERR lyd_validate_duplicates(const struct lyd_node *first, const struct
 #define CAM_PREVIOUS_WHEN 0x10u  /**< the condition was true before, a node without it is not removed but wrong */
 #define CAM_WAS_TRUE 0x40u       /**< the condition was true in the previous round */
 #define CAM_ENDS_CASE 0x80u      /**< without this node its case has no given node */
+#define CAM_ASSUMED_WHEN 0x200u  /**< not validated before, so do not remember the result */
 #define CAM_MAX_PASSES 10        /**< for references between values, more follow with the next round */
 
 static void
@@ -71,6 +72,7 @@ cam_restore_when(void *ptr)
 
     if (node) {
         node->flags |= (node->flags & CAM_PREVIOUS_WHEN) ? LYD_WHEN_TRUE : 0;
+        node->flags &= ~((node->flags & CAM_ASSUMED_WHEN) ? CAM_ASSUMED_WHEN | LYD_WHEN_TRUE : 0u);
         node->flags &= ~(CAM_PREVIOUS_WHEN | CAM_WHEN_FALSE | CAM_WAS_TRUE | CAM_ENDS_CASE);
     }
 }
@@ -482,6 +484,27 @@ cam_is_given(const struct lyd_node *node)
     return 0;
 }
 
+/* The schema node that an opaque sibling names, if it is in a choice or case but not in
+ * the case except. */
+const struct lysc_node *
+cam_opaque_case(const struct lyd_node *siblings, const struct lysc_node *in, const struct lysc_node *except)
+{
+    const struct lyd_node *node, *first = lyd_first_sibling(siblings);
+    const struct lysc_node *schema, *parent;
+
+    for (node = first ? first->prev : NULL; node && !node->schema; node = (node == first) ? NULL : node->prev) {
+        schema = NULL;
+        while ((schema = lys_getnext(schema, in, NULL, 0))) {
+            if ((schema->module != lyd_node_module(node)) || strcmp(schema->name, LYD_NAME(node))) {
+                continue;
+            }
+            for (parent = schema->parent; (parent != in) && (parent != except); parent = parent->parent) {}
+            LY_CHECK_RET(parent != except, schema);
+        }
+    }
+    return NULL;
+}
+
 /* Whether a node of this schema is in a case that none of the given siblings
  * belongs to. The default case of a choice needs none, but the one around it does. */
 static ly_bool
@@ -497,7 +520,7 @@ cam_case_ended(const struct lysc_node *schema, const struct lyd_node *siblings)
             do {
                 iter = lys_getnext_data(iter, siblings, &last, scase, NULL);
             } while (iter && !cam_is_given(iter));
-            return iter ? 0 : 1;
+            return (iter || cam_opaque_case(siblings, scase, NULL)) ? 0 : 1;
         }
     }
     return 0;
@@ -622,10 +645,13 @@ cam_show_ended(void *node)
     ((struct lyd_node *)node)->flags &= ~CAM_CASE_ENDED;
 }
 
-/* Remove the hidden nodes, and what is below them from the queues before. */
+static void cam_empty_container(struct lyd_node *container, struct lyd_node **diff);
+
+/* Remove the hidden nodes, and what is below them from the queues before. If only defaults
+ * are updated, a container with metadata stays, without its defaults. */
 static LY_ERR
 cam_remove_hidden(struct lyd_node **tree, const struct lys_module *mod, struct ly_set *node_when,
-        struct ly_set *node_types, struct ly_set *meta_types, struct lyd_node **diff)
+        struct ly_set *node_types, struct ly_set *meta_types, ly_bool only_defaults, struct lyd_node **diff)
 {
     struct lyd_node *node, *top;
     uint32_t i, used, count = node_when->count;
@@ -670,6 +696,10 @@ cam_remove_hidden(struct lyd_node **tree, const struct lys_module *mod, struct l
         }
         node_when->objs[i - 1] = NULL;
         cam_restore_when(node);
+        if (only_defaults && cam_has_note(node)) {
+            cam_empty_container(node, diff);
+            continue;
+        }
         lyd_validate_autodel_node_del(tree, node, mod, 1, NULL, NULL, NULL, diff);
     }
     return rc;
@@ -750,12 +780,12 @@ cam_resolve_when(struct lyd_node **tree, const struct lys_module *mod, struct ly
         if (cases && !rc && !failed && cam_cases_change(*tree, node_when, cases)) {
             cases->again = 1;
             if (cases->repeats) {
-                LY_CHECK_GOTO(rc = cam_remove_hidden(tree, mod, node_when, node_types, meta_types, diff), cleanup);
+                LY_CHECK_GOTO(rc = cam_remove_hidden(tree, mod, node_when, node_types, meta_types, hidden ? 1 : 0, diff), cleanup);
             }
             LY_CHECK_GOTO(rc = cam_keep_hidden(*tree, node_when, cases), cleanup);
             goto cleanup;
         }
-        r = cam_remove_hidden(tree, mod, node_when, node_types, meta_types, diff);
+        r = cam_remove_hidden(tree, mod, node_when, node_types, meta_types, hidden ? 1 : 0, diff);
         LY_CHECK_ERR_GOTO(r, rc = r, cleanup);
         if (pending) {
             r = cam_resolve_pending(*tree, node_when, val_opts, when_xp_opts, 1, &pending);
@@ -818,7 +848,7 @@ replace_once([=[
             if (match->flags & LYD_NEW) {
 ]=] [=[
         while ((match = lys_getnext_data(match, *first, &iter, scase, NULL))) {
-            if (cam_is_gone(match)) {
+            if (cam_is_gone(match) || ((match->flags & LYD_DEFAULT) && !cam_has_note(match))) {
                 continue;
             } else if (match->flags & LYD_NEW) {
 ]=])
@@ -1005,52 +1035,118 @@ cam_has_note(const struct lyd_node *node)
     return 0;
 }
 
+uint16_t
+cam_node_side(const struct lyd_node *node)
+{
+    const struct lysc_node *operation = lyd_parent(node)->schema, *input, *output;
+    const char *name = LYD_NAME(node);
+
+    LY_CHECK_RET(node->schema, node->schema->flags & (LYS_IS_INPUT | LYS_IS_OUTPUT));
+    LY_CHECK_RET(!lyd_node_module(node), 0);
+    input = cam_find_schema(operation, lyd_node_module(node), name, strlen(name), 0);
+    output = cam_find_schema(operation, lyd_node_module(node), name, strlen(name), LYS_GETNEXT_OUTPUT);
+    LY_CHECK_RET(!input == !output, 0);
+    return input ? LYS_IS_INPUT : LYS_IS_OUTPUT;
+}
+
+/* Whether the entries of a leaf-list are its defaults. If the user orders them, also their
+ * order is the one of the schema. */
+static LY_ERR
+cam_are_defaults(const struct lyd_node *siblings, const struct lysc_node *schema, ly_bool *same)
+{
+    const struct lysc_node_leaflist *list = (const struct lysc_node_leaflist *)schema;
+    const struct lysc_value *dflt;
+    struct lyd_node *entry, *node;
+    LY_ARRAY_COUNT_TYPE count = 0;
+    ly_bool differs;
+
+    *same = 0;
+    LYD_LIST_FOR_INST(siblings, schema, entry) {
+        LY_CHECK_RET(!(entry->flags & LYD_DEFAULT) || (count == LY_ARRAY_COUNT(list->dflts)), LY_SUCCESS);
+        dflt = &list->dflts[count++];
+        if (lysc_is_userordered(schema)) {
+            LY_CHECK_RET(lyd_create_term(schema, entry, dflt->str, strlen(dflt->str) * 8, 1, 1, NULL,
+                    LY_VALUE_SCHEMA_RESOLVED, dflt->prefixes, LYD_HINT_SCHEMA, NULL, &node));
+            differs = lyd_compare_single(entry, node, 0) ? 1 : 0;
+            lyd_free_tree(node);
+            LY_CHECK_RET(differs, LY_SUCCESS);
+        }
+    }
+    *same = (count == LY_ARRAY_COUNT(list->dflts)) ? 1 : 0;
+    return LY_SUCCESS;
+}
+
 /* Whether a default node is not in use any more: there is a given entry of the
  * leaf-list, an opaque node for it, or a given node in another case, or its case is
- * not the default one. If a default entry was removed, all are added again. */
-static ly_bool
-cam_default_ended(const struct lyd_node *node, const struct lyd_node *siblings)
+ * not the default one. If the default entries were changed, all are added again. */
+LY_ERR
+cam_default_ended(const struct lyd_node *node, const struct lyd_node *siblings, ly_bool *ended)
 {
     const struct lysc_node *schema = node->schema, *scase, *parent, *last;
     const struct lyd_node *iter;
-    struct lyd_node *entry;
-    LY_ARRAY_COUNT_TYPE count = 0;
+    ly_bool same = 1;
 
-    LY_CHECK_RET(cam_has_opaque(siblings, schema), 1);
+    *ended = 1;
+    LY_CHECK_RET(cam_has_opaque(siblings, schema), LY_SUCCESS);
     if (schema->nodetype == LYS_LEAFLIST) {
-        LYD_LIST_FOR_INST(siblings, schema, entry) {
-            LY_CHECK_RET(!(entry->flags & LYD_DEFAULT), 1);
-            ++count;
-        }
-        LY_CHECK_RET(count < LY_ARRAY_COUNT(((struct lysc_node_leaflist *)schema)->dflts), 1);
+        LY_CHECK_RET(cam_are_defaults(siblings, schema, &same));
+        LY_CHECK_RET(!same, LY_SUCCESS);
     }
     for (scase = schema->parent; scase && (scase->nodetype == LYS_CASE); scase = scase->parent->parent) {
+        LY_CHECK_RET(cam_opaque_case(siblings, scase->parent, scase), LY_SUCCESS);
         iter = NULL;
         last = NULL;
         while ((iter = lys_getnext_data(iter, siblings, &last, scase->parent, NULL))) {
             for (parent = iter->schema->parent; (parent != scase) && (parent != scase->parent); parent = parent->parent) {}
-            LY_CHECK_RET((parent != scase) && cam_is_given(iter), 1);
+            LY_CHECK_RET((parent != scase) && cam_is_given(iter), LY_SUCCESS);
         }
     }
-    return cam_case_ended(schema, siblings);
+    *ended = cam_case_ended(schema, siblings);
+    return LY_SUCCESS;
 }
 
-LY_ERR
-cam_renew_defaults(struct lyd_node **first, const struct lys_module *mod, struct ly_set *node_when,
-        struct lyd_node **diff)
+/* Remove the defaults from a container that stays because of its metadata. */
+static void
+cam_empty_container(struct lyd_node *container, struct lyd_node **diff)
 {
     struct lyd_node *node, *next;
 
+    LY_LIST_FOR_SAFE(lyd_child(container), next, node) {
+        if (cam_has_note(node)) {
+            cam_empty_container(node, diff);
+        } else {
+            lyd_validate_autodel_node_del(lyd_node_child_p(container), node, NULL, 0, NULL, NULL, NULL, diff);
+        }
+    }
+}
+
+LY_ERR
+cam_renew_defaults(struct lyd_node **first, const struct lys_module *mod, struct ly_set *node_when, uint32_t impl_opts,
+        struct lyd_node **diff)
+{
+    struct lyd_node *node, *next;
+    const struct lysc_node *schema = NULL;
+    ly_bool ended = 0;
+
     LY_LIST_FOR_SAFE(*first, next, node) {
         if (!node->schema || !(node->flags & LYD_DEFAULT) || (mod && (lyd_owner_module(node) != mod)) ||
-                cam_has_note(node)) {
+                ((impl_opts & LYD_IMPLICIT_NO_STATE) && (node->schema->flags & LYS_CONFIG_R))) {
             continue;
-        } else if (cam_default_ended(node, *first)) {
+        }
+        if (node->schema != schema) {
+            /* once for all entries of a leaf-list */
+            schema = node->schema;
+            LY_CHECK_RET(cam_default_ended(node, *first, &ended));
+        }
+        if (ended && cam_has_note(node)) {
+            cam_empty_container(node, diff);
+        } else if (ended) {
             if ((node == *first) && !node->parent) {
                 *first = next ? next : ((node->prev != node) ? node->prev : NULL);
             }
             lyd_validate_autodel_node_del(first, node, NULL, 0, NULL, NULL, NULL, diff);
-        } else if (node_when && lysc_has_when(node->schema)) {
+        } else if (node_when && lysc_has_when(schema)) {
+            node->flags |= (cam_has_note(node) && !(node->flags & LYD_WHEN_TRUE)) ? CAM_ASSUMED_WHEN : 0;
             node->flags |= LYD_WHEN_TRUE;
             LY_CHECK_RET(ly_set_add(node_when, node, 1, NULL));
         }
@@ -1155,7 +1251,17 @@ ly_bool cam_is_gone(const struct lyd_node *node);
 /* Remove the default siblings that are not in use any more, and check the conditions of the
  * other ones again. first can be any sibling afterwards if all nodes of the module are gone. */
 LY_ERR cam_renew_defaults(struct lyd_node **first, const struct lys_module *mod, struct ly_set *node_when,
-        struct lyd_node **diff);
+        uint32_t impl_opts, struct lyd_node **diff);
+
+/* Whether a default node is not in use any more. */
+LY_ERR cam_default_ended(const struct lyd_node *node, const struct lyd_node *siblings, ly_bool *ended);
+
+/* The side of an operation that a child of it is in, 0 if an opaque node does not tell it. */
+uint16_t cam_node_side(const struct lyd_node *node);
+
+/* Find the node of a choice or case, but not of the case except, that an opaque sibling names. */
+const struct lysc_node *cam_opaque_case(const struct lyd_node *siblings, const struct lysc_node *in,
+        const struct lysc_node *except);
 
 /* Whether there is an opaque node for the schema node. They are behind all others. */
 ly_bool cam_has_opaque(const struct lyd_node *siblings, const struct lysc_node *schema);
@@ -5314,7 +5420,8 @@ replace_once([=[
             /* if it exists, there is nothing to update */
 ]=] [=[
         if (!lysc_is_dup_inst_list(node->schema) && (node->flags & LYD_DEFAULT)) {
-            node->flags &= ~LYD_DEFAULT;
+            node->flags &= ~(LYD_DEFAULT | LYD_WHEN_TRUE);
+            node->flags |= LYD_NEW;
             lyd_np_cont_dflt_del(node->parent);
             for (last = node; last->next && (last->next->schema == node->schema); last = last->next) {}
             if ((last != node) && lysc_is_userordered(node->schema)) {
@@ -5366,14 +5473,14 @@ replace_once([=[
 replace_once([=[
 LY_ERR
 lyd_new_path_create(]=] [=[
-/* The first instance of a leaf or leaf-list that is not a default. */
+/* The instance of a leaf or leaf-list at a position, without the defaults. */
 static struct lyd_node *
-cam_first_given(const struct lyd_node *node)
+cam_find_given(const struct lyd_node *node, uint64_t position)
 {
     struct lyd_node *iter;
 
     LYD_LIST_FOR_INST(lyd_first_sibling(node), node->schema, iter) {
-        LY_CHECK_RET(!(iter->flags & LYD_DEFAULT), iter);
+        LY_CHECK_RET(!(iter->flags & LYD_DEFAULT) && !--position, iter);
     }
     return NULL;
 }
@@ -5385,11 +5492,21 @@ replace_once([=[
             if (orig_count == LY_ARRAY_COUNT(p)) {
                 /* the node exists, are we supposed to update it or is it just a default? */
 ]=] [=[
+        if (!r && (orig_count == LY_ARRAY_COUNT(p)) && node->schema && (node->schema->nodetype == LYS_LEAFLIST) &&
+                p[orig_count - 1].predicates && (p[orig_count - 1].predicates[0].type == LY_PATH_PREDTYPE_POSITION)) {
+            /* the position is among the given entries */
+            iter = cam_find_given(node, p[orig_count - 1].predicates[0].position);
+            if (!iter) {
+                r = LY_EINCOMPLETE;
+                path_idx = orig_count - 2; /* the parent, incremented below */
+            }
+            node = iter ? iter : node->parent;
+        }
         if (!r && (options & LYD_NEW_PATH_OPAQ) && (orig_count == LY_ARRAY_COUNT(p)) && node->schema &&
                 (node->schema->nodetype & LYD_NODE_TERM) && (node->flags & LYD_DEFAULT)) {
             r = ly_value_validate(NULL, node->schema, value ? value : "", value_size_bits, format, NULL, LYD_HINT_DATA);
             if (r && (r != LY_EINCOMPLETE)) {
-                if (!(iter = cam_first_given(node))) {
+                if (!(iter = cam_find_given(node, 1))) {
                     /* create an opaque node */
                     path_idx = orig_count - 1;
                     node = node->parent;
@@ -5404,9 +5521,46 @@ replace_once([=[
                 /* the node exists, are we supposed to update it or is it just a default? */
 ]=])
 replace_once([=[
+        LYD_LIST_FOR_INST(node ? lyd_child(node) : parent, p[path_idx].node, iter) {
+            ++count;
+        }
+]=] [=[
+        LYD_LIST_FOR_INST(node ? lyd_child(node) : parent, p[path_idx].node, iter) {
+            count += (iter->flags & LYD_DEFAULT) ? 0 : 1;
+        }
+]=])
+# A leaf has one value, also if it is not valid. An update replaces it, see NewPath.
+replace_once([=[
+                goto next_iter;
+            }
+
+            if (options & LYD_NEW_PATH_OPAQ) {
+]=] [=[
+                goto next_iter;
+            }
+            if (!(options & LYD_NEW_PATH_UPDATE) && cam_has_opaque(cur_parent ? lyd_child(cur_parent) : parent, schema)) {
+                LOGVAL(ctx, NULL, LYVE_REFERENCE, "Path \"%s\" already exists.", path);
+                ret = LY_EEXIST;
+                goto cleanup;
+            }
+
+            if (options & LYD_NEW_PATH_OPAQ) {
+]=])
+replace_once([=[
     /* create all the non-existing nodes in a loop */
     for ( ; path_idx < LY_ARRAY_COUNT(p); ++path_idx) {
 ]=] [=[
+    /* a new parent has no instances */
+    for (count = path_idx + 1; count < LY_ARRAY_COUNT(p); ++count) {
+        if (lysc_is_dup_inst_list(p[count].node) && p[count].predicates &&
+                (p[count].predicates[0].type == LY_PATH_PREDTYPE_POSITION) && (p[count].predicates[0].position > 1)) {
+            LOGVAL(ctx, NULL, LYVE_REFERENCE, "Cannot create \"%s\" on position %" PRIu64 ", no instances exist.",
+                    p[count].node->name, p[count].predicates[0].position);
+            ret = LY_EINVAL;
+            goto cleanup;
+        }
+    }
+
 create:
     /* create all the non-existing nodes in a loop */
     for ( ; path_idx < LY_ARRAY_COUNT(p); ++path_idx) {
@@ -5419,8 +5573,8 @@ replace_once([=[
     LY_CHECK_RET(lyd_val_getnext_get(NULL, sparent, mod, impl_opts & LYD_IMPLICIT_OUTPUT, getnext_ht, &choices, &snodes));
 ]=] [=[
     if (sparent && (sparent->nodetype & (LYS_RPC | LYS_ACTION))) {
-        for (node = *first; node && !node->schema; node = node->next) {}
-        if (node ? node->schema->flags & LYS_IS_OUTPUT : impl_opts & LYD_IMPLICIT_OUTPUT) {
+        for (node = *first; node && !cam_node_side(node); node = node->next) {}
+        if (node ? cam_node_side(node) == LYS_IS_OUTPUT : impl_opts & LYD_IMPLICIT_OUTPUT) {
             sparent = &((struct lysc_node_action *)sparent)->output.node;
         } else {
             sparent = &((struct lysc_node_action *)sparent)->input.node;
@@ -5428,7 +5582,7 @@ replace_once([=[
     }
     if (impl_opts & CAM_IMPLICIT_RENEW) {
         /* after the side is known, because this can remove the last node of an operation */
-        LY_CHECK_RET(cam_renew_defaults(first, mod, node_when, diff));
+        LY_CHECK_RET(cam_renew_defaults(first, mod, node_when, impl_opts, diff));
         impl_opts &= ~CAM_IMPLICIT_RENEW;
     }
 
@@ -5438,10 +5592,14 @@ replace_once([=[
 # A node found for a choice can be in a choice inside its case. The other defaults of
 # the outer case were left out.
 replace_once([=[
+        } else if (node) {
+            /* create any default data in the existing case */
             assert(node->schema->parent->nodetype == LYS_CASE);
             LY_CHECK_RET(lyd_new_implicit(parent, first, node->schema->parent, NULL, node_when, node_types,
 ]=] [=[
-            for (scase = node->schema->parent; scase->parent != snode; scase = scase->parent) {}
+        } else if (schema) {
+            /* create any default data in the existing case */
+            for (scase = schema->parent; scase->parent != snode; scase = scase->parent) {}
             LY_CHECK_RET(lyd_new_implicit(parent, first, scase, NULL, node_when, node_types,
 ]=])
 # An opaque node with an invalid value is the value of the node. With a default too, JSON
@@ -5475,14 +5633,15 @@ replace_once([=[
         do {
             node = lys_getnext_data(node, *first, &last, snode, NULL);
         } while (node && (cam_is_gone(node) || ((node->flags & LYD_DEFAULT) && cam_has_note(node))));
-        if (!node && ((struct lysc_node_choice *)snode)->dflt) {
+        schema = node ? node->schema : cam_opaque_case(*first, snode, NULL);
+        if (!schema && ((struct lysc_node_choice *)snode)->dflt) {
 ]=])
 replace_once([=[
     const struct lysc_node *snode, **choices, **snodes;
     struct lyd_node *node = NULL;
     struct lysc_value *dflts;
 ]=] [=[
-    const struct lysc_node *snode, *scase, *last, **choices, **snodes;
+    const struct lysc_node *snode, *schema, *scase, *last, **choices, **snodes;
     struct lyd_node *node = NULL;
     struct lysc_value *dflts;
 ]=])
@@ -5536,7 +5695,8 @@ cleanup:
     ly_set_erase(&node_when, NULL);
     lyd_val_getnext_ht_free(getnext_ht);
 ]=])
-# The data can have changed since they got defaults.
+# The data can have changed since they got defaults. An empty container that stays because of
+# its metadata has none if its case has ended.
 replace_once([=[
         LY_CHECK_GOTO(rc = lyd_new_implicit(NULL, tree, NULL, mod, &node_when, NULL, NULL, implicit_options,
                 getnext_ht, diff), cleanup);
@@ -5547,9 +5707,24 @@ replace_once([=[
 replace_once([=[
                 LY_CHECK_GOTO(rc = lyd_new_implicit(node, lyd_node_child_p(node), NULL, NULL, &node_when, NULL, NULL,
                         implicit_options, getnext_ht, diff), cleanup);
+            }
 ]=] [=[
-                LY_CHECK_GOTO(rc = lyd_new_implicit(node, lyd_node_child_p(node), NULL, NULL, &node_when, NULL, NULL,
-                        implicit_options | CAM_IMPLICIT_RENEW, getnext_ht, diff), cleanup);
+                if ((node->flags & LYD_DEFAULT) && cam_has_note(node)) {
+                    LY_CHECK_GOTO(rc = cam_default_ended(node, lyd_first_sibling(node), &LYD_TREE_DFS_continue), cleanup);
+                }
+                if (!LYD_TREE_DFS_continue) {
+                    LY_CHECK_GOTO(rc = lyd_new_implicit(node, lyd_node_child_p(node), NULL, NULL, &node_when, NULL, NULL,
+                            implicit_options | CAM_IMPLICIT_RENEW, getnext_ht, diff), cleanup);
+                }
+            }
+]=])
+replace_once([=[
+        /* remove dflt flag */
+        term->flags &= ~LYD_DEFAULT;
+]=] [=[
+        /* remove dflt flag, and it is a new node */
+        term->flags &= ~(LYD_DEFAULT | LYD_WHEN_TRUE);
+        term->flags |= LYD_NEW;
 ]=])
 file(WRITE "${new}" "${source}")
 
@@ -6555,6 +6730,27 @@ replace_once([=[
 # The place of a node in a top-level choice is among the nodes of the module that
 # has the choice.
 string(REPLACE "new_node->schema->module->compiled" "lysc_owner_module(new_node->schema)->compiled" source "${source}")
+# A default is no data, so the metadata of the source does not give way to it.
+replace_once([=[
+    if (match_trg) {
+        /* call callback */
+]=] [=[
+    if (match_trg && match_trg->schema && (match_trg->flags & LYD_DEFAULT) && !match_trg->meta) {
+        LY_LIST_FOR(sibling_src->meta, meta) {
+            LY_CHECK_RET(lyd_dup_meta_single(meta, match_trg, NULL));
+        }
+    }
+    if (match_trg) {
+        /* call callback */
+]=])
+replace_once([=[
+    struct lyd_node_opaq *opaq_trg, *opaq_src;
+    const struct lyd_node_any *any;
+]=] [=[
+    struct lyd_node_opaq *opaq_trg, *opaq_src;
+    const struct lyd_meta *meta;
+    const struct lyd_node_any *any;
+]=])
 # Validation passes the first node of a module, not that of the whole data, to search only
 # there. A default without a node to insert before was put after the module before this one.
 replace_once([=[
@@ -6916,6 +7112,16 @@ lyd_is_default(const struct lyd_node *node)
 ]=])
 replace_once("!lysc_value_cmp(node->schema, node, &leaf->dflt, lyd_get_value(node))" "cam_has_default(node, &leaf->dflt)")
 replace_once("!lysc_value_cmp(node->schema, node, &llist->dflts[u], lyd_get_value(node))" "cam_has_default(node, &llist->dflts[u])")
+# A default that becomes a given node is a new one, so no validation has found its condition
+# true or accepted its case. Otherwise the next one can remove it, and reports nothing.
+replace_once([=[
+    while (parent && (parent->flags & LYD_DEFAULT)) {
+        parent->flags &= ~LYD_DEFAULT;
+]=] [=[
+    while (parent && (parent->flags & LYD_DEFAULT)) {
+        parent->flags &= ~(LYD_DEFAULT | LYD_WHEN_TRUE);
+        parent->flags |= LYD_NEW;
+]=])
 file(WRITE "${values}" "${source}")
 
 # A container without other content was left out with its annotations.

@@ -81,6 +81,8 @@ static LY_ERR cam_slice_copy(const struct lyd_node *siblings, const struct ly_ht
     return LY_SUCCESS;
 }
 
+uint16_t cam_node_side(const struct lyd_node *node);  // of the engine
+
 // The operation that the node is in, also if it is inside anydata there.
 static const struct lyd_node *cam_operation(const struct lyd_node *node) {
     while (node && !(node->schema && (node->schema->nodetype & (LYS_RPC | LYS_ACTION)))) node = lyd_parent(node);
@@ -111,8 +113,8 @@ static ly_bool cam_path_output(const struct lyd_node *tree, const char *path, ly
     }
     free(prefix);
     const struct lyd_node *child = lyd_child(operation);
-    while (child && !child->schema) child = child->next;
-    return child ? !!(child->schema->flags & LYS_IS_OUTPUT) : only_output;
+    while (child && !cam_node_side(child)) child = child->next;
+    return child ? cam_node_side(child) == LYS_IS_OUTPUT : only_output;
 }
 
 // Finds a node of the input first, then of the output. Only the last lookup

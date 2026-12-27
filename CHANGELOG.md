@@ -425,15 +425,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   defaults of a leaf-list if the given entry has the value of a default, so
   `must` expressions counted them. It also did not add a default entry again
   after `RemovePath`.
+- `Validate` reports data in two cases of a choice, or beside a false condition,
+  also if the node was a default before it got this data (RFC 7950 sections 8.1
+  and 8.3.1). It removed the data and returned no error. It also finds an entry
+  with the same key or value as another one after an insert into a
+  `UserOrderedList` or a `SetValue` of a key, if the data was valid before.
+- For `Validate`, an empty container without a `presence` statement is no data of
+  its case (RFC 7950 section 7.5.1). It returned an error if another case had data,
+  or removed this data if it was there first.
 - An empty container with an annotation does not select its case, so
-  `AddDefaults` adds the default case (RFC 7950 section 7.5.1).
-- `NewPath` with the value of a default entry of a leaf-list adds a given entry at
-  the end, as in data without defaults. It returned no error, but the entry was
-  not printed.
+  `AddDefaults` adds the default case (RFC 7950 section 7.5.1). The container
+  stays, but has no defaults if its case or its condition does not permit them.
+- `Merge` keeps the metadata of a node if the tree has only a default for it.
+- `NewPath` for a leaf-list replaces its defaults. With the value of a default it
+  returned no error, but the entry was not printed. A position in the path counts
+  only given entries, and is an error below a new node if it is not the first one.
+  It updated or replaced another entry, or created the first one.
 - `NewPath` with `Opaque` creates an opaque node only if the value is not valid.
   It created one for each value. An opaque node replaces the defaults of the leaf
   or leaf-list. For a leaf with a default, the call returned an error, and for a
   leaf-list no error, but it wrote nothing.
+- A leaf has one value, valid or not. `NewPath` returns an error for a leaf that
+  has an opaque node, and replaces it with `Update`. It added a second node, and
+  JSON had the name twice.
+- The name of an opaque node tells its case, and the side of its operation if
+  only one side has this name.
 - `gnmi.JSONIETFAtomicUpdate` tells apart nodes with the same name from two
   modules. For `/m:c/n:tag` it returned the value of `/m:c/m:tag`.
 - Native schema and diff handles now report user ordering only for lists

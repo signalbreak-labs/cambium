@@ -91,7 +91,8 @@ type NewPathOpts struct {
 	// around.
 	Output bool
 	// Opaque creates an opaque node if the value is not valid. It replaces the
-	// defaults of the node. A valid value creates an ordinary node.
+	// defaults of the node. A valid value creates an ordinary node. A leaf has
+	// one value, so a leaf with an opaque node exists: Update replaces it.
 	Opaque bool
 }
 

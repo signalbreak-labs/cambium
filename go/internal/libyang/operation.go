@@ -8,6 +8,10 @@ package libyang
 /*
 #include <libyang/libyang.h>
 
+// Of the engine: the side that a child of an operation is in, 0 if an opaque
+// node does not tell it.
+uint16_t cam_node_side(const struct lyd_node *node);
+
 static ly_bool cam_is_operation(const struct lyd_node *node) {
     return node && node->schema && (node->schema->nodetype & (LYS_RPC | LYS_ACTION));
 }
@@ -16,17 +20,17 @@ static ly_bool cam_has_both_sides(const struct lyd_node *operation) {
     uint16_t sides = 0;
     if (!cam_is_operation(operation)) return 0;
     for (const struct lyd_node *child = lyd_child(operation); child; child = child->next) {
-        if (child->schema) sides |= child->schema->flags & (LYS_IS_INPUT | LYS_IS_OUTPUT);
+        sides |= cam_node_side(child);
     }
     return sides == (LYS_IS_INPUT | LYS_IS_OUTPUT);
 }
 
 // Whether the operation of a new node has nodes of the other side than output
-// tells. The new node can be opaque.
+// tells.
 static ly_bool cam_has_other_side(const struct lyd_node *added, ly_bool output) {
     if (!cam_is_operation(lyd_parent(added))) return 0;
     for (const struct lyd_node *node = lyd_first_sibling(added); node; node = node->next) {
-        if (node->schema && !(node->schema->flags & LYS_IS_OUTPUT) != !output) return 1;
+        if (cam_node_side(node) & (output ? LYS_IS_INPUT : LYS_IS_OUTPUT)) return 1;
     }
     return 0;
 }
