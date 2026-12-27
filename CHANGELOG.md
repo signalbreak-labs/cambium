@@ -435,7 +435,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Data from another tree is new for `Validate`, also if it was valid there or if the
   tree had the same data. So a false condition of a node from `Merge`, `UnlinkPath`,
   `Slice` or an insert into a `UserOrderedList` is an error (RFC 7950 section 8.3.1),
-  and so is one of a node that got another value. `Validate` removed these nodes and returned no error.
+  and so is one of a node that got another value or a list entry whose key changed via
+  `SetValue`. `Validate` removed these nodes and returned no error.
 - For `Validate`, an empty container without a `presence` statement is no data of
   its case (RFC 7950 section 7.5.1). It returned an error if another case had data,
   or removed this data if it was there first.
@@ -446,14 +447,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   data of another case. It removed both the container and the data.
 - `Merge` adds the annotations that a node of the target does not have, and keeps those
   that it has, also for the keys of a list. It dropped them if the target had the node.
-  They are new data for `Validate`.
+  They are new data for `Validate`. `Merge` also rejects settled union leaf values of
+  different member types that share canonical text (such as `1` and `"1"`) before
+  mutating the target (RFC 7951 section 6.10).
 - `Merge` keeps opaque nodes with the same name from different modules apart, as well as
   the opaque entries of a leaf-list. It replaced the value of the first one. Opaque entries
-  of a leaf-list or list stay grouped in one JSON array per module, and XML-parsed opaque
-  entries serialize as arrays with per-entry annotations.
-- `Merge` does not add defaults of the source to a leaf-list with given entries or beside
-  data of another case (including below an annotated source container), and given entries
-  replace the defaults of a leaf-list at once (RFC 7950 sections 7.7.2 and 7.9.3).
+  of a leaf-list or list stay grouped in one JSON array per module, XML-parsed opaque
+  entries (including inside an opaque list) serialize as arrays with per-entry annotations
+  formatted according to their declared `md:annotation` type, and opaque children directly
+  in a choice case count as data of that case during `Validate`.
+- `Merge` and `UserOrderedList` inserts do not add defaults of the source to a leaf-list
+  with given entries, beside data of another case (including below an annotated source
+  container), or when their `when` condition (or that of an ancestor) is false in the
+  target, and given entries replace the defaults of a leaf-list at once (RFC 7950 sections
+  7.6.1, 7.7.2 and 7.9.3).
 - `Validate` returns an error if new data in two cases of a choice are in the tree, also if
   one of them is in a container or list entry that was there before (RFC 7950 section
   8.3.1). It removed this container with the new data and returned no error. After a failed

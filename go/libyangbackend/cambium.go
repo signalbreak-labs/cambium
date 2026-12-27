@@ -565,21 +565,30 @@ func (t *DataTree) Merge(source *DataTree, opts MergeOpts) error {
 func (t *DataTree) checkMergeConflicts(source *DataTree) error {
 	// Ignore implicit defaults when checking for conflicting leaf values.
 	diff, err := t.raw.Diff(source.raw, false)
-	if err != nil || diff == nil {
-		return wrap("diff", err)
-	}
-	defer diff.Close()
-	edits, err := diff.Edits()
 	if err != nil {
 		return wrap("diff", err)
 	}
-	for _, edit := range edits {
-		if edit.OldValueOK && edit.OldValue != edit.Value {
-			return &Error{
-				Code: RuleCodeValidate,
-				Op:   "merge",
-				Err:  fmt.Errorf("merge conflict at %s", edit.Path),
+	if diff != nil {
+		defer diff.Close()
+		edits, err := diff.Edits()
+		if err != nil {
+			return wrap("diff", err)
+		}
+		for _, edit := range edits {
+			if edit.OldValueOK {
+				return &Error{
+					Code: RuleCodeValidate,
+					Op:   "merge",
+					Err:  fmt.Errorf("merge conflict at %s", edit.Path),
+				}
 			}
+		}
+	}
+	if path, conflict := t.raw.MergeTypeConflictPath(source.raw); conflict {
+		return &Error{
+			Code: RuleCodeValidate,
+			Op:   "merge",
+			Err:  fmt.Errorf("merge conflict at %s", path),
 		}
 	}
 	return nil

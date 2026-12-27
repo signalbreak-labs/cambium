@@ -96,8 +96,9 @@ static LY_ERR cam_keep_annotations(struct lyd_node *added) {
     return LY_SUCCESS;
 }
 
-// Of the engine: mark a node as new in its tree.
+// Of the engine: mark a node as new in its tree, and drop false conditional defaults.
 void cam_mark_new(struct lyd_node *node);
+LY_ERR cam_drop_false_defaults(struct lyd_node **tree);
 
 // Mark the nodes that come from another tree. Validation has not accepted them in
 // the tree that they are in now, or not without the rest of the data.
@@ -110,10 +111,10 @@ static void cam_mark_tree(struct lyd_node *tree) {
 }
 
 // Validation compares only new entries with the others. An entry with another key
-// is one.
+// is new data for both duplicate and when checks.
 static void cam_check_entry(struct lyd_node *node) {
     if (lysc_is_key(node->schema)) node = lyd_parent(node);
-    if (node && !(node->flags & LYD_DEFAULT)) node->flags |= LYD_NEW;
+    if (node) cam_mark_new(node);
 }
 
 static ly_bool cam_any_metadata(const struct lyd_node *tree) {
@@ -140,6 +141,54 @@ static const struct lysc_type *cam_value_type(const struct lyd_node *node) {
 		value = &value->subvalue->value;
 	}
 	return value->realtype;
+}
+
+ly_bool cam_keeps_type(const struct lysc_type *type, struct lyd_value *value);
+
+static ly_bool cam_same_settled_leaf(const struct lyd_node *trg, const struct lyd_node *src) {
+	const struct lysc_type *ltype = ((const struct lysc_node_leaf *)src->schema)->type;
+	if (cam_value_type(trg) == cam_value_type(src)) return 1;
+	if ((trg->flags & LYD_NEW) && !cam_keeps_type(ltype, &((struct lyd_node_term *)trg)->value)) return 1;
+	if ((src->flags & LYD_NEW) && !cam_keeps_type(ltype, &((struct lyd_node_term *)src)->value)) return 1;
+	return 0;
+}
+
+static ly_bool cam_same_list_keys(const struct lyd_node *trg, const struct lyd_node *src) {
+	const struct lyd_node *k1 = lyd_child(trg), *k2 = lyd_child(src);
+	while (k1 && k2 && k1->schema && lysc_is_key(k1->schema)) {
+		if (strcmp(lyd_get_value(k1), lyd_get_value(k2)) || !cam_same_settled_leaf(k1, k2)) return 0;
+		k1 = k1->next;
+		k2 = k2->next;
+	}
+	return 1;
+}
+
+static const struct lyd_node *cam_merge_type_conflict(const struct lyd_node *trg_first, const struct lyd_node *src_first) {
+	if (!trg_first || !src_first) return NULL;
+	for (const struct lyd_node *src = lyd_first_sibling(src_first); src; src = src->next) {
+		if (!src->schema || (src->flags & LYD_DEFAULT)) continue;
+		struct lyd_node *trg = NULL;
+		if (src->schema->nodetype == LYS_LIST) {
+			if (src->schema->flags & LYS_KEYLESS) continue;
+			for (lyd_find_sibling_val(trg_first, src->schema, NULL, 0, &trg);
+				trg && trg->schema == src->schema; trg = trg->next) {
+				if (cam_same_list_keys(trg, src)) break;
+			}
+			if (!trg || trg->schema != src->schema) continue;
+			const struct lyd_node *c = cam_merge_type_conflict(lyd_child(trg), lyd_child(src));
+			if (c) return c;
+		} else if (src->schema->nodetype == LYS_LEAF) {
+			if (lysc_is_key(src->schema)) continue;
+			if (lyd_find_sibling_val(trg_first, src->schema, NULL, 0, &trg) || !trg) continue;
+			if (trg->flags & LYD_DEFAULT) continue;
+			if (!cam_same_settled_leaf(trg, src)) return trg;
+		} else if (src->schema->nodetype & LYD_NODE_INNER) {
+			if (lyd_find_sibling_val(trg_first, src->schema, NULL, 0, &trg) || !trg) continue;
+			const struct lyd_node *c = cam_merge_type_conflict(lyd_child(trg), lyd_child(src));
+			if (c) return c;
+		}
+	}
+	return NULL;
 }
 
 // Canonical metadata name constants. Returned by stable C helpers so the
@@ -1496,6 +1545,24 @@ func (t *RawDataTree) Merge(source *RawDataTree) error {
 	return nil
 }
 
+// MergeTypeConflictPath returns the path of any explicit leaf in both trees
+// whose settled union member types differ despite identical canonical text.
+func (t *RawDataTree) MergeTypeConflictPath(source *RawDataTree) (string, bool) {
+	defer pinToOSThread()()
+	defer runtime.KeepAlive(t)
+	defer runtime.KeepAlive(t.owner)
+	defer runtime.KeepAlive(source)
+	defer runtime.KeepAlive(source.owner)
+	if t == nil || source == nil || t.tree == nil || source.tree == nil {
+		return "", false
+	}
+	node := C.cam_merge_type_conflict(C.lyd_first_sibling(t.tree), C.lyd_first_sibling(source.tree))
+	if node == nil {
+		return "", false
+	}
+	return lydPathStd(node), true
+}
+
 // DiffApply applies a diff tree to this tree in place.
 func (t *RawDataTree) DiffApply(diff *RawDataDiff) error {
 	defer pinToOSThread()()
@@ -1818,6 +1885,10 @@ func (l *RawUserOrderedList) added(node *C.struct_lyd_node) {
 	if node.flags&C.LYD_DEFAULT == 0 {
 		l.entry = node
 		l.owner.removeReplaced(node)
+	}
+	if l.owner.tree != nil {
+		l.owner.tree = C.lyd_first_sibling(l.owner.tree)
+		C.cam_drop_false_defaults(&l.owner.tree) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
 	}
 	l.owner.changed()
 }
