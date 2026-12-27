@@ -1691,8 +1691,8 @@ func TestNewPathPositionWithDefaults(t *testing.T) {
 	}
 }
 
-// SetValue makes one default a given entry and leaves the others until the next
-// update. They are no data for NewPath either.
+// A default entry that SetValue changes is a given one, and the others are gone. So
+// NewPath has the same result as in a tree without defaults.
 func TestNewPathBesideDefaults(t *testing.T) {
 	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
  container c {presence "yes"; leaf-list tag {type string; ordered-by user; default A; default B;} leaf-list num {type uint8; default 1; default 2;}
@@ -2223,5 +2223,382 @@ func TestValidateIgnoresEmptyContainerInOtherCase(t *testing.T) {
 	}
 	if got := allJSON(t, tree); got != `{"a:c":{"y":"v"}}` {
 		t.Errorf("got %s", got)
+	}
+}
+
+// An annotated container is no data of its case. Data that were valid before stay, and
+// the annotation is not lost.
+func TestValidateKeepsAnnotatedContainer(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ import ietf-yang-metadata {prefix md;} md:annotation note {type string;}
+ container c {presence "yes"; choice ch {
+  case one {leaf y {type string;}}
+  case two {container box {leaf x {type string;} leaf d {type string; default D;}}}
+  case three {container other {leaf z {type string;}}}}}
+}`)
+	const note = `"box":{"@":{"a:note":"m"}}`
+	for _, tc := range []struct{ name, first, second, want string }{
+		{"beside older data", `"y":"Y"`, note, ""},
+		{"alone", note, "", note},
+		{"beside another one", note, `"other":{"@":{"a:note":"n"}}`, ""},
+		{"older than the data", note, `"y":"Y"`, `"y":"Y"`}, // RFC 7950 sections 7.9 and 8.2
+	} {
+		tree := rootTree(t, ctx, `{"a:c":{`+tc.first+`}}`)
+		if err := tree.Validate(b.ValidateMode{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tree.Merge(rootTree(t, ctx, `{"a:c":{`+tc.second+`}}`), b.MergeOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		before := allJSON(t, tree)
+		err := tree.Validate(b.ValidateMode{})
+		if tc.want == "" {
+			wantCode(t, tc.name, err, b.RuleCodeValidate)
+			if got := allJSON(t, tree); got != before {
+				t.Errorf("%s: got %s, want %s", tc.name, got, before)
+			}
+		} else if got := allJSON(t, tree); err != nil || got != `{"a:c":{`+tc.want+`}}` {
+			t.Errorf("%s: got %s, %v", tc.name, got, err)
+		}
+	}
+}
+
+// A given entry replaces the defaults of its leaf-list at once (RFC 7950 section 7.7.2).
+func TestGivenEntryReplacesDefaults(t *testing.T) {
+	for _, order := range []string{"user", "system"} {
+		ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ container c {presence "yes"; leaf-list t {type string; ordered-by `+order+`; default A; default B;}}
+ leaf-list top {type string; ordered-by `+order+`; default A; default B;}
+}`)
+		for _, path := range []string{"/a:c/t", "/a:top"} {
+			edits := map[string]func(*b.DataTree) error{
+				"set": func(tree *b.DataTree) error {
+					_, err := tree.SetValue(path+"[.='B']", "A")
+					return err
+				},
+				"set the same": func(tree *b.DataTree) error {
+					_, err := tree.SetValue(path+"[.='A']", "A")
+					return err
+				},
+			}
+			if order == "user" {
+				edits["insert"] = func(tree *b.DataTree) error {
+					list, err := tree.UserOrderedListAt(path + "[.='B']")
+					if err != nil {
+						return err
+					}
+					source := ctx.NewData()
+					defer source.Close()
+					value := "A"
+					if _, err := source.NewPath(path, &value, b.NewPathOpts{}); err != nil {
+						return err
+					}
+					entry, err := source.UnlinkPath(path + "[.='A']")
+					if err != nil {
+						return err
+					}
+					return list.InsertAfter(1, entry)
+				}
+			}
+			for name, edit := range edits {
+				tree := rootTree(t, ctx, `{"a:c":{}}`)
+				if err := tree.AddDefaults(b.ImplicitOpts{}); err != nil {
+					t.Fatal(err)
+				}
+				if err := edit(tree); err != nil {
+					t.Fatalf("%s %s %s: %v", order, path, name, err)
+				}
+				if set := selectNodes(t, tree, path); len(set) != 1 {
+					t.Errorf("%s %s %s: got %d entries: %s", order, path, name, len(set), allJSON(t, tree))
+				}
+				value := "A"
+				_, err := tree.NewPath(path, &value, b.NewPathOpts{})
+				wantCode(t, name, err, b.RuleCodeDataPath)
+				if err := tree.Validate(b.ValidateMode{}); err != nil {
+					t.Errorf("%s %s %s: %v", order, path, name, err)
+				}
+				if set := selectNodes(t, tree, path); len(set) != 1 {
+					t.Errorf("%s %s %s: got %d entries after Validate", order, path, name, len(set))
+				}
+			}
+		}
+	}
+}
+
+// A new value of an invalid leaf keeps its annotations, as that of a valid one.
+func TestUpdateOfOpaqueLeafKeepsAnnotations(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ import ietf-yang-metadata {prefix md;} md:annotation note {type string;} md:annotation size {type uint8;}
+ container c {presence "yes"; leaf n {type uint8; default 1;}}
+}`)
+	for _, tc := range []struct{ doc, value, want string }{
+		{`{"a:c":{"n":"bad","@n":{"a:note":"m","a:size":3}}}`, "2", `{"a:c":{"n":2,"@n":{"a:note":"m","a:size":3}}}`},
+		{`{"a:c":{"n":"bad","@n":{"a:note":"m","a:size":3}}}`, "bad2", `{"a:c":{"n":"bad2","@n":{"a:note":"m","a:size":3}}}`},
+		{`<c xmlns="urn:a" xmlns:a="urn:a"><n a:note="m">bad</n></c>`, "2", `{"a:c":{"n":2,"@n":{"a:note":"m"}}}`},
+		{`{"a:c":{"n":"bad","@n":{"a:size":"x"}}}`, "2", ""}, // not valid for the leaf
+		{`{"a:c":{"n":"bad","@n":{"a:other":"x"}}}`, "2", ""},
+	} {
+		format := b.FormatJSONIETF
+		if tc.doc[0] == '<' {
+			format = b.FormatXML
+		}
+		tree, err := ctx.Parse(format, b.ParseMode{ParseOnly: true, Opaque: true}, []byte(tc.doc))
+		if err != nil {
+			t.Fatal(tc.doc, err)
+		}
+		t.Cleanup(tree.Close)
+		before := allJSON(t, tree)
+		_, err = tree.NewPath("/a:c/n", &tc.value, b.NewPathOpts{Opaque: tc.value == "bad2", Update: true})
+		if tc.want == "" {
+			wantCode(t, tc.doc, err, b.RuleCodeDataPath)
+			tc.want = before
+		} else if err != nil {
+			t.Error(tc.doc, err)
+		}
+		if got := allJSON(t, tree); got != tc.want {
+			t.Errorf("%s: got %s, want %s", tc.doc, got, tc.want)
+		}
+	}
+}
+
+// Data of another tree are new, even if they were valid there. So validation reports
+// a false condition and does not remove them (RFC 7950 sections 8.2 and 8.3.1).
+func TestDataOfAnotherTreeAreNew(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ import ietf-yang-metadata {prefix md;} md:annotation note {type string;}
+ container c {presence "yes"; leaf blocked {type string;}
+  leaf l {when "not(../blocked)"; type string; default L;}
+  anydata any {when "not(../blocked)";}
+  container box {when "not(../blocked)"; leaf x {type string;}}
+  list row {key k; ordered-by user; leaf k {type string;}
+   container in {leaf v {when "not(../../../blocked)"; type string;}}}}
+}`)
+	valid := func(doc string) *b.DataTree {
+		tree := rootTree(t, ctx, doc)
+		if err := tree.Validate(b.ValidateMode{}); err != nil {
+			t.Fatal(err)
+		}
+		return tree
+	}
+	check := func(name string, tree *b.DataTree) {
+		before := strings.Replace(rootJSON(t, tree), `,"box":{}`, "", 1) // implicit, with a false condition
+		wantCode(t, name, tree.Validate(b.ValidateMode{}), b.RuleCodeValidate)
+		if got := rootJSON(t, tree); got != before {
+			t.Errorf("%s: got %s, want %s", name, got, before)
+		}
+	}
+	for _, doc := range []string{
+		`"l":"V"`, `"l":"L"`, `"any":{"a:z":1}`, `"box":{"x":"X"}`, `"box":{"@":{"a:note":"m"}}`, `"row":[{"k":"B","in":{"v":"V"}}]`,
+	} {
+		for _, target := range []string{`"blocked":"yes"`, `"blocked":"yes","row":[{"k":"A"}]`} {
+			tree := valid(`{"a:c":{` + target + `}}`)
+			if err := tree.Merge(valid(`{"a:c":{`+doc+`}}`), b.MergeOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			check("merge "+doc, tree)
+		}
+	}
+	for name, insert := range map[string]func(*b.UserOrderedList, *b.DataTree) error{
+		"first":  func(l *b.UserOrderedList, e *b.DataTree) error { return l.InsertFirst(e) },
+		"last":   func(l *b.UserOrderedList, e *b.DataTree) error { return l.InsertLast(e) },
+		"before": func(l *b.UserOrderedList, e *b.DataTree) error { return l.InsertBefore(0, e) },
+		"after":  func(l *b.UserOrderedList, e *b.DataTree) error { return l.InsertAfter(0, e) },
+	} {
+		tree := valid(`{"a:c":{"blocked":"yes","row":[{"k":"A"}]}}`)
+		entry, err := valid(`{"a:c":{"row":[{"k":"B","in":{"v":"V"}}]}}`).UnlinkPath("/a:c/row[k='B']")
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err := tree.UserOrderedListAt("/a:c/row[k='A']")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := insert(list, entry); err != nil {
+			t.Fatal(err)
+		}
+		check("insert "+name, tree)
+	}
+}
+
+// The data that a condition refers to can be missing in a slice.
+func TestSliceIsNewData(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ container c {presence "yes"; leaf on {type string;} leaf l {when "../on"; type string;}}
+}`)
+	tree := rootTree(t, ctx, `{"a:c":{"on":"1","l":"V"}}`)
+	if err := tree.Validate(b.ValidateMode{}); err != nil {
+		t.Fatal(err)
+	}
+	slice, err := tree.Slice([]string{"/a:c/l"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slice.Close()
+	wantCode(t, "slice", slice.Validate(b.ValidateMode{}), b.RuleCodeValidate)
+	if got := allJSON(t, slice); got != `{"a:c":{"l":"V"}}` {
+		t.Errorf("got %s", got)
+	}
+}
+
+// State defaults that stay keep the containers around them, and select no case.
+func TestNoStateKeepsParentsOfStateDefaults(t *testing.T) {
+	const s, d = `leaf s {config false; type string; default S;}`, `leaf d {type string; default D;}`
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ container c {presence "yes"; leaf on {type string;}
+  container box {when "../on"; container in {`+s+d+`} `+d+`}
+  choice ch {default one;
+   case one {`+s+` container deep {container in {`+s+d+`} `+d+`}}
+   case two {leaf q {type string;} leaf newer {type string; default N;}}}}
+}`)
+	const kept = `"in":{"s":"S"}`
+	for _, tc := range []struct {
+		name, doc, state, all string
+		edit                  func(*b.DataTree) error
+	}{
+		{"condition", `"on":"1"`, `"box":{` + kept + `},"s":"S","deep":{"in":{"s":"S","d":"D"},"d":"D"}`, `"s":"S","deep":{"in":{"s":"S","d":"D"},"d":"D"}`,
+			func(tree *b.DataTree) error { return tree.RemovePath("/a:c/on") }},
+		{"case", ``, `"s":"S","deep":{` + kept + `},"q":"Q","newer":"N"`, `"q":"Q","newer":"N"`, func(tree *b.DataTree) error {
+			value := "Q"
+			_, err := tree.NewPath("/a:c/q", &value, b.NewPathOpts{})
+			return err
+		}},
+	} {
+		tree := rootTree(t, ctx, `{"a:c":{`+tc.doc+`}}`)
+		if err := tree.AddDefaults(b.ImplicitOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tc.edit(tree); err != nil {
+			t.Fatal(err)
+		}
+		for _, step := range []struct {
+			noState bool
+			want    string
+		}{{true, tc.state}, {true, tc.state}, {false, tc.all}} {
+			if err := tree.AddDefaults(b.ImplicitOpts{NoState: step.noState}); err != nil {
+				t.Fatal(err)
+			}
+			if got := allJSON(t, tree); got != `{"a:c":{`+step.want+`}}` {
+				t.Errorf("%s, NoState %v: got %s, want %s", tc.name, step.noState, got, step.want)
+			}
+		}
+	}
+}
+
+// A default is in use only if no ancestor has a false condition (RFC 7950 sections 7.6.1
+// and 7.7.2). The given data stay for the validation.
+func TestNoDefaultsBelowFalseCondition(t *testing.T) {
+	const box = `leaf x {type string;} leaf d {type string; default D;} leaf-list t {type string; default A; default B;}
+  container in {leaf y {type string;} leaf e {type string; default E;}}`
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ container c {presence "yes"; leaf on {type string;}
+  container box {when "../on"; `+box+`}
+  container real {when "../on"; presence "yes"; `+box+`}
+  list row {when "../on"; key k; leaf k {type string;} `+box+`}
+  leaf see {when "../box/d"; type string; default V;}}
+ container top {when "/a:c/on"; `+box+`}
+}`)
+	const in = `"x":"X","in":{"y":"Y"}`
+	const with = `"x":"X","d":"D","t":["A","B"],"in":{"y":"Y","e":"E"}`
+	document := func(on, body, see string) string {
+		return `{"a:c":{` + on + `"box":{` + body + `},"real":{` + body + `},"row":[{"k":"K",` + body + `}]` + see + `},"a:top":{` + body + `}}`
+	}
+	for _, validated := range []bool{false, true} {
+		for _, defaults := range []bool{false, true} {
+			tree := rootTree(t, ctx, document(`"on":"1",`, in, ``))
+			if validated {
+				if err := tree.Validate(b.ValidateMode{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if defaults {
+				if err := tree.AddDefaults(b.ImplicitOpts{}); err != nil {
+					t.Fatal(err)
+				}
+				if got := allJSON(t, tree); got != document(`"on":"1",`, with, `,"see":"V"`) {
+					t.Fatalf("got %s", got)
+				}
+			}
+			if err := tree.RemovePath("/a:c/on"); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := tree.AddDefaults(b.ImplicitOpts{}); err != nil {
+					t.Fatal(err)
+				}
+				if got := allJSON(t, tree); got != document(``, in, ``) {
+					t.Errorf("validated %v, defaults %v: got %s", validated, defaults, got)
+				}
+			}
+			err := tree.Validate(b.ValidateMode{})
+			if !validated {
+				wantCode(t, "validate", err, b.RuleCodeValidate)
+			} else if got := allJSON(t, tree); err != nil || got != `{"a:c":{}}` {
+				t.Errorf("got %s, %v", got, err)
+			}
+			value := "1"
+			if validated {
+				continue
+			}
+			if _, err := tree.NewPath("/a:c/on", &value, b.NewPathOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tree.AddDefaults(b.ImplicitOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			if got := allJSON(t, tree); got != document(`"on":"1",`, with, `,"see":"V"`) {
+				t.Errorf("got %s", got)
+			}
+		}
+	}
+}
+
+func TestAnnotatedContainerIsNoMandatoryData(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ import ietf-yang-metadata {prefix md;} md:annotation note {type string;}
+ container c {presence "yes"; choice ch {mandatory true; container box {leaf x {type string;}} leaf y {type string;}}}
+}`)
+	for doc, valid := range map[string]bool{
+		`{"a:c":{"box":{"@":{"a:note":"m"}}}}`: false, `{"a:c":{"box":{"@":{"a:note":"m"},"x":"X"}}}`: true, `{"a:c":{"y":"Y"}}`: true,
+	} {
+		err := rootTree(t, ctx, doc).Validate(b.ValidateMode{})
+		if valid && err != nil {
+			t.Error(doc, err)
+		} else if !valid {
+			wantCode(t, doc, err, b.RuleCodeValidate)
+		}
+	}
+}
+
+// A new value is new data, whether the node had one before or not.
+func TestValidateReportsNewValueBesideFalseCondition(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ container c {presence "yes"; leaf blocked {type string;} leaf l {when "not(../blocked)"; type string;} anydata any {when "not(../blocked)";}}
+}`)
+	for path, edit := range map[string]func(*b.DataTree) error{
+		"unchanged": func(*b.DataTree) error { return nil },
+		"set":       func(tree *b.DataTree) error { _, err := tree.SetValue("/a:c/l", "new"); return err },
+		"new": func(tree *b.DataTree) error {
+			value := "new"
+			_, err := tree.NewPath("/a:c/l", &value, b.NewPathOpts{Update: true})
+			return err
+		},
+	} {
+		tree := rootTree(t, ctx, `{"a:c":{"l":"old","any":{"a:z":1}}}`)
+		if err := tree.Validate(b.ValidateMode{}); err != nil {
+			t.Fatal(err)
+		}
+		value := "yes"
+		if _, err := tree.NewPath("/a:c/blocked", &value, b.NewPathOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := edit(tree); err != nil {
+			t.Fatal(path, err)
+		}
+		err := tree.Validate(b.ValidateMode{})
+		if path != "unchanged" {
+			wantCode(t, path, err, b.RuleCodeValidate)
+		} else if got := allJSON(t, tree); err != nil || got != `{"a:c":{"blocked":"yes"}}` {
+			t.Errorf("got %s, %v", got, err)
+		}
 	}
 }

@@ -42,6 +42,8 @@ static LY_ERR cam_slice_mark_path(struct ly_ht *marks, const struct lyd_node *no
     return LY_SUCCESS;
 }
 
+void cam_mark_new(struct lyd_node *node);  // of the engine
+
 static LY_ERR cam_slice_copy(const struct lyd_node *siblings, const struct ly_ht *marks,
         struct lyd_node *parent, struct lyd_node **roots) {
     for (const struct lyd_node *node = siblings; node; node = node->next) {
@@ -77,6 +79,8 @@ static LY_ERR cam_slice_copy(const struct lyd_node *siblings, const struct ly_ht
                 }
             }
         }
+        // What the conditions refer to can be missing here.
+        cam_mark_new(dup);
     }
     return LY_SUCCESS;
 }

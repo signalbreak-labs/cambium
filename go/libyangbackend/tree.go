@@ -733,7 +733,8 @@ func (t *DataTree) NewPath(path string, value *string, opts NewPathOpts) (NodeAd
 
 // SetValue changes the value of an existing leaf or leaf-list at `path`.
 // It returns true if the value (or default flag) changed and false if the
-// value was identical (a true no-op).
+// value was identical (a true no-op). A default entry of a leaf-list becomes a
+// given one, which replaces the other defaults (RFC 7950 section 7.7.2).
 func (t *DataTree) SetValue(path, value string) (bool, error) {
 	changed, err := t.raw.SetValue(path, value)
 	return changed, wrap("set value", err)

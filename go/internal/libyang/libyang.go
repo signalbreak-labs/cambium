@@ -69,8 +69,40 @@ static struct lyd_node *cam_replaced(const struct lyd_node *added) {
     return NULL;
 }
 
+// Give the annotations of an opaque leaf to the node that replaces it. A valid
+// node can have only valid ones.
+static LY_ERR cam_keep_annotations(struct lyd_node *added) {
+    struct lyd_node *node = cam_replaced(added);
+    while (node && node->schema) node = node->next;
+    if (!node || (added->schema && added->schema->nodetype != LYS_LEAF)) return LY_SUCCESS;
+    struct lyd_node_opaq *old = (struct lyd_node_opaq *)node;
+    if (!added->schema) {
+        ((struct lyd_node_opaq *)added)->attr = old->attr;
+        for (struct lyd_attr *attr = old->attr; attr; attr = attr->next) attr->parent = (struct lyd_node_opaq *)added;
+        old->attr = NULL;
+    }
+    for (struct lyd_attr *attr = old->attr; attr; attr = attr->next) {
+        LY_ERR rc = lyd_new_meta2(LYD_CTX(added), added, 0, attr, NULL);
+        if (rc) return rc;
+    }
+    return LY_SUCCESS;
+}
+
+// Of the engine: mark a node as new in its tree.
+void cam_mark_new(struct lyd_node *node);
+
+// Mark the nodes that come from another tree. Validation has not accepted them in
+// the tree that they are in now, or not without the rest of the data.
+static void cam_mark_tree(struct lyd_node *tree) {
+    struct lyd_node *node;
+    LYD_TREE_DFS_BEGIN(tree, node) {
+        cam_mark_new(node);
+        LYD_TREE_DFS_END(tree, node);
+    }
+}
+
 // Validation compares only new entries with the others. An entry with another key
-// is one, and so is an entry of another tree.
+// is one.
 static void cam_check_entry(struct lyd_node *node) {
     if (lysc_is_key(node->schema)) node = lyd_parent(node);
     if (node && !(node->flags & LYD_DEFAULT)) node->flags |= LYD_NEW;
@@ -593,13 +625,25 @@ func (t *RawDataTree) NewPath(path string, value *string, options uint32) error 
 	} else {
 		t.tree = C.lyd_first_sibling(t.tree)
 	}
-	for old := C.cam_replaced(newNode); old != nil; old = C.cam_replaced(newNode) {
-		t.reanchorBeforeDetach(old)
-		C.lyd_free_tree(old)
+	if rc := C.cam_keep_annotations(newNode); rc != C.LY_SUCCESS {
+		err := lyError(t.ctx, "new path", int(rc))
+		t.reanchorBeforeDetach(newNode)
+		C.lyd_free_tree(newNode)
+		t.incrementGen()
+		return err
 	}
+	t.removeReplaced(newNode)
 
 	t.incrementGen()
 	return nil
+}
+
+// removeReplaced removes the nodes that a new one replaces.
+func (t *RawDataTree) removeReplaced(added *C.struct_lyd_node) {
+	for old := C.cam_replaced(added); old != nil; old = C.cam_replaced(added) {
+		t.reanchorBeforeDetach(old)
+		C.lyd_free_tree(old)
+	}
 }
 
 // SetValue changes the value of an existing leaf or leaf-list.
@@ -627,6 +671,9 @@ func (t *RawDataTree) SetValue(path, value string) (bool, error) {
 	switch rc {
 	case C.LY_SUCCESS, C.LY_EEXIST:
 		C.cam_check_entry(node)
+		if node.schema.nodetype == C.LYS_LEAFLIST {
+			t.removeReplaced(node)
+		}
 		// LY_EEXIST means same value but default flag cleared: a real state change.
 		// An entry with a new key or value can move, also the first one of the tree.
 		t.changed()
@@ -709,6 +756,7 @@ func (t *RawDataTree) UnlinkPath(path string) (*RawDataTree, error) {
 		return nil, lyError(t.ctx, "unlink path", int(rc))
 	}
 	t.incrementGen()
+	C.cam_mark_tree(node)
 	// The detached node becomes a fresh tree with exactly one owner/finalizer.
 	detached := newRawDataTree(node, t.owner, t.ctx)
 	return detached, nil
@@ -1712,8 +1760,8 @@ func nodeValueStrDirect(node *C.struct_lyd_node) (string, bool) {
 type RawUserOrderedList struct {
 	owner *RawDataTree
 	// Any entry of the list. A handle is only valid until another change of the
-	// tree, and inserts and moves free no nodes. The siblings are found from
-	// here, because a list at the top level has no parent.
+	// tree. The siblings are found from here, because a list at the top level has
+	// no parent.
 	entry *C.struct_lyd_node
 }
 
@@ -1747,13 +1795,23 @@ func (l *RawUserOrderedList) take(entry *RawDataTree) (*C.struct_lyd_node, error
 		return nil, errors.New("entry is not one entry of this list")
 	}
 	node := entries[0]
-	C.cam_check_entry(node)
+	C.cam_mark_tree(node)
 	entry.intoRaw()
 	if rest := node.prev; rest != node {
 		C.lyd_unlink_tree(node)
 		C.lyd_free_siblings(rest)
 	}
 	return node, nil
+}
+
+// added completes an insert. A given entry replaces the defaults of its leaf-list
+// (RFC 7950 section 7.7.2).
+func (l *RawUserOrderedList) added(node *C.struct_lyd_node) {
+	if node.flags&C.LYD_DEFAULT == 0 {
+		l.entry = node
+		l.owner.removeReplaced(node)
+	}
+	l.owner.changed()
 }
 
 // InsertFirst inserts entry as the first sibling.
@@ -1777,7 +1835,7 @@ func (l *RawUserOrderedList) InsertLast(entry *RawDataTree) error {
 		C.lyd_free_tree(node)
 		return fmt.Errorf("lyd_insert_sibling failed: rc=%d", int(rc))
 	}
-	l.owner.changed()
+	l.added(node)
 	return nil
 }
 
@@ -1808,7 +1866,7 @@ func (l *RawUserOrderedList) InsertAfter(index int, entry *RawDataTree) error {
 		C.lyd_free_tree(node)
 		return fmt.Errorf("lyd_insert_after failed: rc=%d", int(rc))
 	}
-	l.owner.changed()
+	l.added(node)
 	return nil
 }
 
@@ -1873,6 +1931,6 @@ func insertBeforeNode(l *RawUserOrderedList, sibling *C.struct_lyd_node, entry *
 		C.lyd_free_tree(node)
 		return fmt.Errorf("lyd_insert_before failed: rc=%d", int(rc))
 	}
-	l.owner.changed()
+	l.added(node)
 	return nil
 }

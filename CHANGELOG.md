@@ -419,6 +419,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   defaults as on new data. It kept defaults that were not in use any more: those
   of a leaf-list with a given entry, of a case that is not selected, and with a
   condition that is not true any more (RFC 7950 sections 7.6.1, 7.7.2 and 7.9.3).
+  It adds no defaults below a node with a false condition, and with `NoState` it
+  adds the defaults of a case that is selected beside a state default.
   It adds no default beside an opaque node with an invalid value for the same
   node, which JSON printed as two members with one name.
 - `Validate` uses the same rules before it checks the data. It kept the other
@@ -430,14 +432,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and 8.3.1). It removed the data and returned no error. It also finds an entry
   with the same key or value as another one after an insert into a
   `UserOrderedList` or a `SetValue` of a key, if the data was valid before.
+- Data from another tree is new for `Validate`, also if it was valid there. So a
+  false condition of a node from `Merge`, `UnlinkPath`, `Slice` or an insert into a
+  `UserOrderedList` is an error (RFC 7950 section 8.3.1), and so is one of a node
+  that got another value. `Validate` removed these nodes and returned no error.
 - For `Validate`, an empty container without a `presence` statement is no data of
   its case (RFC 7950 section 7.5.1). It returned an error if another case had data,
   or removed this data if it was there first.
 - An empty container with an annotation does not select its case, so
   `AddDefaults` adds the default case (RFC 7950 section 7.5.1). The container
   stays, but has no defaults if its case or its condition does not permit them.
+  `Validate` keeps it too, and returns an error if new data of this kind are beside
+  data of another case. It removed both the container and the data.
 - `Merge` keeps the metadata of a node if the tree has only a default for it.
-- `NewPath` for a leaf-list replaces its defaults. With the value of a default it
+- `NewPath`, `SetValue` and an insert into a `UserOrderedList` replace the defaults
+  of a leaf-list at once (RFC 7950 section 7.7.2). `NewPath` with the value of a default it
   returned no error, but the entry was not printed. A position in the path counts
   only given entries, and is an error below a new node if it is not the first one.
   It updated or replaced another entry, or created the first one.
@@ -446,8 +455,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   or leaf-list. For a leaf with a default, the call returned an error, and for a
   leaf-list no error, but it wrote nothing.
 - A leaf has one value, valid or not. `NewPath` returns an error for a leaf that
-  has an opaque node, and replaces it with `Update`. It added a second node, and
-  JSON had the name twice.
+  has an opaque node, and replaces it with `Update`, but keeps the annotations. It
+  added a second node, and JSON had the name twice.
+- JSON output has the module in the names of annotations of an opaque node, as RFC
+  7952 section 5.2.1 requires. It left out a module that is the one of the node.
 - The name of an opaque node tells its case, and the side of its operation if
   only one side has this name.
 - `gnmi.JSONIETFAtomicUpdate` tells apart nodes with the same name from two
