@@ -43,12 +43,6 @@ static struct lyd_node *cam_lyd_parent(struct lyd_node *node) {
 	return node ? (struct lyd_node *)node->parent : NULL;
 }
 
-// cam_lyd_schema_name returns the schema-node name of a data node, used to
-// filter a parent's children down to one list's entries.
-static const char *cam_lyd_schema_name(const struct lyd_node *node) {
-	return (node && node->schema) ? node->schema->name : NULL;
-}
-
 // An opaque node has a name, but no schema node.
 static const char *cam_lyd_name(const struct lyd_node *node) {
 	return LYD_NAME(node);
@@ -797,8 +791,8 @@ func (c *RawContext) finalize() {
 	c.destroyCtx()
 }
 
-// Generation returns the current mutation counter. Public NodeRef snapshots
-// compare against this value to detect stale handles.
+// Generation returns the current mutation counter. UserOrderedList compares
+// against this value to detect a stale handle.
 func (t *RawDataTree) Generation() uint64 {
 	defer pinToOSThread()()
 	if t == nil {
@@ -821,14 +815,6 @@ func (t *RawDataTree) incrementGen() {
 	if t != nil {
 		t.gen++
 	}
-}
-
-// IncrementGen bumps the mutation counter. It is exported so the public
-// DataTree can invalidate NodeRef handles after coarse-grained mutations that
-// re-anchor the root.
-func (t *RawDataTree) IncrementGen() {
-	defer pinToOSThread()()
-	t.incrementGen()
 }
 
 // Duplicate creates a deep, independent copy of the whole sibling chain.
@@ -1015,8 +1001,19 @@ func (n RawNode) check() error {
 	return nil
 }
 
+// checkData also rejects an opaque node. It has no value or children of the
+// schema, and the lists of children and siblings leave it out.
+func (n RawNode) checkData() error {
+	err := n.check()
+	if err == nil && n.node.schema == nil {
+		err = fmt.Errorf("opaque node has no schema: %q", n.path)
+	}
+	return err
+}
+
 // Name returns the name of the node without a prefix.
 func (n RawNode) Name() (string, error) {
+	defer pinToOSThread()()
 	defer runtime.KeepAlive(n.tree)
 	err := n.check()
 	if err != nil {
@@ -1029,7 +1026,7 @@ func (n RawNode) Name() (string, error) {
 func (n RawNode) Children() ([]RawNode, error) {
 	defer pinToOSThread()()
 	defer runtime.KeepAlive(n.tree)
-	err := n.check()
+	err := n.checkData()
 	if err != nil {
 		return nil, err
 	}
@@ -1040,7 +1037,7 @@ func (n RawNode) Children() ([]RawNode, error) {
 func (n RawNode) Siblings() ([]RawNode, error) {
 	defer pinToOSThread()()
 	defer runtime.KeepAlive(n.tree)
-	err := n.check()
+	err := n.checkData()
 	if err != nil {
 		return nil, err
 	}
@@ -1051,7 +1048,7 @@ func (n RawNode) Siblings() ([]RawNode, error) {
 func (n RawNode) Instances() ([]RawNode, error) {
 	defer pinToOSThread()()
 	defer runtime.KeepAlive(n.tree)
-	err := n.check()
+	err := n.checkData()
 	if err != nil {
 		return nil, err
 	}
@@ -1063,7 +1060,7 @@ func (n RawNode) Instances() ([]RawNode, error) {
 func (n RawNode) ValueStr() (value string, ok bool, err error) {
 	defer pinToOSThread()()
 	defer runtime.KeepAlive(n.tree)
-	err = n.check()
+	err = n.checkData()
 	if err != nil {
 		return "", false, err
 	}
@@ -1073,8 +1070,9 @@ func (n RawNode) ValueStr() (value string, ok bool, err error) {
 
 // IsDefault reports whether the node was created from a default value.
 func (n RawNode) IsDefault() (bool, error) {
+	defer pinToOSThread()()
 	defer runtime.KeepAlive(n.tree)
-	err := n.check()
+	err := n.checkData()
 	if err != nil {
 		return false, err
 	}
@@ -1084,6 +1082,7 @@ func (n RawNode) IsDefault() (bool, error) {
 // SchemaPtr returns the compiled schema pointer of the node. An opaque node has
 // none.
 func (n RawNode) SchemaPtr() (ptr unsafe.Pointer, ok bool, err error) {
+	defer pinToOSThread()()
 	defer runtime.KeepAlive(n.tree)
 	err = n.check()
 	if err != nil {
@@ -1312,10 +1311,9 @@ func (t *RawDataTree) UserOrderedListAt(path string) (*RawUserOrderedList, error
 	if rc != C.LY_SUCCESS || node == nil {
 		return nil, fmt.Errorf("path not found: %q", path)
 	}
-	// Capture the resolved node's schema name so index-based operations address
+	// Capture the resolved node's schema so index-based operations address
 	// only this list's entries, not every sibling under the parent container.
-	name := C.GoString(C.cam_lyd_schema_name(node))
-	return &RawUserOrderedList{owner: t, parent: C.cam_lyd_parent(node), schemaName: name}, nil
+	return &RawUserOrderedList{owner: t, parent: C.cam_lyd_parent(node), schema: node.schema}, nil
 }
 
 // Close frees the tree immediately and cancels the finalizer.
@@ -1652,9 +1650,9 @@ func nodeValueStrDirect(node *C.struct_lyd_node) (string, bool) {
 // It maps 1:1 to libyang's caller-authoritative insert functions. There is no
 // order-agnostic mutator. It keeps its owning RawDataTree alive.
 type RawUserOrderedList struct {
-	owner      *RawDataTree
-	parent     *C.struct_lyd_node
-	schemaName string
+	owner  *RawDataTree
+	parent *C.struct_lyd_node
+	schema *C.struct_lysc_node
 }
 
 // InsertFirst inserts entry as the first sibling.
@@ -1744,13 +1742,14 @@ func (l *RawUserOrderedList) MoveAfter(what, point int) error {
 func (l *RawUserOrderedList) nth(n int) *C.struct_lyd_node {
 	defer runtime.KeepAlive(l.owner)
 	// Index relative to THIS list's entries only. A parent container may hold
-	// other siblings (other lists, leaves), so filter by schema name per the
-	// adapter contract's filtered positional traversal. Without this, an index
+	// other siblings (other lists, also with the same name from another module,
+	// and leaves), so filter by schema node per the adapter contract's filtered
+	// positional traversal. Without this, an index
 	// walks across foreign siblings and inserts/moves relative to the wrong node,
 	// silently corrupting the structural order this project exists to protect.
 	i := 0
 	for child := C.lyd_child(l.parent); child != nil; child = child.next {
-		if C.GoString(C.cam_lyd_schema_name(child)) != l.schemaName {
+		if child.schema != l.schema {
 			continue
 		}
 		if i == n {

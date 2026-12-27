@@ -371,12 +371,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     of the key, such as `1']` for `ge-0/0/1`.
   - `UserOrderedView` has only the entries of its list. It also counted the other
     children of the parent, so its positions did not fit `UserOrderedList`.
-  - `Merge` finds a conflict in an entry that has the same path as another one.
-    It replaced the value.
-  - Handles are stale after a `NewPath`, `AddDefaults`, `Merge` or `DiffApply`
-    that fails, because it can have changed the tree before the error. They stay
-    valid if `NewPath` fails because the node exists. Handles to a tree are also
-    stale after it was inserted into a list.
+  - `UserOrderedList` tells apart two lists with the same name from two modules.
+    A position could mean an entry of the other list.
+  - `Merge` compares a leaf with the one that it would replace. It looked up the
+    path, so it replaced a value without a conflict in an entry that has the same
+    path as another one and in the reply of an RPC, and it reported a conflict
+    for state data without keys in another order.
+  - Handles are stale after a change that fails when it may have started, such as
+    `AddDefaults`, `DiffApply` or `NewPath` with an invalid value. They stay valid
+    after a conflict in `Merge` and if the node of `NewPath` exists. Handles to a
+    tree are also stale after it was inserted into a list.
 - Native schema and diff handles now report user ordering only for lists
   and leaf-lists. An explicit `mandatory false` on a leaf, choice,
   `anydata` or `anyxml` could previously be mistaken for `ordered-by user`.

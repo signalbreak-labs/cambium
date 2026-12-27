@@ -271,7 +271,9 @@ func (v Value) InstanceIdentifier() (string, bool) {
 
 // NodeRef is a borrowed handle to one node in a DataTree. It inherits the
 // tree's single-goroutine/external-synchronization contract, and mutations to
-// the tree invalidate previously borrowed handles, also if they fail.
+// the tree invalidate previously borrowed handles, also mutations that fail
+// after they may have started. A handle to an opaque node only has a name and a
+// path, all other reads fail.
 type NodeRef struct {
 	tree *DataTree
 	raw  libyang.RawNode

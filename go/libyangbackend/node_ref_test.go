@@ -22,6 +22,7 @@ const sameTextModule = `module m {yang-version 1.1; namespace "urn:m"; prefix m;
   leaf-list tag {type union {type uint8; type string;} ordered-by user;}
   leaf last {type string;}
  }
+ container st {config false; list e {leaf a {type string;}} leaf-list d {type string;}}
 }`
 
 func sameTextTree(t *testing.T, ctx *b.Context, doc string) *b.DataTree {
@@ -204,7 +205,8 @@ func TestMergeConflictInEntryWithSamePath(t *testing.T) {
 		{"equal", `{"m:c":{"row":[{"k":1,"v":"a"},{"k":"1","v":"b"}]}}`, `{"m:c":{"row":[{"k":"1","v":"b"}]}}`, false},
 		{"other entry", `{"m:c":{"row":[{"k":1,"v":"a"}]}}`, `{"m:c":{"row":[{"k":"1","v":"b"}]}}`, false},
 		{"over a default", `{"m:c":{"row":[{"k":"1"}]}}`, `{"m:c":{"row":[{"k":"1","d":"y"}]}}`, false},
-		{"moved", `{"m:c":{"row":[{"k":1},{"k":"1"}],"tag":[1,"1"]}}`, `{"m:c":{"row":[{"k":"1"},{"k":1}],"tag":["1",1]}}`, false},
+		{"moved", `{"m:c":{"row":[{"k":1},{"k":"1"}],"tag":["a","b","c"]}}`, `{"m:c":{"row":[{"k":"1"},{"k":1}],"tag":["c","b","a"]}}`, false},
+		{"state data in another order", `{"m:st":{"e":[{"a":"1"},{"a":"2"}],"d":["1","2"]}}`, `{"m:st":{"e":[{"a":"2"},{"a":"1"}],"d":["2","1"]}}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tree := sameTextTree(t, ctx, tc.base)
@@ -217,16 +219,43 @@ func TestMergeConflictInEntryWithSamePath(t *testing.T) {
 	}
 }
 
+func TestMergeConflictInReply(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m; rpc r {output {leaf a {type string;}}}}`)
+	reply := func(value string) *b.DataTree {
+		tree, err := ctx.ParseOp(b.FormatJSONIETF, b.OpTypeReply, []byte(`{"m:r":{"a":"`+value+`"}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tree.Close)
+		return tree
+	}
+	if err := reply("1").Merge(reply("1"), b.MergeOpts{}); err != nil {
+		t.Error(err)
+	}
+	if err := reply("1").Merge(reply("2"), b.MergeOpts{}); err == nil {
+		t.Error("got no conflict")
+	}
+}
+
 // A handle refers to a node, so it must not outlive a change that can free the node.
 func TestNodeRefStaleAfterFailedChange(t *testing.T) {
 	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
  container c {leaf a {type uint8;} leaf b {type uint8;}
-  list row {key k; ordered-by user; leaf k {type string;} leaf v {type uint8;}} leaf need {when "../a = 1"; type leafref {path "/m:none";}}}
- leaf none {type uint8;}
+  list row {key k; ordered-by user; leaf k {type string;} leaf v {type uint8;}}
+  leaf q {type uint8; default 3;} leaf x {when "count('text') = 1"; type uint8; default 1;}}
 }`)
 	const doc = `{"m:c":{"a":2,"b":2,"row":[{"k":"x","v":1},{"k":"y","v":2}]}}`
+	// the condition of x is an error, so nothing here can be validated
+	parse := func(doc string) *b.DataTree {
+		tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tree.Close)
+		return tree
+	}
 	diffFor := func(from, to string) *b.DataDiff {
-		diff, err := sameTextTree(t, ctx, from).Diff(sameTextTree(t, ctx, to), b.DiffOpts{})
+		diff, err := parse(from).Diff(parse(to), b.DiffOpts{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -242,6 +271,10 @@ func TestNodeRefStaleAfterFailedChange(t *testing.T) {
 		{"diff", func(tree *b.DataTree) error {
 			// it deletes the leaf a before it misses the entry z
 			return tree.DiffApply(diffFor(`{"m:c":{"a":2,"b":2,"row":[{"k":"z","v":1}]}}`, `{"m:c":{"b":2}}`))
+		}, true},
+		{"add defaults", func(tree *b.DataTree) error {
+			// it adds q before the condition of x fails
+			return tree.AddDefaults(b.ImplicitOpts{})
 		}, true},
 		{"new path, bad value", func(tree *b.DataTree) error {
 			_, err := tree.NewPath("/m:c/row[k='n']/v", str("bad"), b.NewPathOpts{})
@@ -262,7 +295,7 @@ func TestNodeRefStaleAfterFailedChange(t *testing.T) {
 		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tree := sameTextTree(t, ctx, doc)
+			tree := parse(doc)
 			nodes := selectNodes(t, tree, "//*")
 			err := tc.change(tree)
 			if err == nil {
@@ -308,5 +341,87 @@ func TestNodeRefStaleAfterInsert(t *testing.T) {
 	assertStale(t, before[0])
 	if got := nodeValues(t, selectNodes(t, tree, "//m:k")); !slices.Equal(got, []string{"n", "a", "b"}) {
 		t.Errorf("got %q", got)
+	}
+}
+
+// Two modules can add lists with the same name to one container.
+func TestUserOrderedListOfOneModule(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ container c {list row {key k; ordered-by user; leaf k {type string;}}}
+}`, "n", `module n {yang-version 1.1; namespace "urn:n"; prefix n; import m {prefix m;}
+ augment "/m:c" {list row {key k; ordered-by user; leaf k {type string;}}}
+}`)
+	tree := sameTextTree(t, ctx, `{"m:c":{"row":[{"k":"m1"},{"k":"m2"}],"n:row":[{"k":"n1"},{"k":"n2"},{"k":"n3"}]}}`)
+	view, _, err := selectNodes(t, tree, "//n:row")[0].AsUserOrdered()
+	if err != nil {
+		t.Fatal(err)
+	}
+	from, _, _ := view.FindByKey([][2]string{{"k", "n2"}})
+	list, err := tree.UserOrderedListAt("/m:c/n:row[k='n1']")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := list.MoveBefore(from, 0); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := sameTextTree(t, ctx, `{"m:c":{"n:row":[{"k":"n0"}]}}`).UnlinkPath("/m:c/n:row[k='n0']")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := list.InsertFirst(entry); err != nil {
+		t.Fatal(err)
+	}
+	if got := nodeValues(t, selectNodes(t, tree, "//m:k")); !slices.Equal(got, []string{"m1", "m2"}) {
+		t.Errorf("list of m: got %q", got)
+	}
+	if got := nodeValues(t, selectNodes(t, tree, "//n:k")); !slices.Equal(got, []string{"n0", "n2", "n1", "n3"}) {
+		t.Errorf("list of n: got %q", got)
+	}
+}
+
+// An opaque node has no value or children of the schema, so reads have to fail.
+func TestNodeRefToOpaqueNode(t *testing.T) {
+	ctx := constraintContext(t, "m", sameTextModule)
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Opaque: true, ParseOnly: true},
+		[]byte(`{"m:c":{"first":"f","row":[{"v":"no key"}]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	nodes := selectNodes(t, tree, "//m:row")
+	if len(nodes) != 1 {
+		t.Fatalf("got %d nodes", len(nodes))
+	}
+	node := nodes[0]
+	if name, err := node.Name(); err != nil || name != "row" {
+		t.Errorf("Name: got %q, %v", name, err)
+	}
+	for name, read := range map[string]func() error{
+		"ValueStr":  func() error { _, _, err := node.ValueStr(); return err },
+		"Value":     func() error { _, _, err := node.Value(); return err },
+		"IsDefault": func() error { _, err := node.IsDefault(); return err },
+		"Schema":    func() error { _, err := node.Schema(); return err },
+		"Children":  func() error { _, err := node.Children(); return err },
+		"Siblings":  func() error { _, err := node.Siblings(); return err },
+	} {
+		if read() == nil {
+			t.Errorf("%s: got no error", name)
+		}
+	}
+}
+
+func TestDiffEditsAreComparable(t *testing.T) {
+	ctx := constraintContext(t, "m", sameTextModule)
+	var edits []b.DiffEdit
+	for _, old := range []string{"a", "b"} {
+		diff, err := sameTextTree(t, ctx, `{"m:c":{"first":"`+old+`"}}`).Diff(sameTextTree(t, ctx, `{"m:c":{"first":"new"}}`), b.DiffOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(diff.Close)
+		edits = append(edits, diff.Edits()...)
+	}
+	if len(edits) != 2 || edits[0] != edits[1] {
+		t.Errorf("got different edits: %+v", edits)
 	}
 }
