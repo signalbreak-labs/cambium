@@ -71,24 +71,6 @@ static const struct lysc_type *cam_value_type(const struct lyd_node *node) {
 	return value->realtype;
 }
 
-// Paths do not tell the input of an operation from its output. The nodes of a
-// reply are only found as output.
-static LY_ERR cam_find_path(const struct lyd_node *tree, const char *path, struct lyd_node **match) {
-	LY_ERR rc = lyd_find_path(tree, path, 0, match);
-	if (!rc || (rc == LY_ENOTFOUND) || ((rc == LY_EINCOMPLETE) && !((*match)->schema->nodetype & (LYS_RPC | LYS_ACTION)))) {
-		return rc;
-	}
-	struct lyd_node *output = NULL;
-	LY_ERR output_rc = lyd_find_path(tree, path, 1, &output);
-	if (output_rc && (output_rc != LY_ENOTFOUND) && (output_rc != LY_EINCOMPLETE)) {
-		return rc;
-	}
-	// a later failure must not report that the input has no such node
-	ly_err_clean((struct ly_ctx *)LYD_CTX(tree), NULL);
-	*match = output;
-	return output_rc;
-}
-
 // Canonical metadata name constants. Returned by stable C helpers so the
 // NUL-terminated strings have process lifetime and are safe to pass into
 // libyang metadata lookups.
@@ -1163,33 +1145,6 @@ func (t *RawDataTree) FindNode(path string) (RawNode, bool, error) {
 	return t.rawNode(node, path), true, nil
 }
 
-func (t *RawDataTree) findNode(path string) (*C.struct_lyd_node, bool, error) {
-	defer pinToOSThread()()
-	defer runtime.KeepAlive(t)
-	defer runtime.KeepAlive(t.owner)
-	ctxErr := t.requireContext()
-	if ctxErr != nil {
-		return nil, false, ctxErr
-	}
-	if t.tree == nil {
-		return nil, false, nil
-	}
-	cpath := C.CString(path)
-	defer C.free(unsafe.Pointer(cpath))
-	var node *C.struct_lyd_node
-	rc := C.cam_find_path(t.tree, cpath, &node) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
-	if rc == C.LY_ENOTFOUND || rc == C.LY_EINCOMPLETE {
-		return nil, false, nil
-	}
-	if rc != C.LY_SUCCESS {
-		return nil, false, lyError(t.ctx, "find path", int(rc))
-	}
-	if node == nil {
-		return nil, false, nil
-	}
-	return node, true, nil
-}
-
 // RootNodes returns the top-level sibling chain in declaration order.
 func (t *RawDataTree) RootNodes() ([]RawNode, error) {
 	defer pinToOSThread()()
@@ -1721,28 +1676,35 @@ type RawUserOrderedList struct {
 // take takes the entry out of its tree. It refuses an entry that is not of this
 // list before that, so the entry stays usable. Schema nodes belong to one
 // context, so an entry from another context is refused too. AddDefaults on the
-// entry adds implicit nodes at the top level beside it. They are freed.
+// entry adds implicit nodes at the top level beside it, which can be of the same
+// leaf-list. They are freed.
 func (l *RawUserOrderedList) take(entry *RawDataTree) (*C.struct_lyd_node, error) {
 	err := entry.requireContext()
 	if err != nil {
 		return nil, err
 	}
-	var node, rest *C.struct_lyd_node
+	if entry == l.owner {
+		return nil, errors.New("entry is the tree of this list")
+	}
+	var explicit, implicit []*C.struct_lyd_node
 	for cur := C.lyd_first_sibling(entry.tree); cur != nil; cur = cur.next {
 		switch {
-		case node == nil && cur.schema == l.entry.schema:
-			node = cur
-		case cur.schema != nil && cur.flags&C.LYD_DEFAULT != 0:
-			rest = cur
-		default:
-			return nil, errors.New("entry is not one entry of this list")
+		case cur.schema == nil || cur.flags&C.LYD_DEFAULT == 0:
+			explicit = append(explicit, cur)
+		case cur.schema == l.entry.schema:
+			implicit = append(implicit, cur)
 		}
 	}
-	if node == nil {
+	entries := explicit
+	if len(explicit) == 0 {
+		entries = implicit
+	}
+	if len(entries) != 1 || entries[0].schema != l.entry.schema {
 		return nil, errors.New("entry is not one entry of this list")
 	}
+	node := entries[0]
 	entry.intoRaw()
-	if rest != nil {
+	if rest := node.prev; rest != node {
 		C.lyd_unlink_tree(node)
 		C.lyd_free_siblings(rest)
 	}

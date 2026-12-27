@@ -81,14 +81,93 @@ static LY_ERR cam_slice_copy(const struct lyd_node *siblings, const struct ly_ht
     return LY_SUCCESS;
 }
 
+// Paths do not tell the input of an operation from its output. cam_path_output
+// returns the side a path without a node belongs to, so that the right error is
+// reported: the only side that has such a schema node, or the side of the data.
+static ly_bool cam_path_output(const struct ly_ctx *ctx, const struct lyd_node *tree, const char *path) {
+    uint32_t quiet = 0, *options = ly_temp_log_options(&quiet);
+    ly_bool output = 0;
+    char *names = calloc(1, strlen(path) + 1), *prefix = strdup(path), quote = 0;
+    if (!names || !prefix) goto cleanup;
+
+    // the schema nodes, whatever the predicates
+    size_t len = 0, depth = 0;
+    for (const char *c = path; *c; ++c) {
+        if (quote) {
+            if (*c == quote) quote = 0;
+        } else if (*c == '\'' || *c == '"') {
+            quote = *c;
+        } else if (*c == '[') {
+            ++depth;
+        } else if (*c == ']') {
+            if (depth) --depth;
+        } else if (!depth) {
+            names[len++] = *c;
+        }
+    }
+    ly_bool in_input = lys_find_path(ctx, NULL, names, 0) != NULL;
+    if (in_input != (lys_find_path(ctx, NULL, names, 1) != NULL)) {
+        output = !in_input;
+        goto cleanup;
+    }
+
+    // the operation in the data
+    struct lyd_node *match = NULL;
+    quote = 0;
+    for (char *c = prefix; tree && *c; ++c) {
+        if (quote) {
+            if (*c == quote) quote = 0;
+        } else if (*c == '\'' || *c == '"') {
+            quote = *c;
+        } else if (*c == '/' && c != prefix) {
+            *c = '\0';
+            LY_ERR rc = lyd_find_path(tree, prefix, 0, &match);
+            *c = '/';
+            if (rc) match = NULL;
+            if (rc || (match->schema->nodetype & (LYS_RPC | LYS_ACTION))) break;
+        }
+    }
+    const struct lyd_node *side = NULL;
+    if (match && (match->schema->nodetype & (LYS_RPC | LYS_ACTION))) {
+        // implicit nodes can be of the other side
+        for (const struct lyd_node *child = lyd_child(match); child; child = child->next) {
+            if (child->schema && (!side || !(child->flags & LYD_DEFAULT))) side = child;
+            if (side && !(side->flags & LYD_DEFAULT)) break;
+        }
+    }
+    output = side ? !!(side->schema->flags & LYS_IS_OUTPUT) :
+            !lys_find_path(ctx, NULL, path, 0) && lys_find_path(ctx, NULL, path, 1);
+
+cleanup:
+    free(names);
+    free(prefix);
+    ly_temp_log_options(options);
+    return output;
+}
+
+// Finds a node of the input first, then of the output. Only the last lookup
+// reports errors, because a failed attempt is no error.
+static LY_ERR cam_find_path(const struct lyd_node *tree, const char *path, struct lyd_node **match) {
+    uint32_t quiet = 0, *options = ly_temp_log_options(&quiet);
+    LY_ERR rc = lyd_find_path(tree, path, 0, match);
+    ly_bool done = !rc || (rc == LY_ENOTFOUND) || ((rc == LY_EINCOMPLETE) &&
+            !((*match)->schema->nodetype & (LYS_RPC | LYS_ACTION)) && !((*match)->schema->flags & LYS_IS_INPUT));
+    if (!done) {
+        rc = lyd_find_path(tree, path, 1, match);
+        done = !rc;
+    }
+    ly_temp_log_options(options);
+    return done ? rc : lyd_find_path(tree, path, cam_path_output(LYD_CTX(tree), tree, path), match);
+}
+
 struct cam_slice_steps {
     size_t count;
     size_t predicated;
 };
 
-static LY_ERR cam_slice_find(const struct ly_ctx *ctx, const struct lyd_node *anchor,
+static LY_ERR cam_slice_find_side(const struct ly_ctx *ctx, const struct lyd_node *anchor,
         const char *path, struct cam_slice_steps steps, ly_bool output, struct lyd_node **match,
-        const char **problem) {
+        ly_bool *operation, const char **problem) {
     // Validate against schema even when there are no data. lys_find_path checks
     // key types and arity, but also accepts lists with NO predicates.
     const struct lysc_node *schema = lys_find_path(ctx, NULL, path, output);
@@ -103,6 +182,7 @@ static LY_ERR cam_slice_find(const struct ly_ctx *ctx, const struct lyd_node *an
     for (; schema; schema = lysc_data_parent(schema)) {
         ++depth;
         if (schema->nodetype & (LYS_LIST | LYS_LEAFLIST)) ++required;
+        if (schema->nodetype & (LYS_RPC | LYS_ACTION)) *operation = 1;
     }
     if (depth != steps.count) {
         *problem = "path must not descend into anydata or anyxml";
@@ -121,6 +201,22 @@ static LY_ERR cam_slice_find(const struct ly_ctx *ctx, const struct lyd_node *an
     return rc;
 }
 
+static LY_ERR cam_slice_find(const struct ly_ctx *ctx, const struct lyd_node *anchor,
+        const char *path, struct cam_slice_steps steps, struct lyd_node **match, const char **problem) {
+    const char *ignored;
+    ly_bool operation = 0;
+    uint32_t quiet = 0, *options = ly_temp_log_options(&quiet);
+    LY_ERR rc = cam_slice_find_side(ctx, anchor, path, steps, 0, match, &operation, &ignored);
+    ly_bool done = !rc && (*match || !operation);
+    if (!done) {
+        rc = cam_slice_find_side(ctx, anchor, path, steps, 1, match, &operation, &ignored);
+        done = !rc && *match;
+    }
+    ly_temp_log_options(options);
+    if (done) return LY_SUCCESS;
+    return cam_slice_find_side(ctx, anchor, path, steps, cam_path_output(ctx, anchor, path), match, &operation, problem);
+}
+
 static LY_ERR cam_slice(const struct ly_ctx *ctx, const struct lyd_node *tree,
         const char *paths, const struct cam_slice_steps *steps, size_t count, ly_bool all,
         size_t *index, const char **problem, struct lyd_node **out) {
@@ -135,16 +231,7 @@ static LY_ERR cam_slice(const struct ly_ctx *ctx, const struct lyd_node *tree,
     for (*index = 0; *index < count; ++*index, path += strlen(path) + 1) {
         if (!strcmp(path, "/")) continue;
         struct lyd_node *match = NULL;
-        rc = cam_slice_find(ctx, anchor, path, steps[*index], 0, &match, problem);
-        if (!match) {
-            // The path does not tell the input of an operation from its output.
-            const char *output_problem = NULL;
-            if (!cam_slice_find(ctx, anchor, path, steps[*index], 1, &match, &output_problem) && rc) {
-                ly_err_clean((struct ly_ctx *)ctx, NULL);
-                *problem = NULL;
-                rc = LY_SUCCESS;
-            }
-        }
+        rc = cam_slice_find(ctx, anchor, path, steps[*index], &match, problem);
         if (rc) break;
         if (!all && match) {
             rc = cam_slice_mark_path(marks, match);
@@ -196,6 +283,33 @@ func slicePathSteps(path string) (C.struct_cam_slice_steps, error) {
 		rest = rest[len(step):]
 	}
 	return steps, nil
+}
+
+func (t *RawDataTree) findNode(path string) (*C.struct_lyd_node, bool, error) {
+	defer pinToOSThread()()
+	defer runtime.KeepAlive(t)
+	defer runtime.KeepAlive(t.owner)
+	ctxErr := t.requireContext()
+	if ctxErr != nil {
+		return nil, false, ctxErr
+	}
+	if t.tree == nil {
+		return nil, false, nil
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+	var node *C.struct_lyd_node
+	rc := C.cam_find_path(t.tree, cpath, &node) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+	if rc == C.LY_ENOTFOUND || rc == C.LY_EINCOMPLETE {
+		return nil, false, nil
+	}
+	if rc != C.LY_SUCCESS {
+		return nil, false, lyError(t.ctx, "find path", int(rc))
+	}
+	if node == nil {
+		return nil, false, nil
+	}
+	return node, true, nil
 }
 
 // Slice copies selected instance subtrees with their ancestor nodes and keys.

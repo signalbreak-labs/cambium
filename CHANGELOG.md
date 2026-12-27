@@ -396,10 +396,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `UserOrderedList` works for a list at the top level and directly in `anydata`.
   All its functions failed there, and the inserts lost the entry. An entry that
   got defaults from `AddDefaults` can be inserted. `InsertLast` moved the
-  defaults of the top level beside it into the list's parent.
+  defaults of the top level beside it into the list's parent. An insert of the
+  tree of the list into itself is refused and leaves the tree as it is.
 - `Get`, `TryGet`, `Exists`, `SetValue`, `RemovePath`, `UnlinkPath`,
   `UserOrderedListAt` and `Slice` find the nodes in the output of an RPC or
-  action. They looked only for nodes of the input.
+  action. They looked only for nodes of the input. If no node has the path, it
+  must be valid for the side of the operation that the tree has. If only the
+  other side has such a schema node, the node is missing and the path is valid.
 - `gnmi.JSONIETFAtomicUpdate` tells apart nodes with the same name from two
   modules. For `/m:c/n:tag` it returned the value of `/m:c/m:tag`.
 - Native schema and diff handles now report user ordering only for lists

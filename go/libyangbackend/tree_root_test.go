@@ -6,6 +6,8 @@
 package libyangbackend_test
 
 import (
+	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -22,6 +24,7 @@ const rootModule = `module a {yang-version 1.1; namespace "urn:a"; prefix a;
  list row {key k; ordered-by user; leaf k {type string;} leaf v {type string; default "x";}}
  leaf-list tag {type string; ordered-by user;}
  leaf last {type string;}
+ leaf-list lst {type string; ordered-by user; default x; default y;}
  container c {
   presence "c";
   anydata any;
@@ -147,12 +150,13 @@ func TestUserOrderedListWithoutContainer(t *testing.T) {
 // before the entry or after it.
 func TestInsertEntryWithDefaults(t *testing.T) {
 	ctx := constraintContext(t, "a", rootModule)
-	for name, insert := range map[string]func(*b.UserOrderedList, *b.DataTree) error{
+	inserts := map[string]func(*b.UserOrderedList, *b.DataTree) error{
 		"first":  func(l *b.UserOrderedList, e *b.DataTree) error { return l.InsertFirst(e) },
 		"last":   func(l *b.UserOrderedList, e *b.DataTree) error { return l.InsertLast(e) },
 		"before": func(l *b.UserOrderedList, e *b.DataTree) error { return l.InsertBefore(0, e) },
 		"after":  func(l *b.UserOrderedList, e *b.DataTree) error { return l.InsertAfter(0, e) },
-	} {
+	}
+	for name, insert := range inserts {
 		for _, list := range []struct{ parent, before, after string }{
 			{"/a:c/", `{"a:c":{"row":[`, `],"last":"l"}}`},
 			{"/", `{"a:row":[`, `],"a:last":"l"}`},
@@ -189,6 +193,52 @@ func TestInsertEntryWithDefaults(t *testing.T) {
 			})
 		}
 	}
+	t.Run("own tree", func(t *testing.T) {
+		for name, insert := range inserts {
+			tree := rootTree(t, ctx, `{"a:row":[{"k":"a"}]}`)
+			list, err := tree.UserOrderedListAt("/a:row[k='a']")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := insert(list, tree); err == nil {
+				t.Errorf("%s: no error", name)
+			}
+			if got := rootJSON(t, tree); got != `{"a:row":[{"k":"a"}]}` {
+				t.Errorf("%s: got %s", name, got)
+			}
+		}
+	})
+	t.Run("among defaults of the leaf-list", func(t *testing.T) {
+		value := "new"
+		for name, entry := range map[string]func(*b.DataTree) error{
+			"new":     func(e *b.DataTree) error { _, err := e.NewPath("/a:lst[.='new']", &value, b.NewPathOpts{}); return err },
+			"changed": func(e *b.DataTree) error { _, err := e.SetValue("/a:lst[.='y']", "new"); return err },
+			"none":    func(*b.DataTree) error { return nil },
+		} {
+			tree, source := rootTree(t, ctx, `{"a:lst":["a"]}`), ctx.NewData()
+			t.Cleanup(source.Close)
+			list, err := tree.UserOrderedListAt("/a:lst[.='a']")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := source.AddDefaults(b.ImplicitOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := entry(source); err != nil {
+				t.Fatal(err)
+			}
+			want := `{"a:lst":["a","new"]}`
+			if name == "none" {
+				want = `{"a:lst":["a"]}`
+			}
+			if err := list.InsertLast(source); (err == nil) != (name != "none") {
+				t.Errorf("%s: %v", name, err)
+			}
+			if got := rootJSON(t, tree); got != want {
+				t.Errorf("%s: got %s, want %s", name, got, want)
+			}
+		}
+	})
 	t.Run("other data", func(t *testing.T) {
 		tree := rootTree(t, ctx, `{"a:row":[{"k":"a"}]}`)
 		list, err := tree.UserOrderedListAt("/a:row[k='a']")
@@ -351,6 +401,165 @@ func TestPathsInOutput(t *testing.T) {
 	}
 	if got := nodeValues(t, selectNodes(t, reply, "//a:k")); !slices.Equal(got, []string{"b", "a"}) {
 		t.Errorf("got %q", got)
+	}
+}
+
+// If both sides of an operation have a node with the path, the data decide.
+func TestPathsInBothSides(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ leaf other {type string;}
+ rpc r {
+  input {
+   leaf in {type string;}
+   container args {leaf x {type string;}}
+   container box {leaf note {type string;} leaf x {type string;}}
+   list item {key k; leaf k {type uint8;}}
+   list entry {key k; leaf k {type uint8;}}
+   list num {key k; leaf k {type string;}}
+  }
+  output {
+   leaf out {type string;}
+   list only {key k; leaf k {type string;}}
+   container res {leaf x {type string;}}
+   container box {leaf x {type uint8;}}
+   list item {key k; leaf k {type string;}}
+   container entry {leaf k {type string;}}
+   list num {key k; leaf k {type uint8;}}
+  }
+ }
+ list l {
+  key id; leaf id {type string;}
+  action r {
+   input {list item {key k; leaf k {type uint8;}}}
+   output {list item {key k; leaf k {type string;}}}
+  }
+ }
+}`)
+	parse := func(op b.OpType, doc string) *b.DataTree {
+		tree, err := ctx.ParseOp(b.FormatJSONIETF, op, []byte(doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tree.Close)
+		return tree
+	}
+	request := parse(b.OpTypeRPC, `{"a:r":{"in":"i","args":{"x":"a"},"item":[{"k":1}],"entry":[{"k":1}]}}`)
+	reply := parse(b.OpTypeReply, `{"a:r":{"out":"o","res":{"x":"r"},"item":[{"k":"a"}],"entry":{"k":"e"},"num":[{"k":1}]}}`)
+	unknown := rootTree(t, ctx, `{"a:other":"o"}`)
+	both := parse(b.OpTypeReply, `{"a:r":{"box":{"x":5}}}`)
+	if err := both.AddDefaults(b.ImplicitOpts{}); err != nil { // adds the box of the input
+		t.Fatal(err)
+	}
+	action := parse(b.OpTypeRPC, `{"a:l":[{"id":"a/r[]","r":{"item":[{"k":1}]}}]}`)
+	filled, value := ctx.NewData(), "5"
+	t.Cleanup(filled.Close)
+	if _, err := filled.NewPath("/a:r/box/note", &value, b.NewPathOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := filled.NewPath("/a:r/box/x", &value, b.NewPathOpts{Output: true}); err != nil {
+		t.Fatal(err)
+	}
+	mostly := ctx.NewData()
+	t.Cleanup(mostly.Close)
+	if _, err := mostly.NewPath("/a:r/box/x", &value, b.NewPathOpts{Output: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mostly.NewPath("/a:r/in", &value, b.NewPathOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		tree  *b.DataTree
+		path  string
+		value string // of the node, if it exists
+		err   string // of Get
+		slice string // or an error
+	}{
+		{"request", request, "/a:r/in", "i", "", `{"a:r":{"in":"i"}}`},
+		{"request, only in output", request, "/a:r/out", "", "path not found", `{}`},
+		{"request, list only in output", request, "/a:r/only[k='a']", "", "path not found", `{}`},
+		{"request, no such node", request, "/a:r/args/none", "", `"none"`, `"none"`},
+		{"request, invalid key", request, "/a:r/item[k='bad']", "", "bad", "bad"},
+		{"request, other key", request, "/a:r/item[k='2']", "", "path not found", `{}`},
+		{"request, no key", request, "/a:r/entry/k", "", "", "requires an instance predicate"},
+		{"reply", reply, "/a:r/res/x", "r", "", `{"a:r":{"res":{"x":"r"}}}`},
+		{"reply, only in input", reply, "/a:r/in", "", "path not found", `{}`},
+		{"reply, no such node", reply, "/a:r/res/none", "", `"none"`, `"none"`},
+		{"reply, same name", reply, "/a:r/item[k='a']/k", "a", "", `{"a:r":{"item":[{"k":"a"}]}}`},
+		{"reply, other key", reply, "/a:r/item[k='b']", "", "path not found", `{}`},
+		{"reply, invalid key", reply, "/a:r/num[k='bad']", "", "bad", "bad"},
+		{"no operation, key of the input", unknown, "/a:r/num[k='bad']", "", "path not found", `{}`},
+		{"no operation, key of the output", unknown, "/a:r/item[k='bad']", "", "path not found", `{}`},
+		{"no operation, invalid key", unknown, "/a:r/entry[k='bad']", "", "bad", "bad"},
+		{"reply, container", reply, "/a:r/entry/k", "e", "", `{"a:r":{"entry":{"k":"e"}}}`},
+		{"both", both, "/a:r/box/x", "5", "", `{"a:r":{"box":{"x":5}}}`},
+		{"both, missing", both, "/a:r/box/note", "", "path not found", `{}`},
+		{"both, invalid key", both, "/a:r/num[k='bad']", "", "bad", "bad"},
+		{"both filled, input", filled, "/a:r/box/note", "5", "", `{"a:r":{"box":{"note":"5"}}}`},
+		{"both filled, output", filled, "/a:r/box/x", "5", "", `{"a:r":{"box":{"x":5}}}`},
+		{"other side filled", mostly, "/a:r/box/x", "5", "", `{"a:r":{"box":{"x":5}}}`},
+		{"action", action, "/a:l[id='a/r[]']/r/item[k='1']/k", "1", "", `{"a:l":[{"id":"a/r[]","r":{"item":[{"k":1}]}}]}`},
+		{"action, invalid key", action, "/a:l[id='a/r[]']/r/item[k='bad']", "", "bad", "bad"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node, err := tc.tree.Get(tc.path)
+			if (err != nil) != (tc.value == "") && tc.name != "request, no key" || err != nil && !strings.Contains(err.Error(), tc.err) {
+				t.Errorf("Get: got %v, want %q", err, tc.err)
+			}
+			if err == nil {
+				if value, _, _ := node.ValueStr(); value != tc.value {
+					t.Errorf("Get: got %q, want %q", value, tc.value)
+				}
+			}
+			part, err := tc.tree.Slice([]string{tc.path})
+			if err != nil {
+				if !strings.Contains(err.Error(), tc.slice) {
+					t.Errorf("Slice: got %v, want %s", err, tc.slice)
+				}
+				return
+			}
+			defer part.Close()
+			if got := rootJSON(t, part); got != tc.slice {
+				t.Errorf("Slice: got %s, want %s", got, tc.slice)
+			}
+		})
+	}
+}
+
+// The engine writes its errors to the standard error output.
+func TestSuccessfulLookupIsQuiet(t *testing.T) {
+	const child = "CAMBIUM_TEST_QUIET_LOOKUP"
+	if os.Getenv(child) == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), child+"=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil || strings.Contains(string(out), "libyang[") {
+			t.Errorf("got %v and the output:\n%s", err, out)
+		}
+		return
+	}
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ rpc r {input {leaf in {type string;} leaf x {type string;}} output {leaf out {type string;} leaf x {type string;}}}
+}`)
+	for _, op := range []b.OpType{b.OpTypeRPC, b.OpTypeReply} {
+		tree, err := ctx.ParseOp(b.FormatJSONIETF, op, []byte(`{"a:r":{"x":"x"}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tree.Close)
+		if _, err := tree.Get("/a:r/x"); err != nil {
+			t.Error(err)
+		}
+		for _, path := range []string{"/a:r/in", "/a:r/out"} {
+			if tree.Exists(path) {
+				t.Errorf("%s exists", path)
+			}
+			part, err := tree.Slice([]string{path, "/a:r/x"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(part.Close)
+		}
 	}
 }
 
