@@ -122,8 +122,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     is an error.
   - An `instance-identifier` in XML output has different prefixes for two modules
     that have the same one, and keeps those of the document if a module is not known.
-    It declares another prefix if a string in one of its keys, such as `m:up`,
-    would be read as an identity.
   - An identity with an empty prefix, such as `:up`, is not a valid value.
   - JSON strings that differ only in escapes, such as `"x"` and `"\u0078"`, are
     duplicates, for all characters.
