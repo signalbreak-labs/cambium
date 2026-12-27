@@ -207,9 +207,9 @@ on the device. Verify those patterns separately.
   two leaves with a default that each exist `when` the other one does. A condition such as
   `"../on or ../b"` does not need to know about `b` if the data has `on`. A leaf that is not
   decided yet can count as one that a predicate selects, even if it could never do so. So
-  `"count(../*[x or y]) = 1"` needs to know about all the leaves beside it. A predicate that
-  is only a relative path of child names, such as `[x]`, never selects a leaf, so
-  `"count(../*[x]) = 1"` does not.
+  `"count(../*[x or y]) = 1"` needs to know about all the leaves beside it that it can see. A
+  predicate that is only a relative path of child names, such as `[x]`, never selects a leaf,
+  so `"count(../*[x]) = 1"` does not.
 
   `Validate` does not add defaults, so data that was valid before can violate a
   constraint with them, for example a leaf with `when "not(../a)"` if `a` has a default.
@@ -356,10 +356,11 @@ would change the order of an `ordered-by system` list or leaf-list, the output h
 of these that does not. In a path, there is one choice for each of the first six keys and one
 for all others, and in XML all names of a module have the same prefix.
 
-A string in the key of a path has no such choice. If the key has a union with an identity
-before the string, and the string begins with a prefix that the XML output declares for the
-path, such as `q:up` for a module with the prefix `q`, it is the identity `up` when the
-output is read again. The path then names another entry, or none.
+A string in the key of a path has no such choice. If the key has a union with an identityref
+before the string, and the XML output declares a prefix for the path with which the string
+names an identity of that type, it is this identity when the output is read again. An example
+is `q:up`, if the module with the prefix `q` has such an identity `up`. The path then names
+another entry, or none.
 
 Paths with the same predicates in another order, such as `[a='1'][b='2']` and
 `[b='2'][a='1']`, are different values, like in libyang.
