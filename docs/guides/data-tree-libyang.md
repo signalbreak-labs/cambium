@@ -559,6 +559,10 @@ if !diff.IsEmpty() {
 }
 ```
 
+`Diff` compares the values as the trees have them now. Validation can give a
+value in a union another text, such as `1.5` for `1.50`, so validate both trees
+first.
+
 `DiffOpts` has a `Defaults` field (include default nodes in the diff). A
 `*DataDiff` reports `IsEmpty`, `IsOrderedByUser`, and `Edits()` (apply-safe
 document order); each `DiffEdit` exposes `Op()` (`DiffOpCreate`, `DiffOpDelete`,
@@ -567,16 +571,53 @@ document order); each `DiffEdit` exposes `Op()` (`DiffOpCreate`, `DiffOpDelete`,
 without a value and flagged `IsUserOrdered()`. The edits do not say where an
 entry goes. Use `DiffApply` for all of them together, or send the whole list.
 
-When both trees supply different explicit values for the same leaf,
-`Merge` **rejects the change before any mutation** with `CAMBIUM_E0003`
-(`RuleCodeValidate`). An explicit value can replace an implicit default.
-Use the same `errors.As` pattern as for validation.
+In the output of `DataDiff.Serialize`, `yang:key` or `yang:value` names the
+entry before a new or moved one. In a union, this text stands for the value with
+the first member type that accepts it. For another value with this text, such as
+the number `1` beside the string `"1"`, `yang:position` also gives the position
+of the entry, counted from 1. It is there for an empty value too, and it is alone
+if a key has both kinds of quotes, which no predicate can express.
+
+`DiffApply` also accepts another tree than the one the diff was made from. If the
+entry at `yang:position` is not such a value there, `DiffApply` uses the first
+entry that is. If there is none, it returns `CAMBIUM_E0006` (`RuleCodeDataPath`).
+The diff does not name the member type, so with three or more types that accept
+the text, this can be an entry of another type. For a key with both kinds of
+quotes there is only the position, so the diff then needs a tree with the same
+entries before it.
+
+A diff leaves out differences between unknown nodes that `Opaque` kept, unless
+they are in a new or deleted node.
+
+When both trees supply different explicit values for the same leaf, `anydata`
+or `anyxml` node, `Merge` **rejects the change before any mutation** with
+`CAMBIUM_E0003` (`RuleCodeValidate`). Use the same `errors.As` pattern as for
+validation. These values are different:
+
+- In a union, the number `1` and the string `"1"`. XML does not tell them
+  apart, so there the text has the first member type that accepts it. The type
+  can also depend on other nodes, as with a `leafref`, and is then only known
+  after validation. Two values that were written the same do not conflict if they
+  can still have the same type, without validation or in other data.
+- The content of `anydata` and `anyxml`, which `Merge` does not combine. An
+  empty node also differs from one with content. The JSON values `null` and `{}`
+  both give an empty node. The order of members is not significant, nor is that of
+  the entries of a system-ordered list from a loaded module. JSON types count for
+  unknown members, unless one side comes from XML or LYB, which do not have them.
+
+An explicit value can replace an implicit default. Explicit entries of a
+leaf-list replace all of its implicit ones. Implicit nodes of the source do not
+replace explicit data, also not that of another case of a choice.
+
+`Merge` does not check unknown nodes that `Opaque` kept for conflicts. A node of
+the source replaces the first one with the same name in the target. It does not
+combine JSON arrays: merging `["u","v"]` with itself gives `["v","v"]`.
 
 ```go
 if err := dst.Merge(src, cambium.MergeOpts{}); err != nil {
     var ce *cambium.Error
     if errors.As(err, &ce) && ce.RuleCode() == cambium.RuleCodeValidate {
-        // conflicting leaf values; dst is unmodified
+        // conflicting values; dst is unmodified
     }
     return err
 }

@@ -34,7 +34,7 @@ so the frame is restored on every exit from the helper. A checksum on the
 upstream helper body requires review when it changes.
 
 `deferred-when.cmake` also edits more files in that copy. They are the ones for
-which it has a checksum, such as `validation.c`, `xpath.c`, `path.c`,
+which it has a checksum, such as `validation.c`, `xpath.c`, `path.c`, `diff.c`,
 `plugins_types.c` and the plugins for the types `leafref`, `union` and
 `instance-identifier`. It resolves conditions once all selected modules have
 added their defaults, hides the nodes a condition controls while evaluating it,
@@ -47,10 +47,16 @@ sorting nodes or reading metadata, compare metadata by the type of its
 annotation, and reject a value whose annotation has a leafref type, because the
 engine never resolves the target of such a type. They also correct which nodes
 a step selects, how predicates count positions, and the results of number and
-string functions. A checksum on each file stops the build if the source
-changes, so review every edit when moving the pin. The standalone yanglint
-oracle does not have these fixes. It can accept data with a false or
-unresolved `when` that the Go engine rejects, and the reverse.
+string functions. In a diff and a merge, they compare the type of a union value
+and add the position of an entry if its text finds another one. Merging and
+reversing diffs (`lyd_diff_merge_*`, `lyd_diff_reverse_*`) does not know these
+positions and types, and Cambium does not use it: a merged diff can keep an
+outdated position, and a change between the number `1` and the string `"1"`
+fails. Do not call these functions before they are changed too. A checksum on
+each file stops the build if the source changes, so review every edit when
+moving the pin. The standalone yanglint oracle does not have these fixes. It can
+accept data with a false or unresolved `when` that the Go engine rejects, and
+the reverse.
 
 The upstream build probes for XXHash. If found, the static engine uses
 the implementation in `xxhash.h` for the selected algorithm so the Go

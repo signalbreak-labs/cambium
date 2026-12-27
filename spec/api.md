@@ -1495,7 +1495,7 @@ Backend/data-tier fixtures where both sides have a comparable backend.
 - **G · Diff / merge / dup (Backend/data tier).** `diff`/`diff_apply`/`merge`/`duplicate`. `DataDiff` flags
   `is_ordered_by_user` edits and preserves libyang's `yang:insert` metadata so a consumer carries
   user-ordered changes **atomically**, never as N scalar updates (I6). `merge` preserves user-ordered
-  order; a conflicting leaf value is an error. This is instance-data diffing; schema/module diffing
+  order; a conflicting leaf, `anydata` or `anyxml` value is an error. This is instance-data diffing; schema/module diffing
   is part of the Schema-IR tier contract above.
 - **H · Typed-struct codegen.** `generate(ctx, module, opts)` emits typed structs + a per-struct
   field-order manifest (keys-first, declaration order) and a **native** serializer (D-4).

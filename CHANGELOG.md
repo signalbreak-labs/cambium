@@ -362,6 +362,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   first. Rebuild the native archives and relink with `go build -a` for an
   in-place upgrade.
 
+- Native `Diff`, `DiffApply` and `Merge` give the right result in more cases:
+  - They no longer crash if an `anydata` or `anyxml` node is empty in only one
+    of the trees, or if a new container or list entry has an unknown node. The
+    first also affected `NewPath` with `Update`, and `NewPath` now accepts `{}` as
+    the content of such a node.
+  - `Diff` no longer crashes, and `DiffApply` no longer fails, if a leaf-list of
+    state data has given entries beside implicit ones, for example from `NewPath`.
+  - `DiffApply` puts an entry into the right place if several entries have the
+    text of the one before it, such as the number `1` and the string `"1"` in a
+    union, or if that text is empty. It also moves the right one of several equal
+    entries in state data. For an entry that the text does not find, the serialized
+    diff has `yang:position` in addition to `yang:key` or `yang:value`.
+  - `Diff` accepts entries after one that has both kinds of quotes in a key, and
+    has all edits if the first changed entry of a top-level list moves. The lost
+    edits could also hide a conflict from `Merge`.
+  - `Diff` reports a change between the number `1` and the string `"1"`. `Merge`
+    rejects it with `CAMBIUM_E0003`.
+  - `Merge` finds an entry or value that the target already has if only one tree is
+    validated and validation gives a union value its type, for example with a
+    `leafref`, or another text, such as `1.5` for `1.50`. It added a second entry,
+    missed a conflict or reported a false one. This is also so for equal entries
+    and default nodes in state data.
+  - `Merge` of an unknown object into an unknown JSON array, which `Opaque` kept,
+    no longer gives data that serializes to invalid JSON.
+  - `Merge` rejects different content of an `anydata` or `anyxml` node with
+    `CAMBIUM_E0003`. It replaced the content without an error.
+  - Explicit entries of a leaf-list replace its implicit defaults in `Merge`. The
+    next validation removed those with the value of a default. A default case of
+    the source no longer removes the explicit data of another case, and a default
+    entry that moves in a diff with `Defaults` becomes explicit if it is so in the
+    other tree.
 - A native `NodeRef` refers to its node, no longer to the path of the node. Two
   entries of a list have the same path if the key is a union and they have, for
   example, the number `1` and the string `"1"`. `ValueStr`, `Value`, `IsDefault`,

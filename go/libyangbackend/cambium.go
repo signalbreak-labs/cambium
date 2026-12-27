@@ -539,8 +539,9 @@ func (t *DataTree) DiffApply(diff *DataDiff) error {
 }
 
 // Merge merges source into this tree in place.
-// Different explicit values for the same leaf cause CAMBIUM_E0003 before
-// any mutation. An explicit value can replace an implicit default.
+// Different explicit values for the same leaf, anydata or anyxml node cause
+// CAMBIUM_E0003 before any mutation. An explicit value can replace an implicit
+// default, and explicit leaf-list entries replace all implicit ones.
 func (t *DataTree) Merge(source *DataTree, opts MergeOpts) error {
 	if t.owner != source.owner {
 		return &Error{
@@ -563,8 +564,8 @@ func (t *DataTree) Merge(source *DataTree, opts MergeOpts) error {
 }
 
 func (t *DataTree) checkMergeConflicts(source *DataTree) error {
-	// Ignore implicit defaults when checking for conflicting leaf values.
-	diff, err := t.raw.Diff(source.raw, false)
+	// This ignores implicit defaults.
+	diff, err := t.raw.MergeDiff(source.raw)
 	if err != nil || diff == nil {
 		return wrap("diff", err)
 	}
@@ -574,7 +575,7 @@ func (t *DataTree) checkMergeConflicts(source *DataTree) error {
 		return wrap("diff", err)
 	}
 	for _, edit := range edits {
-		if edit.OldValueOK && edit.OldValue != edit.Value {
+		if edit.ReplacesValue {
 			return &Error{
 				Code: RuleCodeValidate,
 				Op:   "merge",

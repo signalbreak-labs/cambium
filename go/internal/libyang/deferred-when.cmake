@@ -1006,8 +1006,10 @@ replace_once("LY_ERR lyxp_eval(${eval_args});" "LY_ERR lyxp_eval(${eval_args});
 LY_ERR cam_xpath_eval(${eval_args},
         const struct lysc_when *when, const struct lyxp_set *caller);
 
+struct ly_ht;
 struct ly_path;
 struct ly_path_predicate;
+struct lyd_dup_inst;
 struct lyd_value;
 struct lyd_value_union;
 struct lysc_type_leafref;
@@ -1022,6 +1024,16 @@ LY_ERR cam_settle_at(const struct lyd_value *value, const struct lyd_node *targe
 LY_ERR cam_read_at(const struct lyd_value *value, const struct lyd_node *target, const struct lyd_node *tree,
         struct lyd_value *read, ly_bool *same);
 LY_ERR cam_find_sibling(const struct lyd_node *siblings, const struct lyd_node *wanted, struct lyd_node **match);
+LY_ERR cam_find_entry(const struct lyd_node *siblings, const struct lyd_node *wanted, uint32_t options,
+        struct lyd_node **match);
+LY_ERR cam_find_pair(const struct lyd_node *siblings, const struct lyd_node *wanted, uint32_t options,
+        struct ly_ht **pairs, struct lyd_node **match);
+LY_ERR cam_diff_merge(const struct lyd_node *target, const struct lyd_node *source, struct lyd_node **diff);
+struct lyd_dup_inst *cam_get_item(struct ly_ht **items, const struct lyd_node *node);
+LY_ERR cam_same_readings(const struct ly_ctx *ctx, const struct lyd_value *value1, const struct lyd_value *value2,
+        ly_bool *same);
+LY_ERR cam_same_value(const struct ly_ctx *ctx, const struct lyd_value *value1, const struct lyd_value *value2,
+        ly_bool settled, ly_bool *same);
 LY_ERR cam_union_member(const struct ly_ctx *ctx, const struct lysc_type_union *type, uint32_t index,
         const struct lyd_value_union *value, struct lyd_value *member);
 LY_ERR cam_union_reset(const struct ly_ctx *ctx, struct lyd_value *value);
@@ -1050,6 +1062,12 @@ LY_ERR cam_adopt_keys(struct ly_path *path, const struct lyd_node *node, const s
 /* Whether the node or an ancestor is hidden. */
 ly_bool cam_is_hidden(const struct lyd_node *node);
 ly_bool cam_is_gone(const struct lyd_node *node);
+
+/* Private options to compare data of which only one side may be validated. An implicit node
+ * can be missing on the other side. A value of a union can have another text if validation
+ * gives both the same type, such as 1.50 and the number 1.5. */
+#define CAM_COMPARE_GIVEN 0x100u
+#define CAM_COMPARE_UNSETTLED 0x200u
 
 /* Find a data node by its module and name. */
 const struct lysc_node *cam_find_schema(const struct lysc_node *parent, const struct lys_module *mod, const char *name,
@@ -2483,7 +2501,7 @@ static LY_ERR cam_same_path_keys(const struct ly_ctx *ctx, const struct lyd_valu
 /* Whether two values are surely the same, whatever their type becomes: each type of a union
  * reads the same from both. They can differ in the text, in the meaning of its prefixes and
  * in the JSON type. LYB data only has the value of one type. */
-static LY_ERR
+LY_ERR
 cam_same_readings(const struct ly_ctx *ctx, const struct lyd_value *value1, const struct lyd_value *value2, ly_bool *same)
 {
     const struct lysc_type_union *type_u = (const struct lysc_type_union *)value1->realtype;
@@ -2711,6 +2729,290 @@ cleanup:
     cam_free_search(&search);
     ly_set_erase(&entries, NULL);
     return rc;
+}
+
+/* Whether the keys of two entries can be the same values. */
+static LY_ERR
+cam_same_keys(const struct lyd_node *entry1, const struct lyd_node *entry2, uint32_t options, ly_bool *same)
+{
+    const struct lyd_node *key1, *key2;
+
+    *same = 1;
+    for (key1 = cam_first_key(entry1), key2 = cam_first_key(entry2); *same && key1 && key2;
+            key1 = cam_next_key(key1), key2 = cam_next_key(key2)) {
+        *same = (options & CAM_COMPARE_UNSETTLED) || !strcmp(lyd_get_value(key1), lyd_get_value(key2));
+        if (*same) {
+            LY_CHECK_RET(cam_same_value(LYD_CTX(entry1), &((const struct lyd_node_term *)key1)->value,
+                    &((const struct lyd_node_term *)key2)->value, 1, same));
+        }
+    }
+    return LY_SUCCESS;
+}
+
+/* Add the entries whose keys can be the same values as the wanted ones. */
+static LY_ERR
+cam_find_unsettled(const struct lyd_node *siblings, const struct lyd_node *wanted, uint32_t options, struct ly_set *matches)
+{
+    struct cam_search search = {0};
+    struct lyxp_set format = {.format = LY_VALUE_JSON};
+    struct ly_set entries = {0};
+    const struct lyd_node *key;
+    ly_bool same;
+    uint32_t i;
+    LY_ERR rc = LY_SUCCESS;
+
+    for (key = cam_first_key(wanted); key; key = cam_next_key(key)) {
+        LY_CHECK_GOTO(rc = cam_add_wanted(&search, key, NULL), cleanup);
+    }
+    rc = cam_start_search(&search, wanted->schema, &format);
+    if (!rc) {
+        rc = cam_find_entries(&search, wanted->schema, siblings, &entries);
+    } else if (rc == CAM_NO_ENTRY) {
+        rc = LY_SUCCESS;
+    }
+    for (i = 0; !rc && (i < entries.count); ++i) {
+        rc = cam_same_keys(wanted, entries.dnodes[i], options, &same);
+        if (!rc && same) {
+            rc = ly_set_add(matches, entries.dnodes[i], 1, NULL);
+        }
+    }
+
+cleanup:
+    cam_free_search(&search);
+    ly_set_erase(&entries, NULL);
+    return rc;
+}
+
+/* Find the entry of a list or leaf-list with the same keys in other data. The type of a key in
+ * a union can depend on the nodes around it, and only validation settles that. If there is no
+ * entry with the types that the keys have, take one whose keys can still get the same types.
+ * It must be the only one, also in the other direction. */
+LY_ERR
+cam_find_entry(const struct lyd_node *siblings, const struct lyd_node *wanted, uint32_t options, struct lyd_node **match)
+{
+    const struct lyd_node *key;
+    struct ly_set matches = {0}, back = {0};
+    LY_ERR rc;
+
+    rc = lyd_find_sibling_first(siblings, wanted, match);
+    if ((rc != LY_ENOTFOUND) || !siblings || !wanted->schema || !(wanted->schema->nodetype & (LYS_LIST | LYS_LEAFLIST)) ||
+            lysc_is_dup_inst_list(wanted->schema)) {
+        return rc;
+    }
+    for (key = cam_first_key(wanted); key; key = cam_next_key(key)) {
+        if (cam_can_change(((const struct lysc_node_leaf *)key->schema)->type)) {
+            break;
+        }
+    }
+    LY_CHECK_RET(!key, rc);
+
+    LY_CHECK_GOTO(rc = cam_find_unsettled(siblings, wanted, options, &matches), cleanup);
+    if (matches.count == 1) {
+        LY_CHECK_GOTO(rc = cam_find_unsettled(wanted, matches.dnodes[0], options, &back), cleanup);
+    }
+    if (back.count == 1) {
+        *match = matches.dnodes[0];
+    } else {
+        rc = LY_ENOTFOUND;
+    }
+
+cleanup:
+    ly_set_erase(&matches, NULL);
+    ly_set_erase(&back, NULL);
+    return rc;
+}
+
+/* Whether validation can change the entries of state data: it settles a type or adds implicit nodes. */
+static ly_bool
+cam_is_unsettled(const struct lysc_node *schema)
+{
+    return (schema->nodetype == LYS_LIST) || cam_can_change(((const struct lysc_node_leaflist *)schema)->type);
+}
+
+/* Whether only one of two entries is implicit, and this matters. */
+static ly_bool
+cam_is_apart(const struct lyd_node *node1, const struct lyd_node *node2, ly_bool apart)
+{
+    return apart && ((node1->flags ^ node2->flags) & LYD_DEFAULT);
+}
+
+/* Get the next entry without a pair that can be the same as the wanted one. */
+static LY_ERR
+cam_next_unsettled(const struct lyd_node *siblings, const struct lyd_node *wanted, uint32_t options, ly_bool apart,
+        struct ly_ht **pairs, struct ly_ht **searches, struct lyd_node **match)
+{
+    struct lyd_dup_inst *search, *pair;
+    struct ly_set found = {0};
+    struct lyd_node *iter;
+    LY_ERR rc = LY_SUCCESS;
+
+    /* equal entries share a search, and its set starts with the first of them */
+    *match = NULL;
+    LY_CHECK_RET(lyd_find_sibling_first(wanted, wanted, &iter));
+    search = cam_get_item(searches, iter);
+    LY_CHECK_RET(!search, LY_EMEM);
+    if (!search->used) {
+        search->used = 1;
+        if (wanted->schema->nodetype == LYS_LEAFLIST) {
+            LY_CHECK_GOTO(rc = cam_find_unsettled(siblings, wanted, options, &found), cleanup);
+        }
+        LYD_LIST_FOR_INST(siblings, wanted->schema, iter) {
+            if ((wanted->schema->nodetype == LYS_LEAFLIST) ? ly_set_contains(&found, iter, NULL) :
+                    !lyd_compare_single(wanted, iter, options | LYD_COMPARE_FULL_RECURSION)) {
+                LY_CHECK_GOTO(rc = ly_set_add(search->set, iter, 1, NULL), cleanup);
+            }
+        }
+    }
+    while (!*match && (search->used < search->set->count)) {
+        iter = search->set->dnodes[search->used++];
+        pair = cam_get_item(pairs, iter);
+        LY_CHECK_ERR_GOTO(!pair, rc = LY_EMEM, cleanup);
+        *match = ((pair->set->count == 1) && !cam_is_apart(wanted, iter, apart)) ? iter : NULL;
+    }
+
+cleanup:
+    ly_set_erase(&found, NULL);
+    return rc;
+}
+
+/* Get the entry itself or the next one that is given, or NULL if there is none. */
+static struct lyd_node *
+cam_next_given(struct lyd_node *entry, const struct lysc_node *schema, ly_bool apart)
+{
+    for ( ; entry && (entry->schema == schema); entry = entry->next) {
+        if (!apart || !(entry->flags & LYD_DEFAULT)) {
+            return entry;
+        }
+    }
+    return NULL;
+}
+
+/* Pair all entries with the ones in the same places if all of these can be the same. A diff of
+ * such data is empty, for example after the diff between them was applied. */
+static LY_ERR
+cam_pair_places(const struct lyd_node *siblings, const struct lyd_node *wanted, uint32_t options, ly_bool apart,
+        struct ly_ht **pairs)
+{
+    const struct lysc_node *schema = wanted->schema;
+    struct lyd_node *node, *other, *first, *second;
+    struct lyd_dup_inst *item1, *item2;
+    ly_bool same = 1;
+
+    LY_CHECK_RET(lyd_find_sibling_val(wanted, schema, NULL, 0, &node));
+    first = cam_next_given(node, schema, apart);
+    lyd_find_sibling_val(siblings, schema, NULL, 0, &node);
+    second = cam_next_given(node, schema, apart);
+    for (node = first, other = second; node && other; node = cam_next_given(node->next, schema, apart),
+            other = cam_next_given(other->next, schema, apart)) {
+        if (schema->nodetype == LYS_LEAFLIST) {
+            LY_CHECK_RET(cam_same_keys(node, other, options, &same));
+        } else {
+            same = !lyd_compare_single(node, other, options | LYD_COMPARE_FULL_RECURSION);
+        }
+        LY_CHECK_RET(!same, LY_SUCCESS);
+    }
+    LY_CHECK_RET(node || other, LY_SUCCESS);
+
+    for (node = first, other = second; node; node = cam_next_given(node->next, schema, apart),
+            other = cam_next_given(other->next, schema, apart)) {
+        item1 = cam_get_item(pairs, node);
+        item2 = cam_get_item(pairs, other);
+        LY_CHECK_RET(!item1 || !item2, LY_EMEM);
+        LY_CHECK_RET(ly_set_add(item1->set, other, 1, NULL));
+        LY_CHECK_RET(ly_set_add(item2->set, node, 1, NULL));
+    }
+    return LY_SUCCESS;
+}
+
+/* Pair all entries of a list or leaf-list with the ones of other data. The ones that are equal
+ * now come first. If one tree can lack implicit entries, a given entry does not belong to one of
+ * these. The set of an entry starts with it and ends with its partner. */
+static LY_ERR
+cam_pair_entries(const struct lyd_node *siblings, const struct lyd_node *wanted, uint32_t options, struct ly_ht **pairs)
+{
+    struct lyd_dup_inst *item, *other;
+    struct lyd_node *node, *first, *match;
+    struct ly_ht *used = NULL, *searches = NULL;
+    uint32_t flags = 0;
+    ly_bool apart, settled;
+    LY_ERR rc = LY_SUCCESS;
+
+    LYD_LIST_FOR_INST(wanted, wanted->schema, node) {
+        flags |= node->flags;
+    }
+    LYD_LIST_FOR_INST(siblings, wanted->schema, node) {
+        flags |= node->flags;
+    }
+    apart = (options & CAM_COMPARE_GIVEN) && (flags & LYD_DEFAULT);
+    LY_CHECK_GOTO(rc = cam_pair_places(siblings, wanted, options, apart, pairs), cleanup);
+    for (settled = 1; siblings; settled = 0) {
+        LYD_LIST_FOR_INST(wanted, wanted->schema, node) {
+            item = cam_get_item(pairs, node);
+            LY_CHECK_ERR_GOTO(!item, rc = LY_EMEM, cleanup);
+            if (item->set->count > 1) {
+                continue;
+            } else if (settled) {
+                rc = lyd_find_sibling_first(siblings, node, &first);
+                LY_CHECK_GOTO(rc && (rc != LY_ENOTFOUND), cleanup);
+                do {
+                    match = first;
+                    rc = lyd_dup_inst_next(&match, &used);
+                } while (!rc && match && cam_is_apart(node, match, apart));
+            } else {
+                rc = cam_next_unsettled(siblings, node, options, apart, pairs, &searches, &match);
+            }
+            LY_CHECK_GOTO(rc, cleanup);
+            if (match) {
+                other = cam_get_item(pairs, match);
+                LY_CHECK_ERR_GOTO(!other, rc = LY_EMEM, cleanup);
+                if (other->set->count == 1) {
+                    LY_CHECK_GOTO(rc = ly_set_add(item->set, match, 1, NULL), cleanup);
+                    LY_CHECK_GOTO(rc = ly_set_add(other->set, node, 1, NULL), cleanup);
+                }
+            }
+        }
+        if (!settled || !cam_is_unsettled(wanted->schema)) {
+            break;
+        }
+    }
+
+    /* the ones without a pair are known now, too */
+    LYD_LIST_FOR_INST(wanted, wanted->schema, node) {
+        item = cam_get_item(pairs, node);
+        LY_CHECK_ERR_GOTO(!item, rc = LY_EMEM, cleanup);
+        item->used = 1;
+    }
+    LYD_LIST_FOR_INST(siblings, wanted->schema, node) {
+        item = cam_get_item(pairs, node);
+        LY_CHECK_ERR_GOTO(!item, rc = LY_EMEM, cleanup);
+        item->used = 1;
+    }
+
+cleanup:
+    lyd_dup_inst_free(used);
+    lyd_dup_inst_free(searches);
+    return rc;
+}
+
+/* Find the entry of other data that belongs to one of state data. These can be equal, so the
+ * content is not enough, and both directions must find the same pairs. The table also has the
+ * entries of the other data. */
+LY_ERR
+cam_find_pair(const struct lyd_node *siblings, const struct lyd_node *wanted, uint32_t options, struct ly_ht **pairs,
+        struct lyd_node **match)
+{
+    struct lyd_dup_inst *item;
+
+    *match = NULL;
+    item = cam_get_item(pairs, wanted);
+    LY_CHECK_RET(!item, LY_EMEM);
+    if (!item->used) {
+        LY_CHECK_RET(cam_pair_entries(siblings, wanted, options, pairs));
+    }
+    if (item->set->count > 1) {
+        *match = item->set->dnodes[1];
+    }
+    return LY_SUCCESS;
 }
 
 /* Whether a search for the values of a predicate finds all nodes that match. It
@@ -5273,6 +5575,26 @@ cleanup:
     ly_set_erase(&node_when, NULL);
     lyd_val_getnext_ht_free(getnext_ht);
 ]=])
+# An empty anyxml node can have the JSON value null, which only the hints tell.
+replace_once("        /* only free value in this case */
+        return LY_SUCCESS;"
+             "        /* only free value in this case */
+        t->hints = hints;
+        return LY_SUCCESS;")
+# The text of an empty object gives no nodes. It was then kept as the value and freed
+# although it belongs to the caller.
+foreach(indent IN ITEMS "" "    ")
+    replace_once("
+            ${indent}if (use_value) {
+                ${indent}free((void *)value);
+                ${indent}value = NULL;
+            ${indent}}"
+                 "
+            ${indent}if (use_value) {
+                ${indent}free((void *)value);
+            ${indent}}
+            ${indent}value = NULL;")
+endforeach()
 file(WRITE "${new}" "${source}")
 
 # An instance-identifier does not refer to a hidden node. The condition of a list
@@ -6210,6 +6532,86 @@ cam_union_index(const struct lysc_type_union *type_u, const struct lyd_value_uni
     return first;
 }
 
+/* Whether two values of the same node are the same one. The number 1 and the string "1" in a
+ * union are not. If the type depends on other nodes, it is only known after validation, and
+ * other data can give another one: the value can then have any type that accepts it, up to the
+ * first one that always does. If @p settled is set, the types before the one that it has now
+ * are out, as validation has rejected them. Otherwise that must hold for one value at most.
+ * A type can also change the text, such as 1.50 to 1.5. */
+LY_ERR
+cam_same_value(const struct ly_ctx *ctx, const struct lyd_value *value1, const struct lyd_value *value2,
+        ly_bool settled, ly_bool *same)
+{
+    const struct lysc_type_union *type_u = (const struct lysc_type_union *)value1->realtype;
+    const struct lyd_value_union *subvalues[2];
+    struct lyd_value member[2];
+    enum {REJECTS, BEFORE, ACCEPTS} *types;
+    LY_ARRAY_COUNT_TYPE count, u;
+    uint32_t index, now, round, i;
+    ly_bool reached;
+    LY_ERR rc = LY_SUCCESS;
+
+    *same = !strcmp(lyd_value_get_canonical(ctx, value1), lyd_value_get_canonical(ctx, value2));
+    if ((type_u->basetype != LY_TYPE_UNION) || (value1->realtype != value2->realtype)) {
+        return LY_SUCCESS;
+    }
+    if (!*same && cam_needs_instance(value1->realtype)) {
+        LY_CHECK_RET(cam_same_readings(ctx, value1, value2, same));
+    }
+    LY_CHECK_RET(!*same, LY_SUCCESS);
+    subvalues[0] = value1->subvalue;
+    subvalues[1] = value2->subvalue;
+    now = cam_union_index(type_u, subvalues[0]);
+    if (now == cam_union_index(type_u, subvalues[1])) {
+        LY_CHECK_RET(cam_same_value(ctx, &subvalues[0]->value, &subvalues[1]->value, settled, same));
+    } else {
+        *same = 0;
+    }
+    LY_CHECK_RET(*same || !cam_needs_instance(value1->realtype), LY_SUCCESS);
+
+    count = LY_ARRAY_COUNT(type_u->types);
+    types = calloc(2 * count, sizeof *types);
+    LY_CHECK_RET(!types, LY_EMEM);
+    for (i = 0; i < 2; ++i) {
+        now = cam_union_index(type_u, subvalues[i]);
+        reached = 0;
+        for (round = 0; round <= count; ++round) {
+            if (!cam_union_try(type_u, subvalues[i], round, &index)) {
+                continue;
+            }
+            reached |= (index == now);
+            rc = cam_union_member(ctx, type_u, index, subvalues[i], &member[0]);
+            LY_CHECK_GOTO(rc == LY_EMEM, cleanup);
+            if (rc) {
+                continue;
+            }
+            LYSC_GET_TYPE_PLG(member[0].realtype->plugin_ref)->free(ctx, &member[0]);
+            types[2 * index + i] = reached ? ACCEPTS : BEFORE;
+            if (!cam_needs_instance(type_u->types[index])) {
+                break;
+            }
+        }
+    }
+
+    rc = LY_SUCCESS;
+    for (u = 0; !rc && !*same && (u < count); ++u) {
+        if (!types[2 * u] || !types[2 * u + 1] || (types[2 * u] + types[2 * u + 1] < (settled ? 2 * ACCEPTS : BEFORE + ACCEPTS))) {
+            continue;
+        }
+        LY_CHECK_GOTO(rc = cam_union_member(ctx, type_u, u, subvalues[0], &member[0]), cleanup);
+        rc = cam_union_member(ctx, type_u, u, subvalues[1], &member[1]);
+        if (!rc) {
+            rc = cam_same_value(ctx, &member[0], &member[1], settled, same);
+            LYSC_GET_TYPE_PLG(member[1].realtype->plugin_ref)->free(ctx, &member[1]);
+        }
+        LYSC_GET_TYPE_PLG(member[0].realtype->plugin_ref)->free(ctx, &member[0]);
+    }
+
+cleanup:
+    free(types);
+    return rc;
+}
+
 /**
  * @brief Create LYB data for printing.
 ]=])
@@ -6305,7 +6707,1066 @@ replace_once([=[
 ]=] [=[
             lyd_first_sibling(*first_sibling_p)->prev = node;
 ]=])
+replace_once([=[
+#include "plugins_types.h"
+#include "set.h"
+]=] [=[
+#include "plugins_types.h"
+#include "printer_data.h"
+#include "set.h"
+]=])
+
+# Diff and merge compare values. The text of a union value does not tell its type. A colon
+# in an unknown node does not always follow a prefix.
+replace_range([=[
+/**
+ * @brief Compare 2 nodes values including opaque node values.
+]=] [=[
+/**
+ * @brief Compare 2 data nodes if they are equivalent regarding the schema tree.
+]=] [=[
+/* Get the value of a node, with the name of a module in place of an XML prefix. Without such
+ * a module, there is no prefix but a text with a colon, such as a time or a URI. */
+static LY_ERR
+cam_plain_value(const struct lyd_node *node, const char **value, char **dynamic)
+{
+    const struct lyd_node_opaq *opaq = (const struct lyd_node_opaq *)node;
+    const struct lys_module *mod;
+    const char *col;
+
+    *dynamic = NULL;
+    *value = lyd_get_value(node);
+    if (node->schema || ((opaq->format != LY_VALUE_XML) && (opaq->format != LY_VALUE_STR_NS)) ||
+            !(col = strchr(*value, ':'))) {
+        return LY_SUCCESS;
+    }
+    mod = ly_resolve_prefix(LYD_CTX(node), *value, col - *value, opaq->format, opaq->val_prefix_data);
+    if (mod) {
+        if (asprintf(dynamic, "%s%s", mod->name, col) == -1) {
+            *dynamic = NULL;
+            LOGMEM_RET(LYD_CTX(node));
+        }
+        *value = *dynamic;
+    }
+    return LY_SUCCESS;
+}
+
+/**
+ * @brief Compare 2 nodes values including opaque node values.
+ *
+ * @param[in] node1 First node to compare.
+ * @param[in] node2 Second node to compare.
+ * @param[in] options Various @ref datacompareoptions.
+ * @return LY_SUCCESS if equal.
+ * @return LY_ENOT if not equal.
+ * @return LY_ERR on error.
+ */
+static LY_ERR
+lyd_compare_single_value(const struct lyd_node *node1, const struct lyd_node *node2, uint32_t options)
+{
+    const struct lyd_node_opaq *opaq1 = (const struct lyd_node_opaq *)node1, *opaq2 = (const struct lyd_node_opaq *)node2;
+    const char *val1, *val2;
+    char *dyn1 = NULL, *dyn2 = NULL;
+    ly_bool same;
+    LY_ERR rc;
+
+    if (node1->schema && node2->schema && (LYD_CTX(node1) == LYD_CTX(node2))) {
+        LY_CHECK_RET(!(options & CAM_COMPARE_UNSETTLED) && strcmp(lyd_get_value(node1), lyd_get_value(node2)), LY_ENOT);
+        LY_CHECK_RET(cam_same_value(LYD_CTX(node1), &((const struct lyd_node_term *)node1)->value,
+                &((const struct lyd_node_term *)node2)->value, 0, &same));
+        return same ? LY_SUCCESS : LY_ENOT;
+    }
+    if (!node1->schema && !node2->schema && (opaq1->format == LY_VALUE_XML) && (opaq2->format == LY_VALUE_XML) &&
+            !lyxml_value_compare(LYD_CTX(node1), opaq1->value, opaq1->val_prefix_data, LYD_CTX(node2), opaq2->value,
+            opaq2->val_prefix_data)) {
+        return LY_SUCCESS;
+    }
+
+    LY_CHECK_GOTO(rc = cam_plain_value(node1, &val1, &dyn1), cleanup);
+    LY_CHECK_GOTO(rc = cam_plain_value(node2, &val2, &dyn2), cleanup);
+    rc = strcmp(val1, val2) ? LY_ENOT : LY_SUCCESS;
+
+cleanup:
+    free(dyn1);
+    free(dyn2);
+    return rc;
+}
+
+/* Whether two unknown nodes have the same name. That of the module is not always known. */
+static ly_bool
+cam_same_name(const struct lyd_node *node1, const struct lyd_node *node2)
+{
+    const struct lyd_node_opaq *opaq1 = (const struct lyd_node_opaq *)node1, *opaq2 = (const struct lyd_node_opaq *)node2;
+    const struct lys_module *mod1, *mod2;
+
+    if (strcmp(opaq1->name.name, opaq2->name.name)) {
+        return 0;
+    } else if (opaq1->format == opaq2->format) {
+        return !opaq1->name.module_ns || !opaq2->name.module_ns || !strcmp(opaq1->name.module_ns, opaq2->name.module_ns);
+    }
+    mod1 = lyd_node_module(node1);
+    mod2 = lyd_node_module(node2);
+    return !mod1 || !mod2 || !strcmp(mod1->name, mod2->name);
+}
+
+/* Whether JSON values have different types, such as 1 and "1". XML and LYB data have none. */
+static ly_bool
+cam_other_type(const struct lyd_node_opaq *opaq1, const struct lyd_node_opaq *opaq2)
+{
+    return (opaq1->format == LY_VALUE_JSON) && (opaq2->format == LY_VALUE_JSON) && (opaq1->hints != LYD_HINT_DATA) &&
+           (opaq2->hints != LYD_HINT_DATA) && (opaq1->hints != opaq2->hints);
+}
+
+static LY_ERR lyd_compare_single_data(const struct lyd_node *node1, const struct lyd_node *node2, uint32_t options);
+
+struct cam_unknown {
+    const struct lyd_node *node;
+    uint32_t pos;
+};
+
+static int
+cam_compare_names(const void *ptr1, const void *ptr2)
+{
+    const struct cam_unknown *item1 = ptr1, *item2 = ptr2;
+    int order;
+
+    order = strcmp(LYD_NAME(item1->node), LYD_NAME(item2->node));
+    return order ? order : (item1->pos > item2->pos) - (item1->pos < item2->pos);
+}
+
+/* Compare the remaining siblings, which are all unknown. Only the order of the ones with the
+ * same name matters, as they can be the entries of a list. */
+static LY_ERR
+cam_compare_unknown(const struct lyd_node *node1, const struct lyd_node *node2, uint32_t options)
+{
+    const struct lyd_node *siblings[2] = {node1, node2}, *iter;
+    struct cam_unknown *items[2] = {0}, match;
+    uint32_t count[2] = {0}, i, k;
+    LY_ERR rc = LY_ENOT;
+
+    for (i = 0; i < 2; ++i) {
+        LY_LIST_FOR(siblings[i], iter) {
+            LY_CHECK_GOTO(iter->schema, cleanup);
+            ++count[i];
+        }
+        items[i] = malloc(count[i] * sizeof *items[i]);
+        LY_CHECK_ERR_GOTO(!items[i], rc = LY_EMEM, cleanup);
+        k = 0;
+        LY_LIST_FOR(siblings[i], iter) {
+            items[i][k].node = iter;
+            items[i][k].pos = k;
+            ++k;
+        }
+        qsort(items[i], count[i], sizeof *items[i], cam_compare_names);
+    }
+    LY_CHECK_GOTO(count[0] != count[1], cleanup);
+
+    for (i = 0; i < count[0]; ++i) {
+        node1 = items[0][i].node;
+        for (k = i; (k < count[1]) && !cam_same_name(node1, items[1][k].node); ++k) {
+            /* the same name in another module */
+            LY_CHECK_GOTO(strcmp(LYD_NAME(node1), LYD_NAME(items[1][k].node)), cleanup);
+        }
+        LY_CHECK_GOTO(k == count[1], cleanup);
+        match = items[1][k];
+        memmove(&items[1][i + 1], &items[1][i], (k - i) * sizeof match);
+        LY_CHECK_ERR_GOTO(k = lyd_compare_single_data(node1, match.node, options), rc = k, cleanup);
+    }
+    rc = LY_SUCCESS;
+
+cleanup:
+    free(items[0]);
+    free(items[1]);
+    return rc;
+}
+
+/* Go to the next nodes that can be a pair. An implicit node can be missing on the other side,
+ * but not if only some of the default entries of a leaf-list are missing. */
+static ly_bool
+cam_next_pair(const struct lyd_node **node1, const struct lyd_node **node2, const struct lysc_node *last, uint32_t options)
+{
+    const struct lyd_node **nodes[] = {node1, node2}, *other;
+    uint32_t i;
+
+    for (i = 0; (options & CAM_COMPARE_GIVEN) && (i < 2); ++i) {
+        other = *nodes[1 - i];
+        while (*nodes[i] && ((*nodes[i])->flags & LYD_DEFAULT) && ((*nodes[i])->schema != last) &&
+                (!other || (other->schema != (*nodes[i])->schema))) {
+            *nodes[i] = (*nodes[i])->next;
+        }
+    }
+    return *node1 && *node2;
+}
+
+/* Whether an unknown node directly in anydata is known by its name and the module of anydata.
+ * JSON data leaves out the name of that module, and it is not looked up when it is read. */
+static ly_bool
+cam_has_schema(const struct lyd_node *node)
+{
+    const struct lyd_node_opaq *opaq = (const struct lyd_node_opaq *)node;
+    const struct lys_module *mod;
+
+    if (node->schema || (opaq->format != LY_VALUE_JSON) || !opaq->name.module_name) {
+        return 0;
+    }
+    mod = ly_ctx_get_module_implemented(LYD_CTX(node), opaq->name.module_name);
+    return mod && lys_find_child(NULL, NULL, mod, NULL, 0, opaq->name.name, 0, 0);
+}
+
+/* Get a copy of the nodes in anydata in which these are not unknown, or NULL without any. */
+static LY_ERR
+cam_name_modules(const struct lyd_node *content, struct lyd_node **copy)
+{
+    const struct ly_ctx *ctx = LYD_CTX(content);
+    const struct lyd_node *iter;
+    struct lyd_node *node, *next, *unknown = NULL, *known = NULL;
+    uint32_t *prev_lo, temp_lo = 0;
+    char *text = NULL;
+    LY_ERR rc = LY_SUCCESS;
+
+    *copy = NULL;
+    for (iter = content; iter && !cam_has_schema(iter); iter = iter->next) {}
+    LY_CHECK_RET(!iter, LY_SUCCESS);
+
+    LY_CHECK_RET(lyd_dup_siblings(content, NULL, LYD_DUP_RECURSIVE | LYD_DUP_WITH_FLAGS, copy));
+    LY_LIST_FOR_SAFE(*copy, next, node) {
+        if (cam_has_schema(node)) {
+            *copy = (node == *copy) ? next : *copy;
+            lyd_unlink_tree(node);
+            LY_CHECK_GOTO(rc = lyd_insert_sibling(unknown, node, &unknown), cleanup);
+        }
+    }
+
+    /* names at the top of a document have their module */
+    prev_lo = ly_temp_log_options(&temp_lo);
+    rc = lyd_print_mem(&text, unknown, LYD_JSON, LYD_PRINT_SIBLINGS | LYD_PRINT_SHRINK);
+    rc = rc ? rc : lyd_parse_data_mem(ctx, text, LYD_JSON, LYD_PARSE_ONLY | LYD_PARSE_OPAQ, 0, &known);
+    ly_temp_log_options(prev_lo);
+    LY_LIST_FOR_SAFE(rc ? NULL : known, next, node) {
+        known = next;
+        lyd_unlink_tree(node);
+        LY_CHECK_GOTO(rc = lyd_insert_sibling(*copy, node, copy), cleanup);
+    }
+
+cleanup:
+    free(text);
+    lyd_free_siblings(unknown);
+    lyd_free_siblings(known);
+    if (rc) {
+        lyd_free_siblings(*copy);
+        *copy = NULL;
+    }
+    return rc;
+}
+
+/* Compare the nodes in anydata or anyxml. */
+static LY_ERR
+cam_compare_content(const struct lyd_node *content1, const struct lyd_node *content2, uint32_t options)
+{
+    struct lyd_node *copy1 = NULL, *copy2 = NULL;
+    LY_ERR rc;
+
+    rc = lyd_compare_siblings_(content1, content2, options, 1);
+    LY_CHECK_RET(rc != LY_ENOT, rc);
+
+    LY_CHECK_GOTO(rc = cam_name_modules(content1, &copy1), cleanup);
+    LY_CHECK_GOTO(rc = cam_name_modules(content2, &copy2), cleanup);
+    rc = LY_ENOT;
+    if (copy1 || copy2) {
+        rc = lyd_compare_siblings_(copy1 ? copy1 : content1, copy2 ? copy2 : content2, options, 1);
+    }
+
+cleanup:
+    lyd_free_siblings(copy1);
+    lyd_free_siblings(copy2);
+    return (rc == LY_EMEM) ? rc : (rc ? LY_ENOT : LY_SUCCESS);
+}
+
+]=])
+replace_once([=[
+        if ((!node1->schema && !node2->schema) || (node1->schema && (node1->schema->nodetype & LYD_NODE_TERM)) ||
+]=] [=[
+        if (!node1->schema && !node2->schema && (!cam_same_name(node1, node2) ||
+                cam_other_type((const struct lyd_node_opaq *)node1, (const struct lyd_node_opaq *)node2))) {
+            return LY_ENOT;
+        }
+        if ((!node1->schema && !node2->schema) || (node1->schema && (node1->schema->nodetype & LYD_NODE_TERM)) ||
+]=])
+# A node can be empty on either side. The hints are not set in XML.
+replace_once([=[
+            if ((any1->child && !any2->child) || (any1->value && !any2->value)) {
+                /* different value type */
+]=] [=[
+            if ((!any1->child != !any2->child) || (!any1->value != !any2->value) ||
+                    (any1->value && any1->hints && any2->hints && (any1->hints != any2->hints))) {
+                /* different value type */
+]=])
+replace_once("return lyd_compare_siblings_(any1->child, any2->child, options, 1);"
+             "return cam_compare_content(any1->child, any2->child, options);")
+# The hash of a union value depends on its type, which may not be settled.
+replace_once("    if (!(options & LYD_COMPARE_OPAQ) && (node1->hash != node2->hash)) {"
+             "    if (!(options & (LYD_COMPARE_OPAQ | CAM_COMPARE_GIVEN | CAM_COMPARE_UNSETTLED)) && (node1->hash != node2->hash)) {")
+replace_once([=[
+            if ((r = lyd_compare_single_value(node1, node2))) {
+                return r;
+            }
+        }
+]=] [=[
+            if ((r = lyd_compare_single_value(node1, node2, options))) {
+                return r;
+            }
+        }
+]=])
+replace_once([=[
+            if ((r = lyd_compare_single_value(node1, node2))) {
+                return r;
+            }
+
+            return LY_SUCCESS;
+]=] [=[
+            if ((r = lyd_compare_single_value(node1, node2, options))) {
+                return r;
+            }
+
+            return LY_SUCCESS;
+]=])
+replace_once([=[
+    const struct lyd_node *iter2;
+
+    while (node1 && node2) {
+]=] [=[
+    const struct lyd_node *iter2;
+    const struct lysc_node *last = NULL;
+
+    while (cam_next_pair(&node1, &node2, last, options)) {
+        if (!node1->schema && !node2->schema && !cam_same_name(node1, node2)) {
+            return cam_compare_unknown(node1, node2, options | LYD_COMPARE_FULL_RECURSION);
+        }
+        last = node1->schema;
+
+]=])
+replace_once("            r = lyd_find_sibling_first(node2, node1, (struct lyd_node **)&iter2);"
+             "            r = cam_find_entry(node2, node1, options, (struct lyd_node **)&iter2);")
+
+# The defaults of a leaf-list are in use only without given entries (RFC 7950, 7.7.2). A given
+# entry was merged into the default one with the same value, which validation then removed.
+replace_once([=[
+/**
+ * @brief Merge a source sibling into target siblings.
+]=] [=[
+/* Remove the default entries of a leaf-list from the target if a given one is merged. */
+static void
+cam_replace_defaults(struct lyd_node **first_trg, const struct lyd_node *src)
+{
+    const struct lyd_node *iter;
+    struct lyd_node *next, *trg;
+
+    LY_LIST_FOR(src, iter) {
+        if (iter->schema != src->schema) {
+            return;
+        } else if (!(iter->flags & LYD_DEFAULT)) {
+            break;
+        }
+    }
+    if (!iter || lyd_find_sibling_schema(*first_trg, src->schema, &trg)) {
+        return;
+    }
+    for ( ; trg && (trg->schema == src->schema); trg = next) {
+        next = trg->next;
+        if (trg->flags & LYD_DEFAULT) {
+            if ((trg == *first_trg) && !trg->parent) {
+                *first_trg = next;
+            }
+            lyd_free_tree(trg);
+        }
+    }
+}
+
+/* Whether two nodes are in different cases of a choice. */
+static ly_bool
+cam_other_case(const struct lysc_node *node1, const struct lysc_node *node2)
+{
+    const struct lysc_node *case1, *case2;
+
+    for (case1 = node1->parent; case1 && (case1->nodetype & (LYS_CASE | LYS_CHOICE)); case1 = case1->parent) {
+        for (case2 = node2->parent; case2 && (case2->nodetype & (LYS_CASE | LYS_CHOICE)); case2 = case2->parent) {
+            LY_CHECK_RET((case1 != case2) && (case1->nodetype == LYS_CASE) && (case1->parent == case2->parent), 1);
+        }
+    }
+    return 0;
+}
+
+/* Whether the target has given data in place of a default node: entries of the same leaf-list
+ * or nodes of another case. */
+static ly_bool
+cam_has_given(const struct lyd_node *siblings, const struct lysc_node *schema)
+{
+    const struct lyd_node *iter;
+
+    if ((schema->nodetype != LYS_LEAFLIST) && !(schema->parent && (schema->parent->nodetype == LYS_CASE))) {
+        return 0;
+    }
+    LY_LIST_FOR(siblings, iter) {
+        if (iter->schema && !(iter->flags & LYD_DEFAULT) &&
+                (((iter->schema == schema) && (schema->nodetype == LYS_LEAFLIST)) || cam_other_case(iter->schema, schema))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Get the hints of an unknown node with the value of another one. As long as there are other
+ * entries of an array, it stays one of them. Without a type, as in LYB data, it is a string. */
+static uint32_t
+cam_merge_hints(const struct lyd_node_opaq *trg, const struct lyd_node_opaq *src)
+{
+    const struct lyd_node *neighbors[] = {trg->prev->next ? trg->prev : NULL, trg->next};
+    const struct lyd_node_opaq *opaq;
+    const uint32_t array = LYD_NODEHINT_LIST | LYD_NODEHINT_LEAFLIST;
+    uint32_t i, hints;
+
+    for (i = 0; i < 2; ++i) {
+        opaq = (const struct lyd_node_opaq *)neighbors[i];
+        /* like the JSON printer */
+        if (opaq && !opaq->schema && (opaq->name.name == trg->name.name) && (opaq->name.prefix == trg->name.prefix)) {
+            break;
+        }
+    }
+    if (i == 2) {
+        return src->hints;
+    }
+    hints = (src->hints == LYD_HINT_DATA) ? LYD_VALHINT_STRING : src->hints & ~array;
+    if ((trg->hints != LYD_HINT_DATA) && (trg->hints & array)) {
+        hints |= (trg->child || src->child || (src->hints & LYD_NODEHINT_LIST)) ? LYD_NODEHINT_LIST : LYD_NODEHINT_LEAFLIST;
+    }
+    return hints;
+}
+
+/**
+ * @brief Merge a source sibling into target siblings.
+]=])
+replace_once([=[
+    sibling_src = *sibling_src_p;
+    if (!sibling_src->schema) {
+]=] [=[
+    sibling_src = *sibling_src_p;
+    if ((sibling_src->flags & LYD_DEFAULT) && !(options & LYD_MERGE_DEFAULTS) &&
+            cam_has_given(*first_trg, sibling_src->schema)) {
+        return LY_SUCCESS;
+    }
+    if (sibling_src->schema && (sibling_src->schema->nodetype == LYS_LEAFLIST) &&
+            (!sibling_src->prev->next || (sibling_src->prev->schema != sibling_src->schema))) {
+        cam_replace_defaults(first_trg, sibling_src);
+    }
+    if (!sibling_src->schema) {
+]=])
+replace_once([=[
+    } else if (sibling_src->schema->nodetype & (LYS_LIST | LYS_LEAFLIST)) {
+        /* try to find the exact instance */
+        r = lyd_find_sibling_first(*first_trg, sibling_src, &match_trg);
+]=] [=[
+    } else if (lysc_is_dup_inst_list(sibling_src->schema)) {
+        r = cam_find_pair(*first_trg, sibling_src, CAM_COMPARE_GIVEN | CAM_COMPARE_UNSETTLED, dup_inst, &match_trg);
+    } else if (sibling_src->schema->nodetype & (LYS_LIST | LYS_LEAFLIST)) {
+        /* try to find the exact instance */
+        r = cam_find_entry(*first_trg, sibling_src, CAM_COMPARE_UNSETTLED, &match_trg);
+]=])
+replace_once([=[
+    if (match_trg) {
+        /* update match as needed */
+]=] [=[
+    if (lysc_is_dup_inst_list(sibling_src->schema)) {
+        /* each entry has its own match */
+    } else if (match_trg) {
+        /* update match as needed */
+]=])
+replace_once("                opaq_trg->hints = opaq_src->hints;" "                opaq_trg->hints = cam_merge_hints(opaq_trg, opaq_src);")
+# If two values can be the same, the one of the target can already have its type.
+replace_once([=[
+            /* update value */
+            r = lyd_change_term_val(match_trg, &((struct lyd_node_term *)sibling_src)->value, 0,
+                    sibling_src->flags & LYD_DEFAULT);
+]=] [=[
+            /* update value */
+            r = lyd_change_term_val(match_trg, lyd_compare_single(match_trg, sibling_src, CAM_COMPARE_UNSETTLED) ?
+                    &((struct lyd_node_term *)sibling_src)->value : &((struct lyd_node_term *)match_trg)->value, 0,
+                    sibling_src->flags & LYD_DEFAULT);
+]=])
+replace_once("(match_trg->schema->nodetype & LYS_ANYDATA) && lyd_compare_single(sibling_src, match_trg, 0)) {"
+             "(match_trg->schema->nodetype & LYS_ANYDATA) &&
+                lyd_compare_single(sibling_src, match_trg, CAM_COMPARE_UNSETTLED)) {")
+# A merge changes the target, so also the source if they are the same nodes.
+replace_once([=[
+        /* nothing to merge */
+        return LY_SUCCESS;
+    }
+]=] [=[
+        /* nothing to merge */
+        return LY_SUCCESS;
+    }
+    if (*target && (lyd_first_sibling(*target) == lyd_first_sibling(source))) {
+        return LY_SUCCESS;
+    }
+]=])
 file(WRITE "${parser}" "${source}")
+
+# A diff names the entry before a new or moved one by its keys or its value, and applying it
+# looked for these as values of the first type that accepts them. In a union, that can be
+# another entry or none. The text has no form in a predicate if a key has both quotes, and an
+# empty value means the first place. Add the position of the entry before in these cases.
+set(diff "${directory}/diff.c")
+file(SHA256 "${diff}" digest)
+if(NOT digest STREQUAL "56a9cf5a05341b078afab39ad701fe866ab3063b438ab1b52bc4bee65cad5e18")
+    message(FATAL_ERROR "Review the libyang diff workaround for this version")
+endif()
+file(READ "${diff}" source)
+replace_once([=[
+#include "tree_schema_internal.h"
+
+#define LOGERR_META]=] [=[
+#include "tree_schema_internal.h"
+#include "xpath.h"
+
+#define LOGERR_META]=])
+replace_once([=[
+/**
+ * @brief Create diff metadata for a nested user-ordered node with the effective operation "create".
+]=] [=[
+/* Whether a predicate cannot have the keys of an entry, because one has both quotes. */
+static ly_bool
+cam_no_predicate(const struct lyd_node *entry)
+{
+    const struct lyd_node *key;
+    const char *value;
+
+    if (entry->schema->nodetype != LYS_LIST) {
+        return 0;
+    }
+    for (key = lyd_child(entry); key && lysc_is_key(key->schema); key = key->next) {
+        value = lyd_get_value(key);
+        LY_CHECK_RET(strchr(value, '\'') && strchr(value, '"'), 1);
+    }
+    return 0;
+}
+
+/* Whether a search for the text of an entry finds another one or none. */
+static ly_bool
+cam_needs_position(const struct lyd_node *entry)
+{
+    const struct lysc_node *schema = entry->schema;
+    const struct lyd_node *key;
+    struct lyd_node *found = NULL;
+    char *keys = NULL;
+    size_t buflen = 0, bufused = 0;
+    uint32_t *prev_lo, temp_lo = 0;
+    ly_bool other;
+    LY_ERR rc;
+
+    if (schema->nodetype == LYS_LEAFLIST) {
+        LY_CHECK_RET(!lyd_get_value(entry)[0], 1);
+        key = entry;
+    } else {
+        LY_CHECK_RET(cam_no_predicate(entry), 1);
+        key = lyd_child(entry);
+    }
+    for ( ; key && (((const struct lyd_node_term *)key)->value.realtype->basetype != LY_TYPE_UNION); key = key->next) {
+        LY_CHECK_RET(!lysc_is_key(key->schema) || !key->next || !lysc_is_key(key->next->schema), 0);
+    }
+    LY_CHECK_RET(!key, 0);
+
+    prev_lo = ly_temp_log_options(&temp_lo);
+    if (schema->nodetype == LYS_LEAFLIST) {
+        rc = lyd_create_term(schema, NULL, lyd_get_value(entry), strlen(lyd_get_value(entry)) * 8, 0, 1, NULL,
+                LY_VALUE_JSON, NULL, LYD_HINT_DATA, NULL, &found);
+    } else {
+        rc = lyd_path_list_predicate(entry, &keys, &buflen, &bufused, 0);
+        rc = rc ? rc : lyd_create_list2(schema, keys, strlen(keys), 1, &found);
+        free(keys);
+    }
+    ly_temp_log_options(prev_lo);
+    other = rc || lyd_compare_single(entry, found, 0);
+    lyd_free_tree(found);
+    return other;
+}
+
+static void lyd_diff_find_meta(const struct lyd_node *node, const char *name, struct lyd_meta **meta, struct lyd_attr **attr);
+
+/* Add the position of the node before a nested user-ordered node. */
+static LY_ERR
+cam_add_nested_position(struct lyd_node *node)
+{
+    const struct lyd_node *iter;
+    struct lyd_meta *meta = NULL;
+    uint32_t count = 0;
+    char pos[LY_NUMBER_MAXLEN];
+
+    /* count only from the last entry that has a position */
+    for (iter = node->prev; !meta && iter->next && (iter->schema == node->schema); iter = iter->prev) {
+        lyd_diff_find_meta(iter, "position", &meta, NULL);
+        ++count;
+    }
+    sprintf(pos, "%" PRIu32, count + (meta ? (uint32_t)strtoul(lyd_get_meta_value(meta), NULL, 10) : 0));
+    return lyd_new_meta(NULL, node, NULL, "yang:position", pos, LYD_NEW_VAL_STORE_ONLY, NULL);
+}
+
+/**
+ * @brief Create diff metadata for a nested user-ordered node with the effective operation "create".
+]=])
+replace_once([=[
+        meta_name = "yang:key";
+
+        if (node->prev->next && (node->prev->schema == node->schema)) {
+            LY_CHECK_GOTO(rc = lyd_path_list_predicate(node->prev, &dyn, &buflen, &bufused, 0), cleanup);
+]=] [=[
+        meta_name = "yang:key";
+
+        if (node->prev->next && (node->prev->schema == node->schema)) {
+            if (cam_needs_position(node->prev)) {
+                LY_CHECK_GOTO(rc = cam_add_nested_position(node), cleanup);
+            }
+            if (cam_no_predicate(node->prev)) {
+                goto cleanup;
+            }
+            LY_CHECK_GOTO(rc = lyd_path_list_predicate(node->prev, &dyn, &buflen, &bufused, 0), cleanup);
+]=])
+replace_once([=[
+        if (node->prev->next && (node->prev->schema == node->schema)) {
+            meta_val = lyd_get_value(node->prev);
+]=] [=[
+        if (node->prev->next && (node->prev->schema == node->schema)) {
+            if (cam_needs_position(node->prev)) {
+                LY_CHECK_GOTO(rc = cam_add_nested_position(node), cleanup);
+            }
+            meta_val = lyd_get_value(node->prev);
+]=])
+replace_once("            (lysc_is_dup_inst_list(node->schema) && position) || key);" "            position || key);")
+replace_once("            (lysc_is_dup_inst_list(node->schema) && position && orig_position) || (key && orig_key));"
+             "            ((position || key) && (orig_position || orig_key)));")
+
+# Entries whose keys are not settled yet are looked up like in a merge.
+replace_once("        if (lyd_find_sibling_first(siblings, parent, &match)) {"
+             "        if (cam_find_entry(siblings, parent, 0, &match)) {")
+replace_once("        r = lyd_find_sibling_first(siblings, target, match);"
+             "        r = cam_find_entry(siblings, target, options, match);")
+replace_once("lyd_diff_find_match(const struct lyd_node *siblings, const struct lyd_node *target, ly_bool defaults,"
+             "lyd_diff_find_match(const struct lyd_node *siblings, const struct lyd_node *target, uint16_t options,")
+replace_once(" * @param[in] defaults Whether to consider (or ignore) default values."
+             " * @param[in] options Diff options, of which the ones for default values and unsettled types matter.")
+replace_once("    if (*match && ((*match)->flags & LYD_DEFAULT) && !defaults) {"
+             "    if (*match && ((*match)->flags & LYD_DEFAULT) && !(options & LYD_DIFF_DEFAULTS)) {")
+replace_once([=[
+/**
+ * @brief Perform diff for all siblings at certain depth, recursively.
+]=] [=[
+/* Find the node to compare another one with. Both directions of a diff must use the same pairs
+ * of state entries, which are all in the table of the second tree. */
+static LY_ERR
+cam_find_compared(const struct lyd_node *siblings, const struct lyd_node *target, uint16_t options,
+        struct ly_ht **dup_inst, struct ly_ht **pairs, struct lyd_node **match)
+{
+    if (!lysc_is_dup_inst_list(target->schema)) {
+        return lyd_diff_find_match(siblings, target, options, dup_inst, match);
+    }
+    LY_CHECK_RET(cam_find_pair(siblings, target, (options & CAM_COMPARE_UNSETTLED) |
+            ((options & LYD_DIFF_DEFAULTS) ? 0 : CAM_COMPARE_GIVEN), pairs, match));
+    if (*match && ((*match)->flags & LYD_DEFAULT) && !(options & LYD_DIFF_DEFAULTS)) {
+        /* ignore default nodes */
+        *match = NULL;
+    }
+    return LY_SUCCESS;
+}
+
+/**
+ * @brief Perform diff for all siblings at certain depth, recursively.
+]=])
+replace_once("lyd_diff_find_match(second, iter_first, options & LYD_DIFF_DEFAULTS, &dup_inst_second,"
+             "cam_find_compared(second, iter_first, options, &dup_inst_second, &dup_inst_second,")
+replace_once("lyd_diff_find_match(first, iter_second, options & LYD_DIFF_DEFAULTS, &dup_inst_first,"
+             "cam_find_compared(first, iter_second, options, &dup_inst_first, &dup_inst_second,")
+replace_once("            if (lyd_compare_single(first, second, 0)) {"
+             "            if (lyd_compare_single(first, second, options & CAM_COMPARE_UNSETTLED)) {")
+replace_once("        if (lyd_compare_single(second, userord_item->inst[second_pos], comp_opts)) {"
+             "        if ((first_pos > second_pos) && (lysc_is_dup_inst_list(schema) ||
+                lyd_compare_single(second, userord_item->inst[second_pos], comp_opts))) {")
+foreach(place IN ITEMS "CREATE;second_pos" "DELETE;first_pos")
+    list(GET place 0 op)
+    list(GET place 1 pos)
+    replace_once("    if ((schema->nodetype == LYS_LIST) && !lysc_is_dup_inst_list(schema) &&
+            ((*op == LYD_DIFF_OP_REPLACE) || (*op == LYD_DIFF_OP_${op}))) {"
+                 "    if ((schema->nodetype == LYS_LIST) && !lysc_is_dup_inst_list(schema) &&
+            ((*op == LYD_DIFF_OP_REPLACE) || (*op == LYD_DIFF_OP_${op})) &&
+            !(${pos} && cam_no_predicate(userord_item->inst[${pos} - 1]))) {")
+    replace_once("    if (lysc_is_dup_inst_list(schema) && ((*op == LYD_DIFF_OP_REPLACE) || (*op == LYD_DIFF_OP_${op}))) {"
+                 "    if (((*op == LYD_DIFF_OP_REPLACE) || (*op == LYD_DIFF_OP_${op})) && (lysc_is_dup_inst_list(schema) ||
+            (${pos} && cam_needs_position(userord_item->inst[${pos} - 1])))) {")
+endforeach()
+# A diff starts with another node if the first one moves behind it.
+replace_once([=[
+            if (elem != diff_parent) {
+                LY_CHECK_RET(lyd_insert_after(elem, diff_parent));
+]=] [=[
+            if (elem != diff_parent) {
+                if (*diff == diff_parent) {
+                    *diff = diff_parent->next;
+                }
+                LY_CHECK_RET(lyd_insert_after(elem, diff_parent));
+]=])
+# These errors ended the comparison without being reported.
+foreach(call IN ITEMS "r = lyd_diff_attrs(iter_first, match_second, options, &op, &orig_default, &orig_value);"
+        "&value, &orig_value, &key, &orig_key, &position, &orig_position);")
+    replace_once("${call}
+            if (r && (r != LY_ENOT)) {"
+                 "${call}
+            if (r && (r != LY_ENOT)) {
+                rc = r;")
+endforeach()
+
+# Apply a diff. An unknown node has no metadata.
+replace_once([=[
+/**
+ * @brief Insert a diff node into a data tree.
+]=] [=[
+/* The entry of an ordered-by user list that was placed last, and the last one with a known
+ * position. In a diff, the next one comes after it, so its place is found without counting from
+ * the first entry each time. */
+struct cam_place {
+    const struct lyd_node *node;
+    const struct lyd_node *counted;
+    uint32_t pos;
+};
+
+/* Whether an entry has the text that a diff names it with, if there is one. */
+static LY_ERR
+cam_is_named(const struct lyd_node *entry, const char *text, ly_bool *same)
+{
+    char *keys = NULL;
+    size_t buflen = 0, bufused = 0;
+    LY_ERR rc = LY_SUCCESS;
+
+    if (!text) {
+        *same = 1;
+    } else if (entry->schema->nodetype == LYS_LEAFLIST) {
+        *same = !strcmp(lyd_get_value(entry), text);
+    } else {
+        rc = lyd_path_list_predicate(entry, &keys, &buflen, &bufused, 0);
+        *same = !rc && !strcmp(keys, text);
+        free(keys);
+    }
+    return rc;
+}
+
+/* Find the entry to insert another one after. If a diff has its position, a search for the text
+ * does not find it. In the position, there can be another entry if the data differs from that
+ * of the diff, so then take one that has the text, but that the search does not find either. */
+static LY_ERR
+cam_find_anchor(const struct lyd_node *first, const struct lyd_node *node, const char *text, uint32_t pos,
+        struct cam_place *place, struct lyd_node **anchor)
+{
+    const struct lysc_node *schema = node->schema, *key;
+    struct lyd_node *iter, *found = NULL;
+    ly_bool same, changes;
+    LY_ERR rc;
+
+    *anchor = NULL;
+    if (text && (text[0] || !pos)) {
+        rc = lyd_find_sibling_val(first, schema, text, 0, &found);
+        LY_CHECK_RET(rc && (rc != LY_ENOTFOUND), rc);
+        if (found && !pos && (found->flags & LYD_DEFAULT) && place->node && (place->node->schema == schema) &&
+                !strcmp(lyd_get_value(place->node), text)) {
+            /* the given entry with the value of a default one */
+            found = (struct lyd_node *)place->node;
+        }
+    }
+    if (pos) {
+        if (!place->counted || (place->counted->schema != schema) || (place->pos > pos)) {
+            lyd_find_sibling_val(first, schema, NULL, 0, &iter);
+            place->counted = iter;
+            place->pos = 1;
+        }
+        for (iter = (struct lyd_node *)place->counted; iter && (iter->schema == schema) && (place->pos < pos);
+                iter = iter->next) {
+            place->counted = iter->next;
+            ++place->pos;
+        }
+        if (iter && (iter->schema == schema) && (iter != node) && (iter != found)) {
+            LY_CHECK_RET(cam_is_named(iter, text, &same));
+            *anchor = same ? iter : NULL;
+        }
+        LY_CHECK_RET(*anchor, LY_SUCCESS);
+        LY_CHECK_RET(!text, LY_ENOTFOUND);
+    } else if (found) {
+        *anchor = found;
+        return LY_SUCCESS;
+    }
+
+    /* validation can give the entry a type that the search does not expect, or the other way round */
+    changes = (schema->nodetype == LYS_LEAFLIST) && cam_can_change(((const struct lysc_node_leaflist *)schema)->type);
+    for (key = lysc_node_child(schema); key && lysc_is_key(key); key = key->next) {
+        changes |= cam_can_change(((const struct lysc_node_leaf *)key)->type);
+    }
+    LY_CHECK_RET(!pos && !changes, LY_ENOTFOUND);
+    LYD_LIST_FOR_INST(first, schema, iter) {
+        if ((iter != node) && (iter != found)) {
+            LY_CHECK_RET(cam_is_named(iter, text, &same));
+            if (same) {
+                *anchor = iter;
+                return LY_SUCCESS;
+            }
+        }
+    }
+    *anchor = changes ? found : NULL;
+    return *anchor ? LY_SUCCESS : LY_ENOTFOUND;
+}
+
+/* Find the entry that a node of a diff changes. Of several equal ones, it is the one in the
+ * place that the diff has for it. Without a place, only the default flag changes. */
+static LY_ERR
+cam_find_applied(const struct lyd_node *first, const struct lyd_node *diff_node, struct ly_ht **dup_inst,
+        struct lyd_node **match)
+{
+    const uint32_t options = LYD_COMPARE_FULL_RECURSION | CAM_COMPARE_GIVEN;
+    struct lyd_meta *meta;
+    struct lyd_node *iter;
+    uint32_t pos;
+    LY_ERR rc;
+
+    if (!diff_node->schema || !lysc_is_dup_inst_list(diff_node->schema)) {
+        return lyd_diff_find_match(first, diff_node, 1, dup_inst, match);
+    }
+    lyd_diff_find_meta(diff_node, "orig-position", &meta, NULL);
+    if (!meta && (diff_node->schema->nodetype == LYS_LIST)) {
+        return lyd_diff_find_match(first, diff_node, 1, dup_inst, match);
+    }
+
+    pos = meta ? strtoul(lyd_get_meta_value(meta), NULL, 10) : 0;
+    LYD_LIST_FOR_INST(first, diff_node->schema, iter) {
+        if (meta ? !pos-- : ((iter->flags ^ diff_node->flags) & LYD_DEFAULT) &&
+                !lyd_compare_single(iter, diff_node, options)) {
+            break;
+        }
+    }
+    if (iter && (iter->schema == diff_node->schema) && !lyd_compare_single(iter, diff_node, options)) {
+        *match = iter;
+        return LY_SUCCESS;
+    }
+    /* the data differs from that of the diff */
+    rc = lyd_find_sibling_first(first, diff_node, match);
+    return (rc == LY_ENOTFOUND) ? LY_SUCCESS : rc;
+}
+
+/**
+ * @brief Insert a diff node into a data tree.
+]=])
+replace_once([=[
+ * the user-ordered instance will be inserted at the first position.
+ * @return err_info, NULL on success.
+]=] [=[
+ * the user-ordered instance will be inserted at the first position.
+ * @param[in] position Position of the anchor if its key or value may not be enough, otherwise 0.
+ * @param[in,out] place Last placed instance.
+ * @return err_info, NULL on success.
+]=])
+replace_once([=[
+lyd_diff_insert(struct lyd_node **first_node, struct lyd_node *parent_node, struct lyd_node *new_node,
+        const char *userord_anchor)
+]=] [=[
+lyd_diff_insert(struct lyd_node **first_node, struct lyd_node *parent_node, struct lyd_node *new_node,
+        const char *userord_anchor, uint32_t position, struct cam_place *place)
+]=])
+replace_once([=[
+        /* simply insert into parent, no other children */
+        if (userord_anchor) {
+]=] [=[
+        /* simply insert into parent, no other children */
+        if (userord_anchor || position) {
+]=])
+replace_once([=[
+    if (userord_anchor) {
+        /* find the anchor sibling */
+]=] [=[
+    if (userord_anchor || position) {
+        /* find the anchor sibling */
+]=])
+replace_once("            ret = lyd_find_sibling_val(*first_node, new_node->schema, userord_anchor, 0, &anchor);"
+             "            ret = cam_find_anchor(*first_node, new_node, userord_anchor, position, place, &anchor);")
+replace_once([=[
+        if (*first_node == new_node) {
+            *first_node = anchor;
+        }
+    } else {
+]=] [=[
+        if (*first_node == new_node) {
+            *first_node = anchor;
+        }
+        place->node = new_node;
+        if (place->counted == anchor) {
+            place->counted = new_node;
+            ++place->pos;
+        }
+    } else {
+]=])
+replace_once([=[
+            LY_CHECK_RET(lyd_insert_sibling(*first_node, new_node, first_node));
+        }
+    }
+]=] [=[
+            LY_CHECK_RET(lyd_insert_sibling(*first_node, new_node, first_node));
+        }
+        place->node = place->counted = new_node;
+        place->pos = 1;
+    }
+]=])
+replace_once([=[
+    mod = ly_ctx_get_module_implemented(LYD_CTX(node), "yang");
+    assert(mod);
+
+    /* go through all the metadata */
+]=] [=[
+    if (!diff_node->schema) {
+        return LY_SUCCESS;
+    }
+
+    mod = ly_ctx_get_module_implemented(LYD_CTX(node), "yang");
+    assert(mod);
+
+    /* go through all the metadata */
+]=])
+replace_once([=[
+ * @param[in,out] dup_inst Duplicate instance cache for all @p diff_node siblings.
+ * @return LY_ERR value.
+ */
+static LY_ERR
+lyd_diff_apply_r(struct lyd_node **first_node, struct lyd_node *parent_node, const struct lyd_node *diff_node,
+        lyd_diff_cb diff_cb, void *cb_data, struct ly_ht **dup_inst)
+{
+]=] [=[
+ * @param[in,out] dup_inst Duplicate instance cache for all @p diff_node siblings.
+ * @param[in,out] place Last placed instance of a user-ordered list among all @p diff_node siblings.
+ * @return LY_ERR value.
+ */
+static LY_ERR
+lyd_diff_apply_r(struct lyd_node **first_node, struct lyd_node *parent_node, const struct lyd_node *diff_node,
+        lyd_diff_cb diff_cb, void *cb_data, struct ly_ht **dup_inst, struct cam_place *place)
+{
+    struct cam_place child_place = {0};
+    uint32_t position = 0;
+]=])
+replace_once([=[
+        meta = lyd_find_meta(diff_node->meta, NULL, meta_str);
+        LY_CHECK_ERR_RET(!meta, LOGERR_META(ctx, meta_str, diff_node), LY_EINVAL);
+        str_val = lyd_get_meta_value(meta);
+
+        /* insert/move the node */
+        if (str_val[0]) {
+            r = lyd_diff_insert(first_node, parent_node, match, str_val);
+        } else {
+            r = lyd_diff_insert(first_node, parent_node, match, NULL);
+        }
+]=] [=[
+        if (!lysc_is_dup_inst_list(diff_node->schema)) {
+            lyd_diff_find_meta(diff_node, "position", &meta, NULL);
+            position = meta ? strtoul(lyd_get_meta_value(meta), NULL, 10) : 0;
+        }
+        meta = lyd_find_meta(diff_node->meta, NULL, meta_str);
+        LY_CHECK_ERR_RET(!meta && !position, LOGERR_META(ctx, meta_str, diff_node), LY_EINVAL);
+        str_val = meta ? lyd_get_meta_value(meta) : NULL;
+
+        /* insert/move the node */
+        if (position || str_val[0]) {
+            r = lyd_diff_insert(first_node, parent_node, match, str_val, position, place);
+        } else {
+            r = lyd_diff_insert(first_node, parent_node, match, NULL, 0, place);
+        }
+]=])
+replace_once([=[
+                *first_node = (*first_node)->next;
+            }
+            lyd_free_tree(match);
+]=] [=[
+                *first_node = (*first_node)->next;
+            }
+            place->node = place->counted = NULL;
+            if (lysc_is_dup_inst_list(match->schema)) {
+                /* it can have the node */
+                lyd_dup_inst_free(*dup_inst);
+                *dup_inst = NULL;
+            }
+            lyd_free_tree(match);
+]=])
+# State data can have equal entries. The cache of these does not know which ones stay in place.
+set(find "LY_CHECK_RET(lyd_diff_find_match(*first_node, diff_node, 1, dup_inst, &match));")
+string(REPLACE "${find}" "LY_CHECK_RET(cam_find_applied(*first_node, diff_node, dup_inst, &match));" source "${source}")
+# An entry that moves can also become a given one.
+replace_once([=[
+            if (op == LYD_DIFF_OP_CREATE) {
+                lyd_free_tree(match);
+            }
+            return r;
+        }
+]=] [=[
+            if (op == LYD_DIFF_OP_CREATE) {
+                lyd_free_tree(match);
+            }
+            return r;
+        }
+        if (match->schema->nodetype == LYS_LEAFLIST) {
+            match->flags = (match->flags & ~LYD_DEFAULT) | (diff_node->flags & LYD_DEFAULT);
+        }
+]=])
+# A moved state entry keeps its nodes, of which the types or implicit ones can differ.
+replace_once([=[
+        LY_CHECK_RET(diff_cb(diff_node, match, cb_data));
+    }
+]=] [=[
+        LY_CHECK_RET(diff_cb(diff_node, match, cb_data));
+    }
+    if ((op == LYD_DIFF_OP_REPLACE) && lysc_is_dup_inst_list(diff_node->schema)) {
+        return LY_SUCCESS;
+    }
+]=])
+# The text of a value is not enough to give it another type of a union.
+replace_once("                r = lyd_change_term(match, lyd_get_value(diff_node));"
+             "                r = lyd_change_term_val(match, &((struct lyd_node_term *)diff_node)->value, 0, 0);")
+replace_once("diff_child, diff_cb, cb_data, &child_dup_inst);" "diff_child, diff_cb, cb_data, &child_dup_inst,
+                &child_place);")
+replace_once([=[
+    const struct lyd_node *root;
+    struct ly_ht *dup_inst = NULL;
+    LY_ERR ret = LY_SUCCESS;
+
+    LY_LIST_FOR(diff, root) {
+        if (mod && (lyd_owner_module(root) != mod)) {
+            /* skip data nodes from different modules */
+            continue;
+        }
+
+        /* apply relevant nodes from the diff datatree */
+        ret = lyd_diff_apply_r(data, NULL, root, diff_cb, cb_data, &dup_inst);
+]=] [=[
+    const struct lyd_node *root;
+    struct ly_ht *dup_inst = NULL;
+    struct cam_place place = {0};
+    LY_ERR ret = LY_SUCCESS;
+
+    LY_LIST_FOR(diff, root) {
+        if (mod && (lyd_owner_module(root) != mod)) {
+            /* skip data nodes from different modules */
+            continue;
+        }
+
+        /* apply relevant nodes from the diff datatree */
+        ret = lyd_diff_apply_r(data, NULL, root, diff_cb, cb_data, &dup_inst, &place);
+]=])
+# Merge looks for conflicts with a diff, in which values that can be the same are.
+string(APPEND source [=[
+
+LY_ERR
+cam_diff_merge(const struct lyd_node *target, const struct lyd_node *source, struct lyd_node **diff)
+{
+    return lyd_diff(target, source, CAM_COMPARE_UNSETTLED, 0, diff);
+}
+]=])
+file(WRITE "${diff}" "${source}")
 
 # The size of a leafref value in LYB comes from its target. Without one, the
 # value of an annotation cannot be read, not even to skip it.
@@ -6637,6 +8098,38 @@ LIBYANG_API_DEF ly_bool
 lyd_is_default(const struct lyd_node *node)
 ]=])
 replace_once("!lysc_value_cmp(node->schema, node, &leaf->dflt, lyd_get_value(node))" "cam_has_default(node, &leaf->dflt)")
+# The hash of equal nodes is the same, so use the one of the pointer to tell them apart.
+replace_once([=[
+LY_ERR
+lyd_dup_inst_next(struct lyd_node **inst, struct ly_ht **dup_inst_ht)
+]=] [=[
+/* Get the set that starts with a node, or add it. */
+struct lyd_dup_inst *
+cam_get_item(struct ly_ht **items, const struct lyd_node *node)
+{
+    uint32_t hash = lyht_hash((const char *)&node, sizeof node);
+    struct lyd_dup_inst **found, *item;
+
+    if (!*items) {
+        *items = lyht_new(2, sizeof item, lyht_dup_inst_ht_equal_cb, NULL, 1);
+        LY_CHECK_RET(!*items, NULL);
+    } else if (!lyht_find(*items, &node, hash, (void **)&found)) {
+        return *found;
+    }
+
+    item = calloc(1, sizeof *item);
+    LY_CHECK_RET(!item, NULL);
+    if (ly_set_new(&item->set) || ly_set_add(item->set, node, 1, NULL) || lyht_insert(*items, &item, hash, NULL)) {
+        ly_set_free(item->set, NULL);
+        free(item);
+        return NULL;
+    }
+    return item;
+}
+
+LY_ERR
+lyd_dup_inst_next(struct lyd_node **inst, struct ly_ht **dup_inst_ht)
+]=])
 replace_once("!lysc_value_cmp(node->schema, node, &llist->dflts[u], lyd_get_value(node))" "cam_has_default(node, &llist->dflts[u])")
 file(WRITE "${values}" "${source}")
 

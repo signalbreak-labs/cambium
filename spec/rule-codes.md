@@ -15,7 +15,7 @@ Every Cambium error carries a stable `CAMBIUM_E####` rule code. Codes are assign
 | `CAMBIUM_E0000` | Unknown | (fallback) | Unclassified internal error. |
 | `CAMBIUM_E0001` | Context | new context · set search path · load module · schema tree / schema path lookup | Context/schema setup failed (e.g. module not found, bad search dir, missing schema path, module load after the context froze). |
 | `CAMBIUM_E0002` | Parse | parse · parse with validation · parse op | Parsing failed due to malformed data, unknown schema (strict mode), invalid UTF-8, illegal source characters including interior NUL, or validation during parsing. |
-| `CAMBIUM_E0003` | Validate | validate · merge | RFC-7950 validation failed (`must`/`when`, `mandatory`, leafref, type restriction); also a `merge` conflict where both trees set the same leaf to different values. |
+| `CAMBIUM_E0003` | Validate | validate · merge | RFC-7950 validation failed (`must`/`when`, `mandatory`, leafref, type restriction); also a `merge` conflict where both trees set the same leaf, `anydata` or `anyxml` node to different values. |
 | `CAMBIUM_E0004` | Serialize | serialize | Serialization to XML/JSON failed. |
 | `CAMBIUM_E0005` | OrderedList | user-ordered list lookup + positional ops | A path/positional list op failed (path not found, index out of range, non-user-ordered target). |
 | `CAMBIUM_E0006` | DataPath | new path · get · set value · remove path · select (xpath) | A data-tree access/mutation by path or XPath failed: path not found or not creatable, invalid path/XPath expression, or a type-invalid value on `set_value`/`new_path`. |

@@ -67,7 +67,9 @@ static const char *cam_lyd_get_meta_value(const struct lyd_meta *meta) {
 // libyang metadata lookups.
 static const char *cam_cstr_yang(void) { return "yang"; }
 static const char *cam_cstr_operation(void) { return "operation"; }
-static const char *cam_cstr_orig_value(void) { return "orig-value"; }
+
+// The patched engine has this next to lyd_diff_siblings.
+LY_ERR cam_diff_merge(const struct lyd_node *target, const struct lyd_node *source, struct lyd_node **diff);
 
 // The ly_set dnodes member is a union; cgo sees it as opaque, so access it
 // through a tiny helper. The set does not own the pointed-to nodes.
@@ -1424,6 +1426,28 @@ func (t *RawDataTree) DiffApply(diff *RawDataDiff) error {
 
 // Diff computes the yang-patch-shaped diff from this tree to another.
 func (t *RawDataTree) Diff(other *RawDataTree, defaults bool) (*RawDataDiff, error) {
+	var options C.uint16_t
+	if defaults {
+		options = C.uint16_t(C.LYD_DIFF_DEFAULTS)
+	}
+	return t.diff(other, func(first, second *C.struct_lyd_node, diff **C.struct_lyd_node) C.LY_ERR {
+		return C.lyd_diff_siblings(first, second, options, diff)
+	})
+}
+
+// MergeDiff computes what a merge of source would change in this tree. Values
+// that are the same after validation, such as 1.50 and the number 1.5 in a
+// union, are not in it.
+func (t *RawDataTree) MergeDiff(source *RawDataTree) (*RawDataDiff, error) {
+	return t.diff(source, func(first, second *C.struct_lyd_node, diff **C.struct_lyd_node) C.LY_ERR {
+		return C.cam_diff_merge(first, second, diff)
+	})
+}
+
+func (t *RawDataTree) diff(
+	other *RawDataTree,
+	compute func(first, second *C.struct_lyd_node, diff **C.struct_lyd_node) C.LY_ERR,
+) (*RawDataDiff, error) {
 	defer pinToOSThread()()
 	defer runtime.KeepAlive(t)
 	defer runtime.KeepAlive(t.owner)
@@ -1442,14 +1466,10 @@ func (t *RawDataTree) Diff(other *RawDataTree, defaults bool) (*RawDataDiff, err
 	if t.ctx != other.ctx {
 		return nil, fmt.Errorf("diff requires both trees to share the same context")
 	}
-	var options C.uint16_t
-	if defaults {
-		options = C.uint16_t(C.LYD_DIFF_DEFAULTS)
-	}
 	first := C.lyd_first_sibling(t.tree)
 	second := C.lyd_first_sibling(other.tree)
 	var diff *C.struct_lyd_node
-	rc := C.lyd_diff_siblings(first, second, options, &diff) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+	rc := compute(first, second, &diff)
 	if rc != C.LY_SUCCESS {
 		return nil, lyError(t.ctx, "diff", int(rc))
 	}
@@ -1477,9 +1497,8 @@ type RawDiffEdit struct {
 	Path          string
 	Value         string
 	ValueOK       bool
-	OldValue      string // of a leaf with another value
-	OldValueOK    bool
 	IsUserOrdered bool
+	ReplacesValue bool // of a leaf, anydata or anyxml node, not the place of an entry
 }
 
 // RawDataDiff owns a yang-patch-shaped diff tree returned by RawDataTree.Diff.
@@ -1576,24 +1595,18 @@ func (d *RawDataDiff) collectEdits(node *C.struct_lyd_node, yangMod *C.struct_ly
 					valueOK = true
 				}
 			}
-			// In a leaf-list, this annotation has the value of another entry.
-			var oldValue string
-			var old *C.struct_lyd_meta
-			if op == RawDiffOpReplace && schema != nil && uint16(schema.nodetype) == C.LYS_LEAF {
-				old = C.lyd_find_meta(cur.meta, yangMod, C.cam_cstr_orig_value())
-			}
-			if old != nil {
-				oldValue = C.GoString(C.cam_lyd_get_meta_value(old))
-			}
+			// The nodes in a moved entry inherit its operation, but keep their values.
+			replacesValue := op == RawDiffOpReplace && schema != nil &&
+				uint16(schema.nodetype)&(C.LYS_LEAF|C.LYS_ANYDATA) != 0 &&
+				C.lyd_find_meta(cur.meta, yangMod, C.cam_cstr_operation()) != nil
 			isUserOrdered := schema != nil && isUserOrderedSchema(uint16(schema.nodetype), uint32(schema.flags))
 			*out = append(*out, RawDiffEdit{
 				Op:            op,
 				Path:          path,
 				Value:         value,
 				ValueOK:       valueOK,
-				OldValue:      oldValue,
-				OldValueOK:    old != nil,
 				IsUserOrdered: isUserOrdered,
+				ReplacesValue: replacesValue,
 			})
 		}
 		if child := C.cam_lyd_child(cur); child != nil {
