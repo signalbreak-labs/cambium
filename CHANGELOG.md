@@ -160,7 +160,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   out like defaults that validation adds. Reading the data again could then
   select the default case of a choice, or fail because a mandatory choice had no
   data. `WithDefaultsTrim` now also leaves out leaves and leaf-list entries with
-  the default value in LYB without `Shrink`.
+  the default value in LYB without `Shrink`. In all formats, it keeps a union
+  value of another member type than the default, such as `"1"` in JSON_IETF if
+  the default is the number `1`.
 
 - LYB output with `WithDefaultsAllTagged` can be read again if the context has
   `ietf-netconf-with-defaults`. It had tags in a form that ended the process of

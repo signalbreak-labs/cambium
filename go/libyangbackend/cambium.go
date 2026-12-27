@@ -130,7 +130,8 @@ const (
 	// WithDefaultsAll prints all the default nodes that the tree has. Validation
 	// and AddDefaults add them.
 	WithDefaultsAll
-	// WithDefaultsAllTagged tags defaults with ietf-netconf-with-defaults.
+	// WithDefaultsAllTagged also tags defaults with ietf-netconf-with-defaults
+	// in XML and JSON.
 	WithDefaultsAllTagged
 )
 

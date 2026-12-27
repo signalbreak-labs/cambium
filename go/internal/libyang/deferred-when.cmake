@@ -6305,3 +6305,38 @@ replace_range("    if (wd_mod) {
 " "    /* write all the node metadata */
 " "")
 file(WRITE "${printer}" "${source}")
+
+# WithDefaultsTrim left out the string "1" of a union if the default is the number 1,
+# because their text is the same. Reading the data again gave the number.
+set(values "${directory}/tree_data_common.c")
+file(SHA256 "${values}" digest)
+if(NOT digest STREQUAL "4bd1676f5fdf334ed7f8f0a7261ec61c84209a60a305c026750e051268fd1a37")
+    message(FATAL_ERROR "Review the libyang default value workaround for this version")
+endif()
+file(READ "${values}" source)
+replace_once([=[
+LIBYANG_API_DEF ly_bool
+lyd_is_default(const struct lyd_node *node)
+]=] [=[
+static ly_bool
+cam_has_default(const struct lyd_node *node, const struct lysc_value *dflt)
+{
+    const struct lyd_value *value = &((const struct lyd_node_term *)node)->value;
+    const struct lysc_type *member = NULL;
+
+    if (lysc_value_cmp(node->schema, node, dflt, lyd_get_value(node))) {
+        return 0;
+    } else if (value->realtype->basetype != LY_TYPE_UNION) {
+        return 1;
+    }
+    lyd_value_validate3(node->schema, dflt->str, strlen(dflt->str), LY_VALUE_SCHEMA_RESOLVED, dflt->prefixes,
+            LYD_HINT_SCHEMA, node, 0, &member, NULL);
+    return member == value->subvalue->value.realtype;
+}
+
+LIBYANG_API_DEF ly_bool
+lyd_is_default(const struct lyd_node *node)
+]=])
+replace_once("!lysc_value_cmp(node->schema, node, &leaf->dflt, lyd_get_value(node))" "cam_has_default(node, &leaf->dflt)")
+replace_once("!lysc_value_cmp(node->schema, node, &llist->dflts[u], lyd_get_value(node))" "cam_has_default(node, &llist->dflts[u])")
+file(WRITE "${values}" "${source}")

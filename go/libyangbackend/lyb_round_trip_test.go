@@ -85,7 +85,10 @@ func TestCompactLYBKeepsGivenData(t *testing.T) {
  md:annotation note {type string;}
  container c {leaf x {type string; default X;} leaf-list n {type uint8; default 2; default 1;} container in {leaf y {type string; default Y;}}}
  anydata a;
- container p {presence "given"; leaf-list u {type uint8; ordered-by user; default 1;}}
+ container p {
+  presence "given"; leaf-list u {type uint8; ordered-by user; default 1;}
+  leaf one {type union {type uint8; type string;} default 1;} leaf-list ones {type union {type uint8; type string;} ordered-by user; default 1;}
+ }
 }`)
 	const (
 		added    = `"x":"X","n":[1,2],"in":{"y":"Y"}`
@@ -114,6 +117,8 @@ func TestCompactLYBKeepsGivenData(t *testing.T) {
 		{"trimmed container with metadata", `{"m:c":{"@":{"m:note":"n"},"x":"X"},"m:a":{"m:c":{"@":{"m:note":"n"}}}}`, true, trim, `{"m:c":{"@":{"m:note":"n"}},"m:a":{"c":{"@":{"m:note":"n"}}}}`},
 		{"trimmed entries", `{"m:c":{"n":[1,3]},"m:p":{"u":[2,1,3,1]}}`, true, trim, `{"m:c":{"n":[3]},"m:p":{"u":[2,3]}}`},
 		{"trimmed last entry", `{"m:p":{"u":[2,1]}}`, true, trim, `{"m:p":{"u":[2]}}`},
+		{"trimmed union", `{"m:p":{"one":1,"ones":[1,2]}}`, true, trim, `{"m:p":{"ones":[2]}}`},
+		{"trimmed union with another member type", `{"m:p":{"one":"1","ones":["1",1]}}`, true, trim, `{"m:p":{"one":"1","ones":["1"]}}`},
 		{"trimmed", `{"m:c":{"x":"X","n":[3]}}`, true, trim, `{"m:c":{"n":[3]}}`},
 	} {
 		for _, shrink := range []bool{true, false} {
@@ -135,6 +140,12 @@ func TestCompactLYBKeepsGivenData(t *testing.T) {
 				defer again.Close()
 				if got := dataWithDefaults(t, again, cambium.FormatJSONIETF); got != tc.want {
 					t.Errorf("got %s, want %s", got, tc.want)
+				}
+				if tc.defaults == trim && !strings.Contains(tc.doc, "m:note") {
+					trimmed, err := tree.Serialize(cambium.FormatJSONIETF, cambium.SerializeFlags{Siblings: true, Shrink: true, WithDefaults: trim})
+					if err != nil || string(trimmed) != tc.want {
+						t.Errorf("JSON_IETF: got %s %v, want %s", trimmed, err, tc.want)
+					}
 				}
 				if tc.defaults == trim || shrink && strings.Contains(tc.doc, "with-defaults:default") {
 					return // compact LYB has no mark for an added default that it keeps
