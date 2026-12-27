@@ -1405,6 +1405,34 @@ cam_is_hidden(const struct lyd_node *node)
 /* Whether the evaluation of a type has met a node whose condition is not decided. */
 static THREAD_LOCAL ly_bool cam_met_pending;
 
+/* The node that has the data in which a node is validated: anydata, or one with mounted
+ * data. NULL is the document. */
+static const struct lyd_node *
+cam_validated_in(const struct lyd_node *node)
+{
+    if (!node) {
+        /* the document root, which is the context of a condition on a top-level uses */
+        return NULL;
+    }
+    while (node->parent && !(node->flags & LYD_EXT) &&
+            !(node->parent->schema && (node->parent->schema->nodetype & LYD_NODE_ANY))) {
+        node = node->parent;
+    }
+    return node->parent;
+}
+
+/* Whether validation still has to evaluate the condition of a node. It never does that
+ * inside anydata. */
+static ly_bool
+cam_when_pending(const struct lyd_node *node)
+{
+    if (!node->schema || (node->flags & LYD_WHEN_TRUE) || !lysc_has_when(node->schema)) {
+        return 0;
+    }
+    node = cam_validated_in(node);
+    return !node || !node->schema || !(node->schema->nodetype & LYD_NODE_ANY);
+}
+
 static ly_bool
 cam_when_hides(const struct lyxp_set *set, const struct lyd_node *node)
 {
@@ -1418,7 +1446,7 @@ cam_when_hides(const struct lyxp_set *set, const struct lyd_node *node)
 
     /* A missing mandatory node is represented by an opaque dummy. */
     schema = lyd_node_schema(node);
-    if (schema && cam_when_governs(set->when, schema)) {
+    if (schema && cam_when_governs(set->when, schema) && (cam_validated_in(node) == cam_validated_in(set->when_node))) {
         return 1;
     }
     schema = lyd_node_schema(set->when_node);
@@ -1549,24 +1577,6 @@ static LY_ERR cam_read_node(const struct lyxp_set *set, const struct lyxp_set *a
 
 /**
  * @brief Cast nodes recursively to one string @p str.
-]=])
-replace_once([=[
-    if ((set->root_type == LYXP_NODE_ROOT_CONFIG) && node && node->schema && (node->schema->flags & LYS_CONFIG_R)) {
-        return LY_SUCCESS;
-    }
-
-    if (!node) {
-        /* fake container */
-]=] [=[
-    if ((set->root_type == LYXP_NODE_ROOT_CONFIG) && node && node->schema && (node->schema->flags & LYS_CONFIG_R)) {
-        return LY_SUCCESS;
-    }
-    if (node && cam_when_hides(set, node)) {
-        return LY_SUCCESS;
-    }
-
-    if (!node) {
-        /* fake container */
 ]=])
 # The value of a union was read as a reference whatever its type, which crashed.
 # Targets were returned in reverse, even if the expression must not see them. A
@@ -1872,7 +1882,7 @@ replace_once([=[
         return LY_ENOT;
     }
     if (node != set->when_node) {
-        ly_bool pending = !(node->flags & LYD_WHEN_TRUE) && lysc_has_when(schema);
+        ly_bool pending = cam_when_pending(node);
 
         if (cam_when_hides(set, node)) {
             return LY_ENOT;
@@ -1886,9 +1896,7 @@ replace_once([=[
                 if (cam_when_hides(set, p)) {
                     return LY_ENOT;
                 }
-                if (!(p->flags & LYD_WHEN_TRUE) && lysc_has_when(p->schema)) {
-                    pending = 1;
-                }
+                pending |= cam_when_pending(p);
             }
         }
         if (pending && !(options & LYXP_IGNORE_WHEN)) {
@@ -2584,8 +2592,7 @@ replace_once([=[
             /* when check */
             if ((sub->flags & CAM_HIDDEN) || ((search || (sub != set->when_node)) && cam_when_hides(set, sub))) {
                 continue;
-            } else if ((sub != set->when_node) && sub->schema && lysc_has_when(sub->schema) &&
-                    !(sub->flags & LYD_WHEN_TRUE)) {
+            } else if ((sub != set->when_node) && cam_when_pending(sub)) {
                 if (!(options & LYXP_IGNORE_WHEN)) {
                     ret = LY_EINCOMPLETE;
                     goto cleanup;
@@ -2917,25 +2924,6 @@ replace_once([=[
     }
     assert(!set_sort(set));
 ]=])
-
-# The string of anydata had the whole document in it, and anydata without
-# content crashed.
-replace_range("            any = (struct lyd_node_any *)node;"
-              "                rc = cast_string_realloc(set->ctx, indent * 2 + strlen(line) + 1, str, used, size);" [=[
-            rc = lyd_any_value_str(node, LYD_XML, &buf);
-            LY_CHECK_ERR_RET(rc, free(buf), rc);
-
-            for (line = buf ? strtok_r(buf, "\n", &ptr) : NULL; line; line = strtok_r(NULL, "\n", &ptr)) {
-]=])
-replace_once([=[            } while ((line = strtok_r(NULL, "\n", &ptr)));]=] "            }")
-replace_once([=[
-    struct lyd_node_any *any;
-    LY_ERR rc;
-
-    if ((set->root_type == LYXP_NODE_ROOT_CONFIG)]=] [=[
-    LY_ERR rc;
-
-    if ((set->root_type == LYXP_NODE_ROOT_CONFIG)]=])
 
 # Summing stops at a node without a string value. Free the item first.
 replace_once([=[
@@ -3334,14 +3322,14 @@ replace_once([=[
 ]=])
 replace_once([=[
     if (node != set->when_node) {
-        ly_bool pending = !(node->flags & LYD_WHEN_TRUE) && lysc_has_when(schema);
+        ly_bool pending = cam_when_pending(node);
 ]=] [=[
     if ((node_type == LYXP_NODE_TEXT) && cam_when_hides(set, node)) {
         /* a dummy context node has no value */
         return LY_ENOT;
     }
     if (node != set->when_node) {
-        ly_bool pending = !(node->flags & LYD_WHEN_TRUE) && lysc_has_when(schema);
+        ly_bool pending = cam_when_pending(node);
 ]=])
 replace_once("                (axis == LYXP_AXIS_FOLLOWING) || (axis == LYXP_AXIS_PRECEDING)) {
             for ("
@@ -4297,37 +4285,6 @@ replace_once([=[
 ]=])
 # An identity has the text with the prefix of the module that has the expression.
 replace_once([=[
-            value_str = lyd_get_value(node);
-
-            /* print indent */
-]=] [=[
-            LY_CHECK_RET(node->schema ? cam_identity_text(set, &((struct lyd_node_term *)node)->value, &buf) : LY_SUCCESS,
-                    LY_EMEM);
-            value_str = buf ? buf : lyd_get_value(node);
-
-            /* print indent */
-]=])
-replace_once([=[
-            LY_CHECK_RET(cast_string_realloc(set->ctx, indent * 2 + strlen(value_str) + 1, str, used, size));
-]=] [=[
-            rc = cast_string_realloc(set->ctx, indent * 2 + strlen(value_str) + 1, str, used, size);
-            LY_CHECK_ERR_RET(rc, free(buf), rc);
-]=])
-replace_once([=[
-                sprintf(*str + (*used - 1), "%s\n", value_str);
-                *used += strlen(value_str) + 1;
-            }
-
-            break;
-]=] [=[
-                sprintf(*str + (*used - 1), "%s\n", value_str);
-                *used += strlen(value_str) + 1;
-            }
-
-            free(buf);
-            break;
-]=])
-replace_once([=[
         *str = strdup(lyd_get_meta_value(set->val.meta[0].meta));
         if (!*str) {
 ]=] [=[
@@ -4405,28 +4362,20 @@ replace_once("(axis == LYXP_AXIS_CHILD) && !all_desc &&
              "(axis == LYXP_AXIS_CHILD) && !all_desc &&
             (set->type == LYXP_SET_NODE_SET) && !(options & CAM_CHECK_PARENTS)) {")
 
-# The value of an element includes the nodes below it. Wait for the ones that have
-# text and whose condition is still open. Nodes without text add nothing, not even
-# the white space around it. Conditions inside anydata and mounted data are not
-# resolved together with the rest, so there is nothing to wait for.
+# The value of an element is the text of the nodes below it (XPath 1.0, section 5.2), but
+# it had indentation, line breaks and the tags of anydata in it. Wait for the nodes that
+# have text and whose condition is still open. Conditions inside anydata and mounted data
+# are not resolved together with the rest, so there is nothing to wait for.
 replace_once([=[
+ * @param[in] indent Current indent.
+]=] "")
+replace_once("cast_string_recursive(node, set, 0, str, &used, &size)" "cast_string_recursive(node, set, str, &used, &size)")
+replace_range([=[
 static LY_ERR
-cast_string_recursive(const struct lyd_node *node, struct lyxp_set *set, uint32_t indent, char **str, uint32_t *used,
+cast_string_recursive(]=] [=[
+/**
+ * @brief Cast an element into a string.
 ]=] [=[
-static const struct lyd_node *
-cam_validated_in(const struct lyd_node *node)
-{
-    if (!node) {
-        /* the document root, which is the context of a condition on a top-level uses */
-        return NULL;
-    }
-    while (node->parent && !(node->flags & LYD_EXT) &&
-            !(node->parent->schema && (node->parent->schema->nodetype & LYD_NODE_ANY))) {
-        node = node->parent;
-    }
-    return node->parent;
-}
-
 /* Whether a node or a node below it has text that the expression can access. */
 static ly_bool
 cam_has_text(const struct lyd_node *node, const struct lyxp_set *set)
@@ -4437,14 +4386,14 @@ cam_has_text(const struct lyd_node *node, const struct lyxp_set *set)
     if (cam_when_hides(set, node) ||
             ((set->root_type == LYXP_NODE_ROOT_CONFIG) && node->schema && (node->schema->flags & LYS_CONFIG_R))) {
         return 0;
-    } else if (node->schema && (node->schema->nodetype & LYD_NODE_ANY)) {
+    } else if (node->schema && (node->schema->nodetype & LYD_NODE_ANY) && !lyd_child_any(node)) {
         value = ((const struct lyd_node_any *)node)->value;
-        return ((const struct lyd_node_any *)node)->child || (value && value[0]);
+        return value && value[0];
     } else if (node->schema ? (node->schema->nodetype & LYD_NODE_TERM) : !lyd_child(node)) {
         value = lyd_get_value(node);
         return !value || value[0];
     }
-    LY_LIST_FOR(lyd_child(node), child) {
+    LY_LIST_FOR(lyd_child_any(node), child) {
         if (cam_has_text(child, set)) {
             return 1;
         }
@@ -4487,22 +4436,54 @@ cam_identity_text(const struct lyxp_set *set, struct lyd_value *value, char **te
 }
 
 static LY_ERR
-cast_string_recursive(const struct lyd_node *node, struct lyxp_set *set, uint32_t indent, char **str, uint32_t *used,
-]=])
-replace_once([=[
-    if (node && cam_when_hides(set, node)) {
+cast_string_recursive(const struct lyd_node *node, struct lyxp_set *set, char **str, uint32_t *used, uint32_t *size)
+{
+    const struct lyd_node *child = NULL;
+    enum lyxp_node_type child_type = 0;
+    const char *value;
+    char *text = NULL;
+    LY_ERR rc;
+
+    if (!node) {
+        while (!moveto_axis_node_next(&child, &child_type, NULL, set->root_type, LYXP_AXIS_CHILD, set)) {
+            LY_CHECK_RET(cast_string_recursive(child, set, str, used, size));
+        }
         return LY_SUCCESS;
     }
-]=] [=[
-    if (node && !cam_has_text(node, set)) {
+
+    if (!cam_has_text(node, set)) {
         return LY_SUCCESS;
     }
-    if (set->when_wait && node && (node != set->when_node) && node->schema && lysc_has_when(node->schema) &&
+    if (set->when_wait && (node != set->when_node) && node->schema && lysc_has_when(node->schema) &&
             !(node->flags & LYD_WHEN_TRUE) && (cam_validated_in(node) == cam_validated_in(set->when_node))) {
         return LY_EINCOMPLETE;
     }
-]=])
 
+    if (lyd_child_any(node)) {
+        LY_LIST_FOR(lyd_child_any(node), child) {
+            LY_CHECK_RET(cast_string_recursive(child, set, str, used, size));
+        }
+        return LY_SUCCESS;
+    }
+
+    if (node->schema && (node->schema->nodetype & LYD_NODE_ANY)) {
+        value = ((const struct lyd_node_any *)node)->value;
+    } else {
+        LY_CHECK_RET(node->schema ? cam_identity_text(set, &((struct lyd_node_term *)node)->value, &text) : LY_SUCCESS,
+                LY_EMEM);
+        value = text ? text : lyd_get_value(node);
+    }
+    LY_CHECK_ERR_RET(!value, LOGMEM(set->ctx), LY_EMEM);
+    rc = cast_string_realloc(set->ctx, strlen(value), str, used, size);
+    if (!rc) {
+        strcpy(*str + (*used - 1), value);
+        *used += strlen(value);
+    }
+    free(text);
+    return rc;
+}
+
+]=])
 # A string has the digits that identify a number, not one decimal. Text is only
 # a number if XPath can write it, which leaves out "1e3", "+1" and "inf".
 # Rounding used a cast to an integer, which goes toward zero.
@@ -4925,6 +4906,48 @@ replace_once([=[
 
     return cam_find_schema(parent, mod, name, name_len, options);
 }
+]=])
+# The content of anydata is data of its own (RFC 7950 section 7.10). An absolute path from
+# there went to the nodes outside of it.
+replace_once([=[
+const struct lyd_node *
+lyxp_node_first_doc_root_child(const struct lyd_node *cur_node, const struct lyd_node *tree)
+{
+]=] [=[
+/* The top-level node above the node in the data that it is in. */
+static const struct lyd_node *
+cam_top_node(const struct lyd_node *node)
+{
+    while (node->parent && !(node->parent->schema && (node->parent->schema->nodetype & LYD_NODE_ANY))) {
+        node = node->parent;
+    }
+    return node;
+}
+
+const struct lyd_node *
+lyxp_node_first_doc_root_child(const struct lyd_node *cur_node, const struct lyd_node *tree)
+{
+]=])
+replace_once([=[
+        /* search in all the trees */
+        first = lyd_first_sibling(top_node);
+]=] [=[
+        /* search in all the trees */
+        first = lyd_first_sibling(cam_top_node(cur_node));
+]=])
+replace_once([=[
+        while (tree->parent) {
+            tree = tree->parent;
+        }
+        tree = lyd_first_sibling(tree);
+]=] [=[
+        while (tree->parent) {
+            tree = tree->parent;
+        }
+        if (cur_node && cam_top_node(cur_node)->parent) {
+            tree = cam_top_node(cur_node);
+        }
+        tree = lyd_first_sibling(tree);
 ]=])
 file(WRITE "${xpath}" "${source}")
 
@@ -5894,7 +5917,7 @@ cam_union_member(const struct ly_ctx *ctx, const struct lysc_type_union *type, u
     return (rc == LY_EINCOMPLETE) ? LY_SUCCESS : rc;
 }
 
-/* Give the value of a union the first type that accepts its text. */
+/* Give the value of a union the first type that accepts its text. A path stays as it is. */
 LY_ERR
 cam_union_reset(const struct ly_ctx *ctx, struct lyd_value *value)
 {
@@ -5903,6 +5926,9 @@ cam_union_reset(const struct ly_ctx *ctx, struct lyd_value *value)
     uint32_t i, round;
     LY_ERR rc;
 
+    if (type_u->basetype != LY_TYPE_UNION) {
+        return LY_SUCCESS;
+    }
     for (round = 0; round <= LY_ARRAY_COUNT(type_u->types); ++round) {
         if (!cam_union_try(type_u, value->subvalue, round, &i)) {
             continue;
@@ -6048,6 +6074,34 @@ replace_once([=[
 # The place of a node in a top-level choice is among the nodes of the module that
 # has the choice.
 string(REPLACE "new_node->schema->module->compiled" "lysc_owner_module(new_node->schema)->compiled" source "${source}")
+# Validation passes the first node of a module, not that of the whole data, to search only
+# there. A default without a node to insert before was put after the module before this one.
+replace_once([=[
+    struct lyd_node *anchor;
+
+    assert(first_sibling && node);
+
+    if (*first_sibling) {
+        /* keep some order: data nodes, ext nodes, opaque nodes */
+        anchor = (*first_sibling)->prev;
+]=] [=[
+    struct lyd_node *anchor, *first;
+
+    assert(first_sibling && node);
+
+    if (*first_sibling) {
+        /* keep some order: data nodes, ext nodes, opaque nodes */
+        first = lyd_first_sibling(*first_sibling);
+        anchor = first->prev;
+]=])
+replace_once("            lyd_insert_after_node(first_sibling, anchor, node);"
+             "            lyd_insert_after_node(&first, anchor, node);")
+replace_once([=[
+            assert(!(*first_sibling_p)->prev->next);
+            (*first_sibling_p)->prev = node;
+]=] [=[
+            lyd_first_sibling(*first_sibling_p)->prev = node;
+]=])
 file(WRITE "${parser}" "${source}")
 
 # The size of a leafref value in LYB comes from its target. Without one, the
@@ -6228,4 +6282,322 @@ replace_once([=[
 ]=])
 replace_once("(node->schema->module != prev_mod)" "(lysc_owner_module(node->schema) != prev_mod)")
 replace_once("prev_mod = node->schema ? node->schema->module : NULL;" "prev_mod = lysc_owner_module(node->schema);")
+# Compact LYB left out given nodes with the default value, too. Reading it again could
+# then select another case of a choice. Leave out only what validation adds again.
+replace_once([=[
+/**
+ * @brief Print all leaflist nodes which belong to same schema.
+]=] [=[
+/**
+ * @brief Get the last one of the nodes from @p node on that are left out together.
+ *
+ * @param[in] node First node.
+ * @param[in] lybctx LYB context.
+ * @return Last node to leave out, NULL if @p node is printed.
+ */
+static const struct lyd_node *
+cam_left_out(const struct lyd_node *node, const struct lyd_lyb_ctx *lybctx)
+{
+    const struct lyd_node *iter, *next, *last = NULL;
+    const struct lyd_meta *meta;
+
+    if ((lybctx->print_options & LYD_PRINT_WD_TRIM) && node->schema && (node->schema->nodetype & LYD_NODE_TERM)) {
+        return lyd_node_should_print(node, LYD_PRINT_WD_TRIM) ? NULL : node;
+    } else if (!lybctx->print_ctx->shrink || !(node->flags & LYD_DEFAULT)) {
+        return NULL;
+    }
+
+    /* validation adds nothing inside anydata */
+    for (iter = lyd_parent(node); iter; iter = lyd_parent(iter)) {
+        if (iter->schema && (iter->schema->nodetype & LYD_NODE_ANY)) {
+            return NULL;
+        }
+    }
+
+    /* it adds no metadata, and all entries of a leaf-list or none */
+    LY_LIST_FOR(node, next) {
+        if (next->schema != node->schema) {
+            break;
+        } else if (!(next->flags & LYD_DEFAULT)) {
+            return NULL;
+        }
+        LYD_TREE_DFS_BEGIN(next, iter) {
+            LY_LIST_FOR(iter->meta, meta) {
+                if (lyd_metadata_should_print(meta)) {
+                    return NULL;
+                }
+            }
+            LYD_TREE_DFS_END(next, iter)
+        }
+        last = next;
+    }
+    return last;
+}
+
+/**
+ * @brief Print all leaflist nodes which belong to same schema.
+]=])
+replace_once([=[
+        /* write leaf data */
+        LY_CHECK_RET(lyb_print_node_leaf(node, lybctx));
+        *printed_node = node;
+]=] [=[
+        *printed_node = node;
+        if ((lybctx->print_options & LYD_PRINT_WD_TRIM) && cam_left_out(node, lybctx)) {
+            continue;
+        }
+
+        /* write leaf data */
+        LY_CHECK_RET(lyb_print_node_leaf(node, lybctx));
+]=])
+replace_once([=[
+    const struct lyd_node *node = *printed_node;
+
+    if (lybctx->print_ctx->shrink && !lyd_node_should_print(node, LYD_PRINT_WD_TRIM)) {
+        /* not printing default nodes */
+        return LY_SUCCESS;
+    }
+]=] [=[
+    const struct lyd_node *node = *printed_node, *left_out;
+
+    left_out = cam_left_out(node, lybctx);
+    if (left_out) {
+        /* not printing default nodes */
+        *printed_node = left_out;
+        return LY_SUCCESS;
+    }
+]=])
+# The tag for a default was written as a string and read as a boolean, which crashed. LYB
+# has a flag for a default that validation has added, so it does not need the tag.
+replace_range("    /* with-defaults */
+" "    /* count metadata */
+" "")
+replace_once([=[
+    const struct lys_module *wd_mod = NULL;
+]=] "
+")
+replace_once([=[
+    if (wd_mod) {
+        ++count;
+    }
+]=] "
+")
+replace_range("    if (wd_mod) {
+        /* write the \"default\" metadata */
+" "    /* write all the node metadata */
+" "")
 file(WRITE "${printer}" "${source}")
+
+# WithDefaultsTrim left out the string "1" of a union if the default is the number 1,
+# because their text is the same. Reading the data again gave the number.
+set(values "${directory}/tree_data_common.c")
+file(SHA256 "${values}" digest)
+if(NOT digest STREQUAL "4bd1676f5fdf334ed7f8f0a7261ec61c84209a60a305c026750e051268fd1a37")
+    message(FATAL_ERROR "Review the libyang default value workaround for this version")
+endif()
+file(READ "${values}" source)
+replace_once([=[
+LIBYANG_API_DEF ly_bool
+lyd_is_default(const struct lyd_node *node)
+]=] [=[
+static ly_bool
+cam_has_default(const struct lyd_node *node, const struct lysc_value *dflt)
+{
+    const struct ly_ctx *ctx = node->schema->module->ctx;
+    const struct lyd_value *value = &((const struct lyd_node_term *)node)->value;
+    const struct lysc_type *type = ((const struct lysc_node_leaf *)node->schema)->type;
+    const struct lyplg_type *plugin = LYSC_GET_TYPE_PLG(type->plugin_ref);
+    struct lyd_value other = {0};
+    struct ly_err_item *err = NULL;
+    uint32_t *prev_lo, temp_lo = 0;
+    ly_bool equal, stored;
+    LY_ERR rc;
+
+    prev_lo = ly_temp_log_options(&temp_lo);
+    rc = plugin->store(ctx, type, dflt->str, strlen(dflt->str) * 8, 0, LY_VALUE_SCHEMA_RESOLVED, dflt->prefixes,
+            LYD_HINT_SCHEMA, node->schema, &other, NULL, &err);
+    stored = !rc || (rc == LY_EINCOMPLETE);
+    if (stored) {
+        /* the nodes around it can decide about the member type and the text */
+        rc = cam_can_change(type) ? plugin->validate_tree(ctx, type, node, node, &other, &err) : LY_SUCCESS;
+    }
+    ly_temp_log_options(prev_lo);
+    ly_err_free(err);
+    equal = !rc && !LYSC_GET_TYPE_PLG(value->realtype->plugin_ref)->compare(ctx, value, &other);
+    if (stored) {
+        plugin->free(ctx, &other);
+    }
+    return equal;
+}
+
+LIBYANG_API_DEF ly_bool
+lyd_is_default(const struct lyd_node *node)
+]=])
+replace_once("!lysc_value_cmp(node->schema, node, &leaf->dflt, lyd_get_value(node))" "cam_has_default(node, &leaf->dflt)")
+replace_once("!lysc_value_cmp(node->schema, node, &llist->dflts[u], lyd_get_value(node))" "cam_has_default(node, &llist->dflts[u])")
+file(WRITE "${values}" "${source}")
+
+# A container without other content was left out with its annotations.
+set(out "${directory}/out.c")
+file(SHA256 "${out}" digest)
+if(NOT digest STREQUAL "4862de8d8c11965db81b61e39263891a63eccc65a04ef9e22c4775ce1e5ca0e1")
+    message(FATAL_ERROR "Review the libyang container annotation workaround for this version")
+endif()
+file(READ "${out}" source)
+replace_once([=[
+LIBYANG_API_DEF ly_bool
+lyd_node_should_print(const struct lyd_node *node, uint32_t options)
+]=] [=[
+/**
+ * @brief Check whether a container without other content is printed.
+ *
+ * It is for its annotations (RFC 7952 section 5.1), or for a container in it.
+ *
+ * @param[in] node Node to check.
+ * @param[in] options Printer options.
+ * @return Whether it is.
+ */
+static ly_bool
+cam_print_container(const struct lyd_node *node, uint32_t options)
+{
+    const struct lyd_node *child;
+    const struct lyd_meta *meta;
+
+    if (!lysc_is_np_cont(node->schema)) {
+        return 0;
+    }
+    LY_LIST_FOR(node->meta, meta) {
+        if (lyd_metadata_should_print(meta)) {
+            return 1;
+        }
+    }
+    LY_LIST_FOR(lyd_child(node), child) {
+        if (lyd_node_should_print(child, options)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+LIBYANG_API_DEF ly_bool
+lyd_node_should_print(const struct lyd_node *node, uint32_t options)
+]=])
+replace_once([=[
+            /* implicit default node/NP container with only default nodes */
+            return 0;
+]=] [=[
+            /* implicit default node/NP container with only default nodes */
+            return cam_print_container(node, options);
+]=])
+replace_range([=[
+            LY_LIST_FOR(lyd_child(node), elem) {
+]=]
+              [=[
+        }
+    } else if ((node->flags & LYD_DEFAULT) && (node->schema->nodetype == LYS_CONTAINER)) {
+]=] [=[
+            return cam_print_container(node, options);
+]=])
+# This looked at all nodes below, and again for each container among them, so each level
+# of containers doubled the time.
+replace_range([=[
+        /* avoid empty default containers */
+]=]
+              [=[
+    } else if ((node->flags & LYD_DEFAULT) && !(options & LYD_PRINT_WD_MASK) && !(node->schema->flags & LYS_CONFIG_R)) {
+]=] [=[
+        /* avoid empty default containers */
+        return cam_print_container(node, options);
+]=])
+file(WRITE "${out}" "${source}")
+
+# The annotations of a leaf-list are an array beside that of its values. It also had places
+# for the entries that WithDefaultsTrim or a missing Siblings leaves out. If the last entry
+# was left out, the array was printed later, outside the parent.
+set(json "${directory}/printer_json.c")
+file(SHA256 "${json}" digest)
+if(NOT digest STREQUAL "f38f928285b40f5ad9b69382614a4ac53aee74e00ff631cc10a76cd0a899f87b")
+    message(FATAL_ERROR "Review the libyang leaf-list annotation workaround for this version")
+endif()
+file(READ "${json}" source)
+replace_once([=[
+/**
+ * @brief Print leaf-list's metadata or opaque nodes attributes.
+]=] [=[
+/* Is only one of the nodes with the parent of this one printed? */
+static ly_bool
+cam_only_root(const struct jsonpr_ctx *pctx, const struct lyd_node *node)
+{
+    return !(pctx->options & LYD_PRINT_SIBLINGS) && (node->parent == pctx->root->parent);
+}
+
+/**
+ * @brief Print leaf-list's metadata or opaque nodes attributes.
+]=])
+replace_once([=[
+    LY_LIST_FOR(node, iter) {
+        PRINT_COMMA;
+        if (iter->schema && ((iter->flags]=] [=[
+    LY_LIST_FOR(node, iter) {
+        if (!matching_node(node, iter)) {
+            break;
+        } else if (cam_only_root(pctx, iter) ? (iter != pctx->root) : !lyd_node_should_print(iter, pctx->options)) {
+            continue;
+        }
+        PRINT_COMMA;
+        if (iter->schema && ((iter->flags]=])
+replace_once([=[
+        LEVEL_PRINTED;
+        if (!matching_node(iter, iter->next)) {
+            break;
+        }
+    }
+]=] [=[
+        LEVEL_PRINTED;
+    }
+]=])
+replace_once([=[
+/**
+ * @brief Print all the types of data node including its metadata.
+]=] [=[
+/* Print the metadata of a leaf-list after its last node. */
+static LY_ERR
+cam_finish_leaflist(struct jsonpr_ctx *pctx, const struct lyd_node *node)
+{
+    if (pctx->first_leaflist && (!matching_node(node->next, pctx->first_leaflist) || cam_only_root(pctx, node))) {
+        LY_CHECK_RET(json_print_meta_attr_leaflist(pctx));
+        pctx->first_leaflist = NULL;
+    }
+    return LY_SUCCESS;
+}
+
+/**
+ * @brief Print all the types of data node including its metadata.
+]=])
+replace_once([=[
+            json_print_array_close(pctx);
+        }
+        return LY_SUCCESS;
+    }
+
+    if (!node->schema) {
+]=] [=[
+            json_print_array_close(pctx);
+            pctx->level_printed = pctx->level;
+        }
+        return cam_finish_leaflist(pctx, node);
+    }
+
+    if (!node->schema) {
+]=])
+replace_once([=[
+    if (pctx->first_leaflist && !matching_node(node->next, pctx->first_leaflist)) {
+        json_print_meta_attr_leaflist(pctx);
+        pctx->first_leaflist = NULL;
+    }
+
+    return LY_SUCCESS;
+]=] [=[
+    return cam_finish_leaflist(pctx, node);
+]=])
+file(WRITE "${json}" "${source}")

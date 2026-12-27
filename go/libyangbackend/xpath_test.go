@@ -899,15 +899,22 @@ func TestValidatePendingTextFromRoot(t *testing.T) {
 }
 
 // Validation does not resolve conditions inside anydata, so a condition that
-// reads the text of anydata has nothing to wait for.
+// reads the text or the nodes of anydata has nothing to wait for.
 func TestValidateAnydataText(t *testing.T) {
 	for _, tc := range []struct{ expr, text, err string }{
 		{"contains(/m:any, 'x1')", "x1", ""},
 		{"contains(/m:any, 'x1')", "x2", "not satisfied"},
 		{"contains(/m:any/m:p, 'x1')", "x1", ""},
 		{"contains(/m:any/m:p, 'x1')", "x2", "not satisfied"},
-		// Selecting a node checks its own condition.
-		{"/m:any/m:p/m:x = 'x1'", "x1", "Unresolved"},
+		// Data inside anydata does not belong to the node with the condition.
+		{"contains(/m:any, 'y1')", "x1</x></p><y>y1</y><p><x>", ""},
+		{"contains(/m:any/m:y, 'y1')", "x1</x></p><y>y1</y><p><x>", ""},
+		{"/m:any/m:y = 'y1'", "x1</x></p><y>y1</y><p><x>", ""},
+		{"not(/m:any/m:y)", "x1</x></p><y>y1</y><p><x>", "not satisfied"},
+		// The conditions of such data are not evaluated.
+		{"/m:any/m:p/m:x = 'x1'", "x1", ""},
+		{"/m:any/m:p/m:x = 'x1'", "x2", "not satisfied"},
+		{"/m:any//m:x = 'x1' and count(//m:x) = 1", "x1", ""},
 	} {
 		t.Run(tc.expr+" "+tc.text, func(t *testing.T) {
 			ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
@@ -2209,4 +2216,38 @@ func diagnosticsOf(err error) []b.Diagnostic {
 		return ve.Diagnostics()
 	}
 	return nil
+}
+
+// The text of a node is that of the nodes below it, without anything in between.
+func TestTextOfNodesBelow(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ identity base; identity red {base base;}
+ container c {
+  leaf a {type string;} leaf b {type string;} leaf e {type empty;}
+  leaf-list n {type uint8;} list l {key k; leaf k {type string;} leaf v {type string;}}
+  container in {leaf i {type identityref {base base;}} container none {}}
+  anydata d; anyxml x;
+  must "not(in/i) or (string(.) = string(/) and starts-with(., concat(a, b)) and string(in) = 'm:red')";
+ }
+}`)
+	for doc, text := range map[string]map[string]string{
+		`<c xmlns="urn:m"><a>A</a><b>B</b><n>1</n><n>2</n><l><k>x</k><v>y</v></l><l><k>z</k></l><in><i>red</i></in><d><a>p</a><o xmlns="urn:o"><q>r</q><q/></o></d></c>`: {
+			"/": "AB12xyzm:redpr", "/m:c": "AB12xyzm:redpr", "/m:c/m:l": "xy", "/m:c/m:l[2]": "z", "/m:c/m:n": "1", "/m:c/m:in": "m:red", "/m:c/m:a": "A", "/m:c/m:d": "pr",
+		},
+		"<c xmlns=\"urn:m\"><a> A </a><e/><b>B\nC</b></c>":                    {"/m:c": " A B\nC", "/": " A B\nC", "/m:c/m:e": ""},
+		`<c xmlns="urn:m"><in/></c>`:                                          {"/m:c": "", "/m:c/m:in": "", "/m:c/m:in/m:none": "", "/": ""},
+		`<c xmlns="urn:m"><d><c><a>p</a><b>q</b><in><none/></in></c></d></c>`: {"/m:c": "pq", "/m:c/m:d": "pq"},
+		`<c xmlns="urn:m"><d/><b>B</b></c>`:                                   {"/m:c": "B", "/m:c/m:d": ""},
+	} {
+		tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(doc))
+		if err != nil {
+			t.Fatalf("%s: %v %+v", doc, err, diagnosticsOf(err))
+		}
+		t.Cleanup(tree.Close)
+		for node, want := range text {
+			t.Run(node+" of "+doc, func(t *testing.T) {
+				checkSelect(t, tree, fmt.Sprintf("/m:c[string(%s) = '%s']", node, want), []string{"/m:c"})
+			})
+		}
+	}
 }
