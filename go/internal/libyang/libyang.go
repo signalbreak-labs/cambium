@@ -107,10 +107,10 @@ LY_ERR cam_drop_false_defaults(struct lyd_node **tree);
 
 // Mark the nodes that come from another tree. Validation has not accepted them in
 // the tree that they are in now, or not without the rest of the data.
-static void cam_mark_tree(struct lyd_node *tree) {
+static void cam_mark_tree(struct lyd_node *tree, ly_bool mark_defaults) {
     struct lyd_node *node;
     LYD_TREE_DFS_BEGIN(tree, node) {
-        if (node->schema && (node->flags & LYD_DEFAULT) && !cam_stays(node, 0)) {
+        if (mark_defaults && node->schema && (node->flags & LYD_DEFAULT) && !cam_stays(node, 0)) {
             node->flags |= LYD_NEW;
         } else {
             cam_mark_new(node);
@@ -124,7 +124,7 @@ static void cam_mark_tree(struct lyd_node *tree) {
 static void cam_check_entry(struct lyd_node *node) {
     if (lysc_is_key(node->schema)) {
         node = lyd_parent(node);
-        if (node) cam_mark_tree(node);
+        if (node) cam_mark_tree(node, 0);
     } else if (node) {
         cam_mark_new(node);
     }
@@ -826,7 +826,7 @@ func (t *RawDataTree) UnlinkPath(path string) (*RawDataTree, error) {
 		return nil, lyError(t.ctx, "unlink path", int(rc))
 	}
 	t.incrementGen()
-	C.cam_mark_tree(node)
+	C.cam_mark_tree(node, 0)
 	// The detached node becomes a fresh tree with exactly one owner/finalizer.
 	detached := newRawDataTree(node, t.owner, t.ctx)
 	return detached, nil
@@ -1883,7 +1883,7 @@ func (l *RawUserOrderedList) take(entry *RawDataTree) (*C.struct_lyd_node, error
 		return nil, errors.New("entry is not one entry of this list")
 	}
 	node := entries[0]
-	C.cam_mark_tree(node)
+	C.cam_mark_tree(node, 1)
 	entry.intoRaw()
 	if rest := node.prev; rest != node {
 		C.lyd_unlink_tree(node)

@@ -443,8 +443,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - An empty container with an annotation does not select its case, so
   `AddDefaults` adds the default case (RFC 7950 section 7.5.1). The container
   stays, but has no defaults if its case or its condition does not permit them.
-  `Validate` keeps it too, and returns an error if new data of this kind are beside
-  data of another case. It removed both the container and the data.
+  `Validate` keeps it too — including when a conditional child inside it is
+  removed because its `when` condition became false — and returns an error if
+  new data of this kind are beside data of another case. It removed both the
+  container and the data.
 - `Merge` adds the annotations that a node of the target does not have, and keeps those
   that it has, also for the keys of a list. It dropped them if the target had the node.
   They are new data for `Validate`. `Merge` also rejects settled union leaf values of
@@ -452,9 +454,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   mutating the target (RFC 7951 section 6.10).
 - `Merge` keeps opaque nodes with the same name from different modules apart, as well as
   the opaque entries of a leaf-list. It replaced the value of the first one. Opaque entries
-  of a leaf-list or list stay grouped in one JSON array per module, XML-parsed opaque
-  children (including inside an opaque list) serialize as containers, arrays, or schema-typed
-  values with per-entry and container `@` annotations formatted according to their declared
+  of a leaf-list or list stay grouped in one JSON array per module, opaque JSON scalars
+  round-trip verbatim, XML-parsed opaque children (including empty strings, whitespace-only
+  containers, and invalid numeric or boolean-like tokens) serialize as valid JSON with
+  per-entry and container `@` annotations formatted according to their declared
   `md:annotation` type, and opaque children directly in a choice case count as data of that
   case during `Validate`.
 - `Merge` and `UserOrderedList` inserts do not add defaults of the source to a leaf-list
