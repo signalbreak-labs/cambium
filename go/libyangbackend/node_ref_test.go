@@ -379,6 +379,80 @@ func TestUserOrderedListOfOneModule(t *testing.T) {
 	}
 }
 
+// A refused entry is still usable, because it was not taken.
+func TestUserOrderedListRefusesOtherEntries(t *testing.T) {
+	texts := []string{"m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ container c {list row {key k; ordered-by user; leaf k {type string;}}}
+}`, "n", `module n {yang-version 1.1; namespace "urn:n"; prefix n; import m {prefix m;}
+ augment "/m:c" {list row {key k; ordered-by user; leaf k {type string;}}}
+}`}
+	ctx, other := constraintContext(t, texts...), constraintContext(t, texts...)
+	const doc = `{"m:c":{"row":[{"k":"a"}],"n:row":[{"k":"b"}]}}`
+	for _, tc := range []struct {
+		name, doc, path string
+		ctx             *b.Context
+	}{
+		{"list of another module", `{"m:c":{"n:row":[{"k":"x"}]}}`, "/m:c/n:row[k='x']", ctx},
+		{"another context", `{"m:c":{"row":[{"k":"x"}]}}`, "/m:c/row[k='x']", other},
+		{"container", `{"m:c":{"row":[{"k":"x"}]}}`, "/m:c", ctx},
+	} {
+		for name, insert := range map[string]func(*b.UserOrderedList, *b.DataTree) error{
+			"first":  func(l *b.UserOrderedList, e *b.DataTree) error { return l.InsertFirst(e) },
+			"last":   func(l *b.UserOrderedList, e *b.DataTree) error { return l.InsertLast(e) },
+			"before": func(l *b.UserOrderedList, e *b.DataTree) error { return l.InsertBefore(0, e) },
+			"after":  func(l *b.UserOrderedList, e *b.DataTree) error { return l.InsertAfter(0, e) },
+		} {
+			t.Run(tc.name+"/"+name, func(t *testing.T) {
+				tree := sameTextTree(t, ctx, doc)
+				list, err := tree.UserOrderedListAt("/m:c/row[k='a']")
+				if err != nil {
+					t.Fatal(err)
+				}
+				entry, err := sameTextTree(t, tc.ctx, tc.doc).UnlinkPath(tc.path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer entry.Close()
+				var e *b.Error
+				if err := insert(list, entry); !errors.As(err, &e) || e.Code != b.RuleCodeOrderedList {
+					t.Errorf("got %v, want %s", err, b.RuleCodeOrderedList)
+				}
+				if got := nodeValues(t, selectNodes(t, tree, "//*[local-name() = 'k']")); !slices.Equal(got, []string{"a", "b"}) {
+					t.Errorf("got entries %q", got)
+				}
+				if _, err := entry.Serialize(b.FormatJSONIETF, b.SerializeFlags{}); err != nil {
+					t.Errorf("entry: %v", err)
+				}
+				if err := list.MoveBefore(0, 0); errors.As(err, &e) && e.Code == b.RuleCodeStale {
+					t.Errorf("list handle: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestFindByKeyOnlyMatchesKeys(t *testing.T) {
+	ctx := constraintContext(t, "m", sameTextModule)
+	tree := sameTextTree(t, ctx, `{"m:c":{"row":[{"k":1,"v":"number"},{"k":"b","v":"text"}]}}`)
+	view, _, err := selectNodes(t, tree, "//m:row")[0].AsUserOrdered()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		query [][2]string
+		index int
+		ok    bool
+	}{
+		{[][2]string{{"k", "b"}}, 1, true},
+		{[][2]string{{"v", "text"}}, 0, false},
+		{[][2]string{{"k", "b"}, {"v", "text"}}, 0, false},
+	} {
+		if index, ok, err := view.FindByKey(tc.query); index != tc.index || ok != tc.ok || err != nil {
+			t.Errorf("%v: got %d, %v, %v", tc.query, index, ok, err)
+		}
+	}
+}
+
 // An opaque node has no value or children of the schema, so reads have to fail.
 func TestNodeRefToOpaqueNode(t *testing.T) {
 	ctx := constraintContext(t, "m", sameTextModule)

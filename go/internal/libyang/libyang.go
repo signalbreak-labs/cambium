@@ -1068,6 +1068,18 @@ func (n RawNode) ValueStr() (value string, ok bool, err error) {
 	return value, ok, nil
 }
 
+// IsKey reports whether the node is a key of its list.
+func (n RawNode) IsKey() (bool, error) {
+	defer pinToOSThread()()
+	err := n.checkData()
+	if err != nil {
+		return false, err
+	}
+	defer runtime.KeepAlive(n.tree)
+	schema := n.node.schema
+	return uint16(schema.nodetype) == C.LYS_LEAF && uint16(schema.flags)&uint16(C.LYS_KEY) != 0, nil
+}
+
 // IsDefault reports whether the node was created from a default value.
 func (n RawNode) IsDefault() (bool, error) {
 	defer pinToOSThread()()
@@ -1655,6 +1667,19 @@ type RawUserOrderedList struct {
 	schema *C.struct_lysc_node
 }
 
+// checkEntry refuses an entry that is not of this list, before it is taken, so
+// it stays usable. Schema nodes belong to one context, so an entry from another
+// context is refused too.
+func (l *RawUserOrderedList) checkEntry(entry *RawDataTree) error {
+	if err := entry.requireContext(); err != nil {
+		return err
+	}
+	if entry.tree == nil || entry.tree.schema != l.schema {
+		return errors.New("entry is not of this list")
+	}
+	return nil
+}
+
 // InsertFirst inserts entry as the first sibling.
 func (l *RawUserOrderedList) InsertFirst(entry *RawDataTree) error {
 	defer pinToOSThread()()
@@ -1672,6 +1697,9 @@ func (l *RawUserOrderedList) InsertFirst(entry *RawDataTree) error {
 func (l *RawUserOrderedList) InsertLast(entry *RawDataTree) error {
 	defer pinToOSThread()()
 	defer runtime.KeepAlive(l.owner)
+	if err := l.checkEntry(entry); err != nil {
+		return err
+	}
 	node := entry.intoRaw()
 	if rc := C.lyd_insert_child(l.parent, node); rc != C.LY_SUCCESS {
 		C.lyd_free_tree(node)
@@ -1699,6 +1727,9 @@ func (l *RawUserOrderedList) InsertAfter(index int, entry *RawDataTree) error {
 	sib := l.nth(index)
 	if sib == nil {
 		return fmt.Errorf("insert_after index %d out of range", index)
+	}
+	if err := l.checkEntry(entry); err != nil {
+		return err
 	}
 	node := entry.intoRaw()
 	if rc := C.lyd_insert_after(sib, node); rc != C.LY_SUCCESS {
@@ -1762,6 +1793,9 @@ func (l *RawUserOrderedList) nth(n int) *C.struct_lyd_node {
 
 func insertBeforeNode(l *RawUserOrderedList, sibling *C.struct_lyd_node, entry *RawDataTree) error {
 	defer runtime.KeepAlive(l.owner)
+	if err := l.checkEntry(entry); err != nil {
+		return err
+	}
 	node := entry.intoRaw()
 	if rc := C.lyd_insert_before(sibling, node); rc != C.LY_SUCCESS {
 		C.lyd_free_tree(node)

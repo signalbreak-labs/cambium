@@ -372,7 +372,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - `UserOrderedView` has only the entries of its list. It also counted the other
     children of the parent, so its positions did not fit `UserOrderedList`.
   - `UserOrderedList` tells apart two lists with the same name from two modules.
-    A position could mean an entry of the other list.
+    A position could mean an entry of the other list. The inserts now refuse an
+    entry of another list or `Context` with `CAMBIUM_E0005` and do not take it.
+    `InsertLast` could put it into the other list.
+  - `FindByKey` matches only the keys of the list, as documented. A pair with the
+    name of another leaf matches no entry. Before, it was compared like a key.
   - `Merge` compares a leaf with the one that it would replace. It looked up the
     path, so it replaced a value without a conflict in an entry that has the same
     path as another one and in the reply of an RPC, and it reported a conflict

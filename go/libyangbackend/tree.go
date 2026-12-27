@@ -571,7 +571,8 @@ func (v UserOrderedView) Iter() ([]NodeRef, error) {
 }
 
 // FindByKey returns the positional index of the list entry whose key leaves
-// match the supplied [{name,value}, ...] pairs.
+// match the supplied [{name,value}, ...] pairs. The name of any other leaf
+// matches no entry.
 func (v UserOrderedView) FindByKey(keys [][2]string) (index int, ok bool, err error) {
 	// A duplicate key name in the query cannot unambiguously identify a
 	// composite-key entry — it would match the same child twice and inflate the
@@ -602,11 +603,15 @@ func (v UserOrderedView) FindByKey(keys [][2]string) (index int, ok bool, err er
 				if name != kv[0] {
 					continue
 				}
+				isKey, err := child.raw.IsKey()
+				if err != nil {
+					return 0, false, wrap("find by key", err)
+				}
 				s, ok, err := child.ValueStr()
 				if err != nil {
 					return 0, false, err
 				}
-				found = ok && s == kv[1]
+				found = isKey && ok && s == kv[1]
 				break
 			}
 			if !found {
