@@ -49,6 +49,11 @@ static const char *cam_lyd_schema_name(const struct lyd_node *node) {
 	return (node && node->schema) ? node->schema->name : NULL;
 }
 
+// An opaque node has a name, but no schema node.
+static const char *cam_lyd_name(const struct lyd_node *node) {
+	return LYD_NAME(node);
+}
+
 // lyd_child and lyd_get_value are static inline in tree_data.h; wrap them so
 // Go calls a stable C function and so node-type gating lives in one place.
 static struct lyd_node *cam_lyd_child(const struct lyd_node *node) {
@@ -68,6 +73,7 @@ static const char *cam_lyd_get_meta_value(const struct lyd_meta *meta) {
 // libyang metadata lookups.
 static const char *cam_cstr_yang(void) { return "yang"; }
 static const char *cam_cstr_operation(void) { return "operation"; }
+static const char *cam_cstr_orig_value(void) { return "orig-value"; }
 
 // The ly_set dnodes member is a union; cgo sees it as opaque, so access it
 // through a tiny helper. The set does not own the pointed-to nodes.
@@ -81,7 +87,6 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe" //nolint:gocritic // dupImport false positive: gocritic pairs "unsafe" with the cgo "C" pseudo-import
@@ -530,6 +535,9 @@ func (t *RawDataTree) NewPath(path string, value *string, options uint32) error 
 		&newNode, //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
 	)
 	if rc != C.LY_SUCCESS {
+		if rc != C.LY_EEXIST { // returned before any change
+			t.changed()
+		}
 		return lyError(t.ctx, "new path", int(rc))
 	}
 
@@ -562,7 +570,7 @@ func (t *RawDataTree) SetValue(path, value string) (bool, error) {
 	if ctxErr != nil {
 		return false, ctxErr
 	}
-	node, ok, err := t.FindNode(path)
+	node, ok, err := t.findNode(path)
 	if err != nil {
 		return false, err
 	}
@@ -595,7 +603,7 @@ func (t *RawDataTree) RemovePath(path string) error {
 	if ctxErr != nil {
 		return ctxErr
 	}
-	node, ok, err := t.FindNode(path)
+	node, ok, err := t.findNode(path)
 	if err != nil {
 		return err
 	}
@@ -644,7 +652,7 @@ func (t *RawDataTree) UnlinkPath(path string) (*RawDataTree, error) {
 	if ctxErr != nil {
 		return nil, ctxErr
 	}
-	node, ok, err := t.FindNode(path)
+	node, ok, err := t.findNode(path)
 	if err != nil {
 		return nil, err
 	}
@@ -671,15 +679,12 @@ func (t *RawDataTree) AddDefaults(options uint32) error {
 		return ctxErr
 	}
 	rc := C.lyd_new_implicit_all(&t.tree, t.ctx, C.uint32_t(options), nil) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+	// An implicit node may be inserted before the current first sibling;
+	// re-anchor so serialize and Close see the canonical root.
+	t.changed()
 	if rc != C.LY_SUCCESS {
 		return lyError(t.ctx, "add defaults", int(rc))
 	}
-	// An implicit node may be inserted before the current first sibling;
-	// re-anchor so serialize and Close see the canonical root.
-	if t.tree != nil {
-		t.tree = C.lyd_first_sibling(t.tree)
-	}
-	t.incrementGen()
 	return nil
 }
 
@@ -800,6 +805,16 @@ func (t *RawDataTree) Generation() uint64 {
 		return 0
 	}
 	return t.gen
+}
+
+// changed refreshes the root and invalidates all borrowed handles. Call it after
+// an operation that can insert, replace or free nodes, also if it failed: it can
+// have done so before the error.
+func (t *RawDataTree) changed() {
+	if t.tree != nil {
+		t.tree = C.lyd_first_sibling(t.tree)
+	}
+	t.incrementGen()
 }
 
 func (t *RawDataTree) incrementGen() {
@@ -951,23 +966,12 @@ func (t *RawDataTree) Validate(options uint32) error {
 		return ctxErr
 	}
 	rc := C.lyd_validate_all(&t.tree, t.ctx, C.uint32_t(options), nil) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+	// Validation may insert defaults and remove nodes.
+	t.changed()
 	if rc != C.LY_SUCCESS {
 		return lyError(t.ctx, "validate", int(rc))
 	}
-	// Re-anchor the canonical first sibling; validation may insert defaults.
-	if t.tree != nil {
-		t.tree = C.lyd_first_sibling(t.tree)
-	}
-	// Validation may insert defaults/re-anchor; conservatively invalidate handles.
-	t.incrementGen()
 	return nil
-}
-
-// RawChildInfo is one materialized child/sibling in declaration/insertion order.
-type RawChildInfo struct {
-	Path      string
-	Name      string
-	IsDefault bool
 }
 
 // RawDiagnostic is one structured validation diagnostic from libyang.
@@ -979,8 +983,125 @@ type RawDiagnostic struct {
 	VecodeStr  string // "" == absent
 }
 
+// RawNode is a borrowed handle to one node of a tree. It holds the node itself,
+// because two nodes can print the same path: the entries of a list whose key is
+// the number 1 or the string "1". Every change of the tree can free nodes, so
+// a handle is only valid in the generation in which it was made.
+type RawNode struct {
+	tree *RawDataTree
+	node *C.struct_lyd_node
+	path string
+	gen  uint64
+}
+
+func (t *RawDataTree) rawNode(node *C.struct_lyd_node, path string) RawNode {
+	return RawNode{tree: t, node: node, path: path, gen: t.gen}
+}
+
+// Path returns the path with which the node was found or which it prints.
+func (n RawNode) Path() string { return n.path }
+
+// Fresh reports whether the tree has not changed since the handle was made.
+func (n RawNode) Fresh() bool { return n.tree != nil && n.tree.gen == n.gen }
+
+func (n RawNode) check() error {
+	err := n.tree.requireContext()
+	if err != nil {
+		return err
+	}
+	if !n.Fresh() {
+		return errors.New("stale node handle")
+	}
+	return nil
+}
+
+// Name returns the name of the node without a prefix.
+func (n RawNode) Name() (string, error) {
+	defer runtime.KeepAlive(n.tree)
+	err := n.check()
+	if err != nil {
+		return "", err
+	}
+	return C.GoString(C.cam_lyd_name(n.node)), nil
+}
+
+// Children returns the immediate children in declaration order.
+func (n RawNode) Children() ([]RawNode, error) {
+	defer pinToOSThread()()
+	defer runtime.KeepAlive(n.tree)
+	err := n.check()
+	if err != nil {
+		return nil, err
+	}
+	return n.tree.collectSiblings(C.cam_lyd_child(n.node), nil), nil
+}
+
+// Siblings returns the node and all its siblings in declaration order.
+func (n RawNode) Siblings() ([]RawNode, error) {
+	defer pinToOSThread()()
+	defer runtime.KeepAlive(n.tree)
+	err := n.check()
+	if err != nil {
+		return nil, err
+	}
+	return n.tree.collectSiblings(C.lyd_first_sibling(n.node), nil), nil
+}
+
+// Instances returns all entries of the list or leaf-list of the node in order.
+func (n RawNode) Instances() ([]RawNode, error) {
+	defer pinToOSThread()()
+	defer runtime.KeepAlive(n.tree)
+	err := n.check()
+	if err != nil {
+		return nil, err
+	}
+	return n.tree.collectSiblings(C.lyd_first_sibling(n.node), n.node.schema), nil
+}
+
+// ValueStr returns the canonical value string of a leaf or leaf-list node.
+// For non-term nodes it returns ("", false, nil).
+func (n RawNode) ValueStr() (value string, ok bool, err error) {
+	defer pinToOSThread()()
+	defer runtime.KeepAlive(n.tree)
+	err = n.check()
+	if err != nil {
+		return "", false, err
+	}
+	value, ok = nodeValueStrDirect(n.node)
+	return value, ok, nil
+}
+
+// IsDefault reports whether the node was created from a default value.
+func (n RawNode) IsDefault() (bool, error) {
+	defer runtime.KeepAlive(n.tree)
+	err := n.check()
+	if err != nil {
+		return false, err
+	}
+	return (n.node.flags & C.LYD_DEFAULT) != 0, nil
+}
+
+// SchemaPtr returns the compiled schema pointer of the node. An opaque node has
+// none.
+func (n RawNode) SchemaPtr() (ptr unsafe.Pointer, ok bool, err error) {
+	defer runtime.KeepAlive(n.tree)
+	err = n.check()
+	if err != nil {
+		return nil, false, err
+	}
+	return unsafe.Pointer(n.node.schema), n.node.schema != nil, nil
+}
+
 // FindNode resolves a data path to a node. A soft miss returns ok=false and a nil error.
-func (t *RawDataTree) FindNode(path string) (*C.struct_lyd_node, bool, error) {
+func (t *RawDataTree) FindNode(path string) (RawNode, bool, error) {
+	node, ok, err := t.findNode(path)
+	if err != nil || !ok {
+		return RawNode{}, false, err
+	}
+	return t.rawNode(node, path), true, nil
+}
+
+func (t *RawDataTree) findNode(path string) (*C.struct_lyd_node, bool, error) {
 	defer pinToOSThread()()
 	defer runtime.KeepAlive(t)
 	defer runtime.KeepAlive(t.owner)
@@ -1008,7 +1129,7 @@ func (t *RawDataTree) FindNode(path string) (*C.struct_lyd_node, bool, error) {
 }
 
 // RootNodes returns the top-level sibling chain in declaration order.
-func (t *RawDataTree) RootNodes() ([]RawChildInfo, error) {
+func (t *RawDataTree) RootNodes() ([]RawNode, error) {
 	defer pinToOSThread()()
 	defer runtime.KeepAlive(t)
 	defer runtime.KeepAlive(t.owner)
@@ -1016,67 +1137,29 @@ func (t *RawDataTree) RootNodes() ([]RawChildInfo, error) {
 	if ctxErr != nil {
 		return nil, ctxErr
 	}
-	first := C.lyd_first_sibling(t.tree)
-	return t.collectSiblings(first)
+	return t.collectSiblings(C.lyd_first_sibling(t.tree), nil), nil
 }
 
-// ChildrenOf returns the immediate children of the node at path in declaration order.
-func (t *RawDataTree) ChildrenOf(path string) ([]RawChildInfo, error) {
-	defer pinToOSThread()()
-	defer runtime.KeepAlive(t)
-	defer runtime.KeepAlive(t.owner)
-	node, ok, err := t.FindNode(path)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("path not found: %q", path)
-	}
-	return t.collectSiblings(C.cam_lyd_child(node))
-}
-
-// SiblingsOf returns the node at path and all its siblings in declaration order.
-func (t *RawDataTree) SiblingsOf(path string) ([]RawChildInfo, error) {
-	defer pinToOSThread()()
-	defer runtime.KeepAlive(t)
-	defer runtime.KeepAlive(t.owner)
-	node, ok, err := t.FindNode(path)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("path not found: %q", path)
-	}
-	first := C.lyd_first_sibling(node)
-	return t.collectSiblings(first)
-}
-
-func (t *RawDataTree) collectSiblings(first *C.struct_lyd_node) ([]RawChildInfo, error) {
-	var out []RawChildInfo
+// collectSiblings returns the nodes from first on, or only those of one schema node.
+func (t *RawDataTree) collectSiblings(first *C.struct_lyd_node, only *C.struct_lysc_node) []RawNode {
+	var out []RawNode
 	for cur := first; cur != nil; cur = cur.next {
 		// Skip opaque / schema-less nodes (produced only under Opaque parse mode)
 		// to match the adapter contract, which gates children/siblings/roots on
-		// the node having a schema name. Opaque nodes also cannot round-trip
-		// through lyd_find_path, so a NodeRef to one would be unusable.
-		if cur.schema == nil {
+		// the node having a schema name.
+		if cur.schema == nil || only != nil && cur.schema != only {
 			continue
 		}
-		path := lydPathStd(cur)
-		if path == "" {
-			continue
+		if path := lydPathStd(cur); path != "" {
+			out = append(out, t.rawNode(cur, path))
 		}
-		out = append(out, RawChildInfo{
-			Path:      path,
-			Name:      PathNodeName(path),
-			IsDefault: (cur.flags & C.LYD_DEFAULT) != 0,
-		})
 	}
-	return out, nil
+	return out
 }
 
-// XPathPaths evaluates an XPath against the tree and returns the absolute path
-// of every matched node in document order. The set is materialized in one cgo pass.
-func (t *RawDataTree) XPathPaths(xpath string) ([]string, error) {
+// Select evaluates an XPath against the tree and returns every matched node in
+// document order. The set is materialized in one cgo pass.
+func (t *RawDataTree) Select(xpath string) ([]RawNode, error) {
 	defer pinToOSThread()()
 	defer runtime.KeepAlive(t)
 	defer runtime.KeepAlive(t.owner)
@@ -1105,76 +1188,18 @@ func (t *RawDataTree) XPathPaths(xpath string) ([]string, error) {
 		return nil, nil
 	}
 	count := uint64(set.count)
-	paths := make([]string, 0, count)
+	nodes := make([]RawNode, 0, count)
 	for i := uint64(0); i < count; i++ {
 		node := C.cam_set_dnode(set, C.uint32_t(i))
 		if node == nil {
 			continue
 		}
-		path := lydPathStd(node)
-		if path != "" {
-			paths = append(paths, path)
+		if path := lydPathStd(node); path != "" {
+			nodes = append(nodes, t.rawNode(node, path))
 		}
 	}
 	C.ly_set_free(set, (*[0]byte)(nil))
-	return paths, nil
-}
-
-// ValueStr returns the canonical value string of a leaf or leaf-list node.
-// For non-term nodes it returns ("", false, nil).
-func (t *RawDataTree) ValueStr(path string) (value string, ok bool, err error) {
-	defer pinToOSThread()()
-	defer runtime.KeepAlive(t)
-	defer runtime.KeepAlive(t.owner)
-	node, ok, err := t.FindNode(path)
-	if err != nil {
-		return "", false, err
-	}
-	if !ok {
-		return "", false, fmt.Errorf("path not found: %q", path)
-	}
-	if !nodeIsTerm(node) {
-		return "", false, nil
-	}
-	v := C.cam_lyd_get_value(node)
-	if v == nil {
-		return "", false, nil
-	}
-	return C.GoString(v), true, nil
-}
-
-// IsDefault reports whether the node at path was created from a default value.
-func (t *RawDataTree) IsDefault(path string) (bool, error) {
-	defer pinToOSThread()()
-	defer runtime.KeepAlive(t)
-	defer runtime.KeepAlive(t.owner)
-	node, ok, err := t.FindNode(path)
-	if err != nil {
-		return false, err
-	}
-	if !ok {
-		return false, fmt.Errorf("path not found: %q", path)
-	}
-	return (node.flags & C.LYD_DEFAULT) != 0, nil
-}
-
-// SchemaPtr returns the compiled schema pointer for the node at path, if any.
-// Opaque/anydata nodes may have a nil schema pointer.
-func (t *RawDataTree) SchemaPtr(path string) (ptr unsafe.Pointer, ok bool, err error) {
-	defer pinToOSThread()()
-	defer runtime.KeepAlive(t)
-	defer runtime.KeepAlive(t.owner)
-	node, ok, err := t.FindNode(path)
-	if err != nil {
-		return nil, false, err
-	}
-	if !ok {
-		return nil, false, nil
-	}
-	if node.schema == nil {
-		return nil, false, nil
-	}
-	return unsafe.Pointer(node.schema), true, nil
+	return nodes, nil
 }
 
 // ValidateCollect validates the tree and returns every diagnostic libyang produced.
@@ -1197,10 +1222,7 @@ func (t *RawDataTree) ValidateCollect(options uint32) ([]RawDiagnostic, error) {
 // Validation can replace or free nodes even on failure. Refresh the root and
 // invalidate all outstanding handles before processing the result.
 func (t *RawDataTree) validationResult(rc C.LY_ERR, errorsOnly bool) ([]RawDiagnostic, error) {
-	if t.tree != nil {
-		t.tree = C.lyd_first_sibling(t.tree)
-	}
-	t.incrementGen()
+	t.changed()
 
 	if rc == C.LY_SUCCESS {
 		return nil, nil
@@ -1266,22 +1288,6 @@ func lydPathStd(node *C.struct_lyd_node) string {
 	return C.GoString(p)
 }
 
-// PathNodeName returns the final node name from a data path, stripping any list
-// predicate (`[...]`) and module prefix (`pfx:`).
-func PathNodeName(path string) string {
-	last := path
-	if i := strings.LastIndexByte(path, '/'); i >= 0 {
-		last = path[i+1:]
-	}
-	if i := strings.IndexByte(last, '['); i >= 0 {
-		last = last[:i]
-	}
-	if i := strings.IndexByte(last, ':'); i >= 0 {
-		last = last[i+1:]
-	}
-	return last
-}
-
 func cgoString(p *C.char) string {
 	if p == nil {
 		return ""
@@ -1328,6 +1334,7 @@ func (t *RawDataTree) intoRaw() *C.struct_lyd_node {
 	runtime.SetFinalizer(t, nil)
 	node := t.tree
 	t.tree = nil
+	t.incrementGen()
 	if atomic.CompareAndSwapInt32(&t.released, 0, 1) {
 		t.owner.release()
 	}
@@ -1371,13 +1378,10 @@ func (t *RawDataTree) Merge(source *RawDataTree) error {
 	}
 	sourceFirst := C.lyd_first_sibling(source.tree)
 	rc := C.lyd_merge_siblings(&t.tree, sourceFirst, 0) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+	t.changed()
 	if rc != C.LY_SUCCESS {
 		return lyError(t.ctx, "merge", int(rc))
 	}
-	if t.tree != nil {
-		t.tree = C.lyd_first_sibling(t.tree)
-	}
-	t.incrementGen()
 	return nil
 }
 
@@ -1401,13 +1405,10 @@ func (t *RawDataTree) DiffApply(diff *RawDataDiff) error {
 		return fmt.Errorf("diff apply requires the diff and tree to share the same context")
 	}
 	rc := C.lyd_diff_apply_all(&t.tree, diff.tree) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+	t.changed()
 	if rc != C.LY_SUCCESS {
 		return lyError(t.ctx, "diff apply", int(rc))
 	}
-	if t.tree != nil {
-		t.tree = C.lyd_first_sibling(t.tree)
-	}
-	t.incrementGen()
 	return nil
 }
 
@@ -1466,6 +1467,8 @@ type RawDiffEdit struct {
 	Path          string
 	Value         string
 	ValueOK       bool
+	OldValue      string // of a leaf with another value
+	OldValueOK    bool
 	IsUserOrdered bool
 }
 
@@ -1563,12 +1566,23 @@ func (d *RawDataDiff) collectEdits(node *C.struct_lyd_node, yangMod *C.struct_ly
 					valueOK = true
 				}
 			}
+			// In a leaf-list, this annotation has the value of another entry.
+			var oldValue string
+			var old *C.struct_lyd_meta
+			if op == RawDiffOpReplace && schema != nil && uint16(schema.nodetype) == C.LYS_LEAF {
+				old = C.lyd_find_meta(cur.meta, yangMod, C.cam_cstr_orig_value())
+			}
+			if old != nil {
+				oldValue = C.GoString(C.cam_lyd_get_meta_value(old))
+			}
 			isUserOrdered := schema != nil && isUserOrderedSchema(uint16(schema.nodetype), uint32(schema.flags))
 			*out = append(*out, RawDiffEdit{
 				Op:            op,
 				Path:          path,
 				Value:         value,
 				ValueOK:       valueOK,
+				OldValue:      oldValue,
+				OldValueOK:    old != nil,
 				IsUserOrdered: isUserOrdered,
 			})
 		}

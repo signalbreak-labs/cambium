@@ -570,22 +570,7 @@ func (t *DataTree) checkMergeConflicts(source *DataTree) error {
 	}
 	defer conflictDiff.Close()
 	for _, edit := range conflictDiff.Edits() {
-		if edit.Op() != DiffOpReplace {
-			continue
-		}
-		srcVal, srcOK := edit.Value()
-		if !srcOK {
-			continue
-		}
-		base, ok := t.TryGet(edit.Path())
-		if !ok {
-			continue
-		}
-		baseVal, baseOK, err := base.ValueStr()
-		if err != nil {
-			return wrap("merge", err)
-		}
-		if baseOK && baseVal != srcVal {
+		if edit.oldValueOK && edit.oldValue != edit.value {
 			return &Error{
 				Code: RuleCodeValidate,
 				Op:   "merge",
@@ -624,6 +609,8 @@ func (t *DataTree) Diff(other *DataTree, opts DiffOpts) (*DataDiff, error) {
 			path:          e.Path,
 			value:         e.Value,
 			valueOK:       e.ValueOK,
+			oldValue:      e.OldValue,
+			oldValueOK:    e.OldValueOK,
 			isUserOrdered: e.IsUserOrdered,
 		}
 		if e.IsUserOrdered {
@@ -654,6 +641,8 @@ type DiffEdit struct {
 	path          string
 	value         string
 	valueOK       bool
+	oldValue      string // of a leaf with another value
+	oldValueOK    bool
 	isUserOrdered bool
 }
 

@@ -362,6 +362,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   first. Rebuild the native archives and relink with `go build -a` for an
   in-place upgrade.
 
+- A native `NodeRef` refers to its node, no longer to the path of the node. Two
+  entries of a list have the same path if the key is a union and they have, for
+  example, the number `1` and the string `"1"`. `ValueStr`, `Value`, `IsDefault`,
+  `Children`, `Siblings` and `AsUserOrdered` returned the data of the other entry
+  or `path not found`.
+  - `Name` returns the name of an entry with a `/` in its key. It returned a part
+    of the key, such as `1']` for `ge-0/0/1`.
+  - `UserOrderedView` has only the entries of its list. It also counted the other
+    children of the parent, so its positions did not fit `UserOrderedList`.
+  - `Merge` finds a conflict in an entry that has the same path as another one.
+    It replaced the value.
+  - Handles are stale after a `NewPath`, `AddDefaults`, `Merge` or `DiffApply`
+    that fails, because it can have changed the tree before the error. They stay
+    valid if `NewPath` fails because the node exists. Handles to a tree are also
+    stale after it was inserted into a list.
 - Native schema and diff handles now report user ordering only for lists
   and leaf-lists. An explicit `mandatory false` on a leaf, choice,
   `anydata` or `anyxml` could previously be mistaken for `ordered-by user`.
