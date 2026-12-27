@@ -17,85 +17,834 @@ function(replace_once before after)
     string(REPLACE "${before}" "${after}" source "${source}")
     set(source "${source}" PARENT_SCOPE)
 endfunction()
-
-# A parent whose when becomes false can still have pending descendants.
-# Drop the descendants before freeing them, retaining traversal order.
-replace_once([=[
-                assert(0 && "Please contact libyang support with the use-case that triggered this assert.");
-                // ly_set_rm_index(node_when, idx, NULL);
-]=] [=[
-                ly_set_rm_index_ordered(node_when, idx, NULL);
-]=])
+# Replace everything from one unique line up to, but not including, another.
+function(replace_range first last after)
+    string(FIND "${source}" "${first}" begin)
+    string(FIND "${source}" "${last}" end)
+    if(begin EQUAL -1 OR NOT end GREATER begin)
+        message(FATAL_ERROR "Unexpected libyang source near ${first}")
+    endif()
+    math(EXPR length "${end} - ${begin}")
+    string(SUBSTRING "${source}" ${begin} ${length} before)
+    replace_once("${before}" "${after}")
+    set(source "${source}" PARENT_SCOPE)
+endfunction()
 
 # Opaque children have no schema or typed value to remove from the queue.
 replace_once("            if ((iter->schema->nodetype & LYD_NODE_TERM) &&"
              "            if (iter->schema && (iter->schema->nodetype & LYD_NODE_TERM) &&")
 
-# The pinned engine uses LYD_WHEN_TRUE both for XPath visibility and as
-# permission to remove a default or previously valid node. While conditions
-# are pending save the latter separately using a private, unused node flag.
+# A condition can depend on another one, also through the text of a union value,
+# whose type can depend on whether another node exists. The pinned engine removes
+# a node as soon as its condition is false, so a text that changes later removed
+# the wrong nodes, which cannot be undone. Only hide such nodes, and repeat with
+# the types that result until nothing changes. Then remove what is still hidden
+# and report what is wrong in the final data.
+#
+# LYD_WHEN_TRUE is also the permission to remove a default or previously valid
+# node. Save it in a private, unused node flag. The nodes stay in the queue, so
+# that their conditions can be resolved again.
 replace_once([=[
-static LY_ERR
-lyd_validate_unres_when(struct lyd_node **tree, const struct lys_module *mod, struct ly_set *node_when,
-        uint32_t val_opts, uint32_t xpath_options, struct ly_set *node_types, struct lyd_node **diff)
+#include "tree_data_internal.h"
 ]=] [=[
-#define CAM_PREVIOUS_WHEN 0x10u
-
-static LY_ERR
-lyd_validate_unres_when(struct lyd_node **tree, const struct lys_module *mod, struct ly_set *node_when,
-        uint32_t val_opts, uint32_t xpath_options, struct ly_set *node_types, struct ly_set *meta_types, struct lyd_node **diff)
+#include "tree_data_internal.h"
+#include "tree_data_sorted.h"
 ]=])
-replace_once([=[
-        /* evaluate all when expressions that affect this node's existence */
+replace_range([=[
+/**
+ * @brief Evaluate when conditions of collected unres nodes.
 ]=] [=[
-        /* A disabled ancestor removes even a newly supplied child. */
-        const struct lyd_node *ancestor = node->parent;
-        while (ancestor && !(ancestor->flags & CAM_PREVIOUS_WHEN)) {
-            ancestor = ancestor->parent;
+LY_ERR
+lyd_validate_unres(struct lyd_node **tree, const struct lys_module *mod, enum lyd_type data_type,
+]=] [=[
+static LY_ERR lyd_validate_duplicates(const struct lyd_node *first, const struct lyd_node *node, uint32_t val_opts);
+
+#define CAM_PREVIOUS_WHEN 0x10u  /**< the condition was true before, a node without it is not removed but wrong */
+#define CAM_WAS_TRUE 0x40u       /**< the condition was true in the previous round */
+#define CAM_ENDS_CASE 0x80u      /**< without this node its case has no given node */
+#define CAM_MAX_PASSES 10        /**< for references between values, more follow with the next round */
+
+static void
+cam_restore_when(void *ptr)
+{
+    struct lyd_node *node = ptr;
+
+    if (node) {
+        node->flags |= (node->flags & CAM_PREVIOUS_WHEN) ? LYD_WHEN_TRUE : 0;
+        node->flags &= ~(CAM_PREVIOUS_WHEN | CAM_WHEN_FALSE | CAM_WAS_TRUE | CAM_ENDS_CASE);
+    }
+}
+
+static const struct lysc_type *
+cam_meta_type(const struct lyd_meta *meta)
+{
+    const struct lysc_type *type = NULL;
+
+    lyplg_ext_get_storage(meta->annotation, LY_STMT_TYPE, sizeof type, (const void **)&type);
+    return type;
+}
+
+/* Evaluate the conditions that are not decided. Without waiting for others, which
+ * is LYXP_IGNORE_WHEN, evaluate all of them. If not to @p report it, a condition
+ * that is false or fails can still become true and is one of the @p pending. */
+static LY_ERR
+lyd_validate_unres_when(const struct lyd_node *tree, struct ly_set *node_when, uint32_t val_opts, uint32_t xpath_options,
+        ly_bool report, uint32_t *pending)
+{
+    LY_ERR r, rc = LY_SUCCESS;
+    const struct lysc_when *disabled;
+    const struct lyd_node *parent;
+    struct lyd_node *node, *ended;
+    uint32_t i;
+    ly_bool wait;
+
+    *pending = 0;
+    for (i = node_when->count; i; --i) {
+        node = node_when->dnodes[i - 1];
+        if (!node || (!(xpath_options & LYXP_IGNORE_WHEN) && (node->flags & (LYD_WHEN_TRUE | CAM_WHEN_FALSE)))) {
+            continue;
         }
-        if (ancestor) {
+
+        /* a removed ancestor removes even a newly supplied child, whatever its condition is */
+        wait = 0;
+        ended = NULL;
+        for (parent = node->parent; parent && !(parent->flags & CAM_WHEN_FALSE); parent = parent->parent) {
+            wait |= (parent->flags & (CAM_PREVIOUS_WHEN | LYD_WHEN_TRUE)) == CAM_PREVIOUS_WHEN;
+            ended = (parent->flags & CAM_CASE_ENDED) ? (struct lyd_node *)parent : ended;
+        }
+        if (parent) {
+            continue;
+        } else if (wait) {
+            ++(*pending);
             continue;
         }
 
         /* evaluate all when expressions that affect this node's existence */
-]=])
-replace_once([=[
-                if (node->flags & LYD_WHEN_TRUE) {
-                    /* autodelete */
-]=] [=[
-                if (node->flags & (LYD_WHEN_TRUE | CAM_PREVIOUS_WHEN)) {
-                    /* Drop pending annotations before their owners disappear. */
-                    for (uint32_t j = meta_types ? meta_types->count : 0; j; --j) {
-                        struct lyd_meta *meta = meta_types->objs[j - 1];
-                        for (ancestor = meta->parent; ancestor; ancestor = ancestor->parent) {
-                            if (ancestor == node) {
-                                ly_set_rm_index(meta_types, j - 1, NULL);
-                                break;
-                            }
-                        }
-                    }
-                    /* autodelete */
-]=])
-replace_once("                node->flags |= LYD_WHEN_TRUE;"
-             "                node->flags = (node->flags & ~CAM_PREVIOUS_WHEN) | LYD_WHEN_TRUE;")
-replace_once("node_when, val_opts, when_xp_opts, node_types, diff);"
-             "node_when, val_opts, when_xp_opts, node_types, meta_types, diff);")
-
-# Operation queues can also stop making progress. A cycle through a
-# descendant selector need not have been caught by the schema compiler.
-replace_once([=[
-            /* there could have been no cyclic when dependencies, checked during compilation */
-            assert((rc == LY_EVALID) && (val_opts & LYD_VALIDATE_MULTI_ERROR));
-
-            /* when condition was validated and it is not satisfied, error printed, if kept in the set the following
-             * unres (for the next module) can fail this assert */
-]=] [=[
-            if (!rc && !(val_opts & LYD_VALIDATE_OPERATIONAL)) {
-                LOGERR(LYD_CTX(node_when->dnodes[0]), LY_EINCOMPLETE, "Unresolved when condition on %s.",
-                        node_when->dnodes[0]->schema->name);
-                rc = LY_EINCOMPLETE;
-                goto cleanup;
+        node->flags &= ~(LYD_WHEN_TRUE | CAM_WHEN_FALSE);
+        if (ended) {
+            /* it exists together with this node */
+            ended->flags &= ~CAM_CASE_ENDED;
+        }
+        r = lyd_validate_node_when(tree, node, node->schema, xpath_options, &disabled);
+        if (ended) {
+            ended->flags |= CAM_CASE_ENDED;
+        }
+        if (r == LY_EINCOMPLETE) {
+            ++(*pending);
+        } else if (r && !report && (r != LY_EMEM)) {
+            /* a function can fail for a text that is not the final one */
+            ++(*pending);
+        } else if (r) {
+            /* error, printed once */
+            node_when->objs[i - 1] = NULL;
+            cam_restore_when(node);
+            LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+        } else if (!disabled) {
+            node->flags |= LYD_WHEN_TRUE;
+        } else if (node->flags & CAM_PREVIOUS_WHEN) {
+            node->flags |= CAM_WHEN_FALSE;
+        } else if (!report) {
+            ++(*pending);
+        } else {
+            node_when->objs[i - 1] = NULL;
+            cam_restore_when(node);
+            if (val_opts & LYD_VALIDATE_OPERATIONAL) {
+                /* only a warning */
+                LOGWRN(LYD_CTX(node), "When condition \"%s\" not satisfied.", disabled->cond->expr);
+            } else {
+                /* invalid data */
+                LOGVAL(LYD_CTX(node), node, LY_VCODE_NOWHEN, disabled->cond->expr);
+                r = LY_EVALID;
+                LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
             }
+        }
+    }
+
+cleanup:
+    return rc;
+}
+
+/* Evaluate conditions as long as there is progress. */
+static LY_ERR
+cam_resolve_pending(const struct lyd_node *tree, struct ly_set *node_when, uint32_t val_opts, uint32_t xpath_options,
+        ly_bool report, uint32_t *pending)
+{
+    LY_ERR r, rc = LY_SUCCESS;
+    uint32_t before, *prev_lo = NULL, temp_lo = 0;
+
+    if (!report) {
+        prev_lo = ly_temp_log_options(&temp_lo);
+    }
+    *pending = UINT32_MAX;
+    do {
+        before = *pending;
+        r = lyd_validate_unres_when(tree, node_when, val_opts, xpath_options, report, pending);
+        LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+    } while (*pending && (*pending < before));
+
+cleanup:
+    if (!report) {
+        ly_temp_log_options(prev_lo);
+    }
+    return rc;
+}
+
+/* The values that can change with the nodes that exist, and what is known of them. */
+struct cam_values {
+    const struct ly_set *nodes;
+    const struct ly_set *meta;
+    uint64_t hidden;         /* which nodes were hidden for the last update */
+    ly_bool known;           /* there was an update */
+    ly_bool settled;         /* the last pass has changed nothing */
+    uint32_t failed[2];      /* how many are not valid, the ones that depend on other values are counted apart */
+};
+
+/* Whether the value that a type gives depends on the text of other values. */
+static ly_bool
+cam_reads_values(const struct lysc_type *type)
+{
+    const struct lysc_type_leafref *type_l = (const struct lysc_type_leafref *)type;
+    const struct lysc_type_union *type_u = (const struct lysc_type_union *)type;
+    LY_ARRAY_COUNT_TYPE u;
+
+    if (type->basetype == LY_TYPE_UNION) {
+        LY_ARRAY_FOR(type_u->types, u) {
+            LY_CHECK_RET(cam_reads_values(type_u->types[u]), 1);
+        }
+        return 0;
+    } else if (type->basetype == LY_TYPE_LEAFREF) {
+        return type_l->realtype && (cam_can_change(type_l->realtype) || strchr(type_l->path->expr, '['));
+    }
+    /* a path can have keys */
+    return (type->basetype == LY_TYPE_INST) && cam_needs_instance(type);
+}
+
+/* Add the text of a value and its types to a hash. */
+static uint64_t
+cam_add_value(uint64_t state, const struct ly_ctx *ctx, const struct lyd_value *value)
+{
+    const uint64_t prime = 1099511628211u;
+    const char *text = lyd_value_get_canonical(ctx, value);
+
+    for ( ; text && *text; ++text) {
+        state = (state + (unsigned char)*text + 1) * prime;
+    }
+    for ( ; value->realtype->basetype == LY_TYPE_UNION; value = &value->subvalue->value) {}
+    return (state + (uintptr_t)value->realtype) * prime;
+}
+
+/* The hash of a list entry and its place in the tree that sorts the entries depend on
+ * the changed value. Without this tree the next new entry creates it again. The entry
+ * can be a duplicate now, which is checked like that of a new node. */
+static void
+cam_entry_changed(struct lyd_node *node)
+{
+    struct lyd_node *leader;
+
+    if (lysc_is_key(node->schema)) {
+        node = node->parent;
+    }
+    if (!node || !node->schema || !(node->schema->nodetype & (LYS_LIST | LYS_LEAFLIST))) {
+        return;
+    }
+    lyd_unlink_hash(node);
+    lyd_hash(node);
+    lyd_insert_hash(node);
+    if (lyds_is_supported(node) && !lyd_find_sibling_schema(node, node->schema, &leader)) {
+        lyds_free_metadata(leader);
+    }
+    node->flags |= LYD_NEW;
+}
+
+/* Validate a value, which can give it another type. */
+static LY_ERR
+cam_validate_value(const struct lysc_type *type, struct lyd_value *value, struct lyd_node *node, ly_bool is_meta,
+        const struct lyd_node *tree, ly_bool *changed)
+{
+    const struct ly_ctx *ctx = LYD_CTX(node);
+    ly_bool can_change = cam_can_change(type);
+    uint64_t before = can_change ? cam_add_value(0, ctx, value) : 0;
+    LY_ERR rc;
+
+    rc = lyd_value_validate_incomplete(ctx, type, value, node, tree);
+    if (can_change && (cam_add_value(0, ctx, value) != before)) {
+        *changed = 1;
+        if (!is_meta) {
+            cam_entry_changed(node);
+        }
+    }
+    return rc;
+}
+
+/* Whether validation can change the value of a leaf-list entry, or of a key. */
+static ly_bool
+cam_entry_can_change(const struct lyd_node *entry)
+{
+    const struct lyd_node *key;
+
+    if (entry->schema->nodetype == LYS_LEAFLIST) {
+        return cam_can_change(((const struct lysc_node_leaflist *)entry->schema)->type);
+    } else if (entry->schema->nodetype == LYS_LIST) {
+        for (key = lyd_child(entry); key && key->schema && lysc_is_key(key->schema); key = key->next) {
+            LY_CHECK_RET(cam_can_change(((const struct lysc_node_leaf *)key->schema)->type), 1);
+        }
+    }
+    return 0;
+}
+
+/* Move an entry whose value has changed to its place in a sorted list. */
+static LY_ERR
+cam_sort_entry(struct lyd_node **tree, struct lyd_node *entry)
+{
+    struct lyd_node *first, *leader;
+
+    if (!lyds_is_supported(entry) ||
+            ((!entry->prev->next || (entry->prev->schema != entry->schema) || (lyds_compare_single(entry->prev, entry) <= 0)) &&
+            (!entry->next || (entry->next->schema != entry->schema) || (lyds_compare_single(entry, entry->next) <= 0)))) {
+        return LY_SUCCESS;
+    }
+
+    /* the first insertion sorts all entries, because it creates their sorting tree again */
+    first = lyd_first_sibling(entry);
+    LY_CHECK_RET(lyd_find_sibling_schema(first, entry->schema, &leader));
+    leader = (leader == entry) ? entry->next : leader;
+    lyd_unlink_ignore_lyds(&first, entry);
+    LY_CHECK_RET(lyds_insert(&first, &leader, entry));
+    lyd_insert_hash(entry);
+    if (*tree && ((*tree)->parent == entry->parent)) {
+        *tree = first;
+    }
+    return LY_SUCCESS;
+}
+
+/* Give the values the types that they have in the current data, without the hidden
+ * nodes, and sort the entries of lists by them. A value that is not valid keeps its
+ * type. If the same nodes exist as before, only values that depend on others can still
+ * change. */
+static LY_ERR
+cam_update_values(struct lyd_node **tree, struct cam_values *values, uint64_t hidden)
+{
+    struct lyd_node *node;
+    struct lyd_meta *meta;
+    const struct lysc_type *type;
+    uint32_t i, pass, *prev_lo, temp_lo = 0, nodes = values->nodes ? values->nodes->count : 0;
+    uint32_t count = nodes + (values->meta ? values->meta->count : 0);
+    ly_bool all = !values->known || (values->hidden != hidden), changed = 1, any = 0, reads;
+    LY_ERR r, rc = LY_SUCCESS;
+
+    if (!all && values->settled) {
+        return LY_SUCCESS;
+    }
+    values->hidden = hidden;
+    values->known = 1;
+
+    prev_lo = ly_temp_log_options(&temp_lo);
+    for (pass = 0; changed && (pass < CAM_MAX_PASSES); ++pass, all = 0) {
+        changed = 0;
+        values->failed[0] = all ? 0 : values->failed[0];
+        values->failed[1] = 0;
+        for (i = 0; i < count; ++i) {
+            meta = (i < nodes) ? NULL : values->meta->objs[i - nodes];
+            node = meta ? meta->parent : values->nodes->dnodes[i];
+            type = meta ? cam_meta_type(meta) : ((struct lysc_node_leaf *)node->schema)->type;
+            if (!cam_can_change(type)) {
+                continue;
+            }
+            reads = cam_reads_values(type);
+            if ((!all && !reads) || cam_is_hidden(node)) {
+                continue;
+            }
+            r = cam_validate_value(type, meta ? &meta->value : &((struct lyd_node_term *)node)->value, node, meta ? 1 : 0,
+                    *tree, &changed);
+            LY_CHECK_ERR_GOTO(r == LY_EMEM, rc = r, cleanup);
+            values->failed[reads] += r ? 1 : 0;
+        }
+        any |= changed;
+    }
+    values->settled = !changed;
+
+    /* conditions can use the position of an entry */
+    for (i = 0; any && (i < nodes); ++i) {
+        node = values->nodes->dnodes[i];
+        node = lysc_is_key(node->schema) ? node->parent : node;
+        if (node && (node->flags & LYD_NEW) && cam_entry_can_change(node)) {
+            LY_CHECK_GOTO(rc = cam_sort_entry(tree, node), cleanup);
+        }
+    }
+
+cleanup:
+    ly_temp_log_options(prev_lo);
+    return rc;
+}
+
+/* Check an entry whose value has changed for duplicates, and sort it. */
+static LY_ERR
+cam_finish_entry(struct lyd_node **tree, struct lyd_node *node, uint32_t val_opts)
+{
+    LY_ERR rc;
+
+    node = lysc_is_key(node->schema) ? node->parent : node;
+    if (!node || !(node->flags & LYD_NEW) || !(node->schema->nodetype & (LYS_LIST | LYS_LEAFLIST))) {
+        return LY_SUCCESS;
+    }
+    LY_CHECK_RET(cam_sort_entry(tree, node));
+    rc = lyd_validate_duplicates(lyd_first_sibling(node), node, val_opts);
+    node->flags &= ~LYD_NEW;
+    return rc;
+}
+
+/* Check the new entries, and those whose value has changed. Then only the values that
+ * are not known to be valid are left in the queues. */
+static LY_ERR
+cam_finish_values(struct lyd_node **tree, struct cam_values *values, struct ly_set *node_types,
+        struct ly_set *meta_types, uint32_t val_opts)
+{
+    LY_ERR r, rc = LY_SUCCESS;
+    struct lyd_node *node;
+    uint32_t i, used;
+
+    for (i = 0; node_types && (i < node_types->count); ++i) {
+        node = node_types->dnodes[i];
+        if (!cam_can_change(((struct lysc_node_leaf *)node->schema)->type)) {
+            continue;
+        }
+        r = cam_finish_entry(tree, node, val_opts);
+        LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+    }
+
+    if (!values->settled || values->failed[0] || values->failed[1]) {
+        goto cleanup;
+    }
+    for (i = used = 0; node_types && (i < node_types->count); ++i) {
+        if (!cam_can_change(((struct lysc_node_leaf *)node_types->dnodes[i]->schema)->type)) {
+            node_types->objs[used++] = node_types->objs[i];
+        }
+    }
+    if (node_types) {
+        node_types->count = used;
+    }
+    for (i = used = 0; meta_types && (i < meta_types->count); ++i) {
+        if (!cam_can_change(cam_meta_type(meta_types->objs[i]))) {
+            meta_types->objs[used++] = meta_types->objs[i];
+        }
+    }
+    if (meta_types) {
+        meta_types->count = used;
+    }
+
+cleanup:
+    return rc;
+}
+
+/* What the next round depends on: the values that can change and, if conditions do
+ * not wait for each other, which nodes are hidden. */
+static uint64_t
+cam_when_state(const struct ly_set *node_when, const struct ly_set *node_types, const struct ly_set *meta_types)
+{
+    const uint64_t prime = 1099511628211u;
+    uint64_t state = 0;
+    const struct lyd_node_term *node;
+    const struct lyd_meta *meta;
+    uint32_t i;
+
+    for (i = 0; node_when && (i < node_when->count); ++i) {
+        state = (state + ((node_when->objs[i] && (node_when->dnodes[i]->flags & CAM_WHEN_FALSE)) ? 2 : 1)) * prime;
+    }
+    for (i = 0; node_types && (i < node_types->count); ++i) {
+        node = node_types->objs[i];
+        if (cam_can_change(((struct lysc_node_leaf *)node->schema)->type)) {
+            state = cam_add_value(state, LYD_CTX(node), &node->value);
+        }
+    }
+    for (i = 0; meta_types && (i < meta_types->count); ++i) {
+        meta = meta_types->objs[i];
+        if (cam_can_change(cam_meta_type(meta))) {
+            state = cam_add_value(state, LYD_CTX(meta->parent), &meta->value);
+        }
+    }
+    return state;
+}
+
+/* Whether there is given data in a node, which is not hidden. */
+static ly_bool
+cam_is_given(const struct lyd_node *node)
+{
+    const struct lyd_node *child;
+
+    if (node->flags & (LYD_DEFAULT | CAM_WHEN_FALSE)) {
+        return 0;
+    } else if (!node->schema || (node->schema->nodetype != LYS_CONTAINER) || (node->schema->flags & LYS_PRESENCE)) {
+        return 1;
+    }
+    LY_LIST_FOR(lyd_child(node), child) {
+        LY_CHECK_RET(cam_is_given(child), 1);
+    }
+    return 0;
+}
+
+/* Whether a node of this schema is in a case that none of the given siblings
+ * belongs to. The default case of a choice needs none, but the one around it does. */
+static ly_bool
+cam_case_ended(const struct lysc_node *schema, const struct lyd_node *siblings)
+{
+    const struct lyd_node *iter = NULL;
+    const struct lysc_node *scase, *last = NULL;
+    const struct lysc_node_choice *choice;
+
+    for (scase = schema->parent; scase && (scase->nodetype == LYS_CASE); scase = choice->parent) {
+        choice = (const struct lysc_node_choice *)scase->parent;
+        if (!choice->dflt || (&choice->dflt->node != scase)) {
+            do {
+                iter = lys_getnext_data(iter, siblings, &last, scase, NULL);
+            } while (iter && !cam_is_given(iter));
+            return iter ? 0 : 1;
+        }
+    }
+    return 0;
+}
+
+/* Whether a node was given, but is hidden or a container that has only such nodes. */
+ly_bool
+cam_is_gone(const struct lyd_node *node)
+{
+    return !(node->flags & LYD_DEFAULT) && !cam_is_given(node);
+}
+
+/* If cases end with a hidden node, get this node or the container around it that is in
+ * the outermost of these cases. */
+static struct lyd_node *
+cam_ends_case(struct lyd_node *node, const struct lyd_node *tree)
+{
+    struct lyd_node *top = NULL;
+
+    do {
+        if (cam_case_ended(node->schema, node->parent ? lyd_child(node->parent) : tree)) {
+            top = node;
+        }
+        node = node->parent;
+    } while (node && !cam_is_given(node));
+    return top;
+}
+
+/* The cases that end during a validation. A condition can depend on the defaults of
+ * another case and become true again. So add the defaults first, and remove the given
+ * nodes that ended their cases only when no other case ends. */
+struct cam_cases {
+    struct ly_set hidden;    /* given nodes that stay hidden for the next pass */
+    struct ly_set ended;     /* containers that are hidden because of them */
+    uint64_t saved;          /* the cases that had ended in an earlier pass */
+    uint32_t pass;
+    uint32_t save;           /* the next pass to be saved */
+    ly_bool again;           /* the defaults have to be added again */
+    ly_bool repeats;         /* the cases depend on each other in a circle */
+};
+
+/* Find the cases that have ended, or are there again, since the defaults were added. */
+static ly_bool
+cam_cases_change(struct lyd_node *tree, const struct ly_set *node_when, struct cam_cases *cases)
+{
+    struct lyd_node *node;
+    uint64_t state = 0;
+    uint32_t i;
+    ly_bool ends, changed = 0;
+
+    for (i = 0; i < node_when->count; ++i) {
+        node = node_when->dnodes[i];
+        if (!node || (node->flags & LYD_DEFAULT)) {
+            continue;
+        }
+        ends = (node->flags & CAM_WHEN_FALSE) && !cam_is_hidden(node->parent) && cam_ends_case(node, tree);
+        state += ends ? ((uintptr_t)node >> 4) * 1099511628211u : 0;
+        if (ends == !!(node->flags & CAM_ENDS_CASE)) {
+            continue;
+        }
+        changed = 1;
+        node->flags ^= CAM_ENDS_CASE;
+        if (!ends) {
+            /* it replaces the default case like new data */
+            do {
+                node->flags |= LYD_NEW;
+                node = node->parent;
+            } while (node && node->schema && (node->schema->nodetype == LYS_CONTAINER));
+        }
+    }
+
+    if (changed && (state == cases->saved)) {
+        cases->repeats = 1;
+    } else if (changed && (++cases->pass == cases->save)) {
+        cases->saved = state;
+        cases->save *= 2;
+    }
+    return changed;
+}
+
+/* Keep the given nodes hidden for the next pass. A node that validation has not
+ * accepted before is still a new one. */
+static LY_ERR
+cam_keep_hidden(const struct lyd_node *tree, struct ly_set *node_when, struct cam_cases *cases)
+{
+    struct lyd_node *node, *top;
+    uint32_t i, flags;
+
+    for (i = 0; i < node_when->count; ++i) {
+        node = node_when->dnodes[i];
+        top = (node && (node->flags & CAM_ENDS_CASE)) ? cam_ends_case(node, tree) : NULL;
+        if (top && (top != node) && !(top->flags & CAM_CASE_ENDED)) {
+            LY_CHECK_RET(ly_set_add(&cases->ended, top, 1, NULL));
+            top->flags |= CAM_CASE_ENDED;
+        }
+    }
+    for (i = 0; i < node_when->count; ++i) {
+        if (!(node = node_when->dnodes[i])) {
+            continue;
+        }
+        flags = (node->flags & LYD_DEFAULT) ? 0 : node->flags & (CAM_WHEN_FALSE | CAM_ENDS_CASE);
+        node->flags &= ~LYD_WHEN_TRUE;
+        cam_restore_when(node);
+        if (flags) {
+            LY_CHECK_RET(ly_set_add(&cases->hidden, node, 1, NULL));
+            node->flags |= flags;
+        }
+    }
+    ly_set_clean(node_when, NULL);
+    return LY_SUCCESS;
+}
+
+static void
+cam_show_hidden(void *node)
+{
+    ((struct lyd_node *)node)->flags &= ~(CAM_WHEN_FALSE | CAM_ENDS_CASE);
+}
+
+static void
+cam_show_ended(void *node)
+{
+    ((struct lyd_node *)node)->flags &= ~CAM_CASE_ENDED;
+}
+
+/* Remove the hidden nodes, and what is below them from the queues before. */
+static LY_ERR
+cam_remove_hidden(struct lyd_node **tree, const struct lys_module *mod, struct ly_set *node_when,
+        struct ly_set *node_types, struct ly_set *meta_types, struct lyd_node **diff)
+{
+    struct lyd_node *node, *top;
+    uint32_t i, used, count = node_when->count;
+    LY_ERR rc = LY_SUCCESS;
+
+    for (i = 0; !rc && (i < count); ++i) {
+        node = node_when->dnodes[i];
+        top = (node && (node->flags & CAM_ENDS_CASE)) ? cam_ends_case(node, *tree) : NULL;
+        if (top && (top != node) && !(top->flags & CAM_WHEN_FALSE)) {
+            /* the container ends with the last given node in it, with a condition it is in the queue */
+            top->flags |= CAM_WHEN_FALSE;
+            rc = lysc_has_when(top->schema) ? LY_SUCCESS : ly_set_add(node_when, top, 1, NULL);
+        }
+    }
+    for (i = used = 0; node_types && (i < node_types->count); ++i) {
+        if (!cam_is_hidden(node_types->dnodes[i])) {
+            node_types->objs[used++] = node_types->objs[i];
+        }
+    }
+    if (node_types) {
+        node_types->count = used;
+    }
+    for (i = used = 0; meta_types && (i < meta_types->count); ++i) {
+        if (!cam_is_hidden(((struct lyd_meta *)meta_types->objs[i])->parent)) {
+            meta_types->objs[used++] = meta_types->objs[i];
+        }
+    }
+    if (meta_types) {
+        meta_types->count = used;
+    }
+    for (i = 0; i < node_when->count; ++i) {
+        node = node_when->dnodes[i];
+        if (node && cam_is_hidden(node->parent)) {
+            node_when->objs[i] = NULL;
+            cam_restore_when(node);
+        }
+    }
+    for (i = node_when->count; i; --i) {
+        node = node_when->dnodes[i - 1];
+        if (!node || !(node->flags & CAM_WHEN_FALSE)) {
+            continue;
+        }
+        node_when->objs[i - 1] = NULL;
+        cam_restore_when(node);
+        lyd_validate_autodel_node_del(tree, node, mod, 1, NULL, NULL, NULL, diff);
+    }
+    return rc;
+}
+
+/* Resolve all conditions. If the data has @p failed before, do not report the
+ * ones that depend on each other in a circle, which the schema compiler does not
+ * always find. If @p cases of choices end with this, the nodes are only hidden, because
+ * conditions can depend on the default cases, which the next pass adds. */
+static LY_ERR
+cam_resolve_when(struct lyd_node **tree, const struct lys_module *mod, struct ly_set *node_when, uint32_t when_xp_opts,
+        struct ly_set *node_types, struct ly_set *meta_types, uint32_t val_opts, ly_bool failed, struct lyd_node **diff,
+        struct cam_cases *cases)
+{
+    LY_ERR r, rc = LY_SUCCESS;
+    const struct ly_set *hidden = (when_xp_opts & LYXP_IGNORE_WHEN) ? node_when : NULL;
+    const struct lyd_node *unresolved;
+    struct lyd_node *node;
+    struct cam_values values = {.nodes = node_types, .meta = meta_types};
+    uint64_t state, before, saved;
+    uint32_t i, pending, round = 0, save = 1;
+
+    if (cases) {
+        /* after an error they need not be in the queue */
+        ly_set_clean(&cases->hidden, failed ? cam_show_hidden : NULL);
+        cases->again = 0;
+    }
+    for (i = 0; i < node_when->count; ++i) {
+        node = node_when->dnodes[i];
+        node->flags |= (node->flags & LYD_WHEN_TRUE) ? CAM_PREVIOUS_WHEN : 0;
+    }
+
+    unresolved = NULL;
+    state = saved = cam_when_state(hidden, node_types, meta_types);
+    while (1) {
+        before = state;
+        for (i = 0; i < node_when->count; ++i) {
+            if ((node = node_when->dnodes[i])) {
+                node->flags &= ~CAM_WAS_TRUE;
+                node->flags |= (node->flags & LYD_WHEN_TRUE) ? CAM_WAS_TRUE : 0;
+                node->flags &= hidden ? ~0u : ~(LYD_WHEN_TRUE | CAM_WHEN_FALSE);
+            }
+        }
+        /* conditions first, a value of a node that will be removed is of no interest */
+        r = cam_resolve_pending(*tree, node_when, val_opts, when_xp_opts, 0, &pending);
+        LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+        r = cam_update_values(tree, &values, cam_when_state(node_when, NULL, NULL));
+        LY_CHECK_ERR_GOTO(r, rc = r, cleanup);
+
+        state = cam_when_state(hidden, node_types, meta_types);
+        if (state == before) {
+            unresolved = NULL;
+            break;
+        }
+        for (i = 0; i < node_when->count; ++i) {
+            node = node_when->dnodes[i];
+            if (node && (!(node->flags & LYD_WHEN_TRUE) != !(node->flags & CAM_WAS_TRUE))) {
+                unresolved = node;
+            }
+        }
+        if (state == saved) {
+            /* it repeats forever, which matters only if a condition changes on the way */
+            break;
+        }
+        if (++round == save) {
+            /* compare with later states, less and less often to find a circle of any length */
+            saved = state;
+            save *= 2;
+            unresolved = NULL;
+        }
+    }
+
+    if (!unresolved || failed || rc || (val_opts & LYD_VALIDATE_OPERATIONAL)) {
+        unresolved = NULL;
+        if (cases) {
+            ly_set_clean(&cases->ended, cam_show_ended);
+        }
+        if (cases && !rc && !failed && cam_cases_change(*tree, node_when, cases)) {
+            cases->again = 1;
+            if (cases->repeats) {
+                LY_CHECK_GOTO(rc = cam_remove_hidden(tree, mod, node_when, node_types, meta_types, diff), cleanup);
+            }
+            LY_CHECK_GOTO(rc = cam_keep_hidden(*tree, node_when, cases), cleanup);
+            goto cleanup;
+        }
+        r = cam_remove_hidden(tree, mod, node_when, node_types, meta_types, diff);
+        LY_CHECK_ERR_GOTO(r, rc = r, cleanup);
+        if (pending) {
+            r = cam_resolve_pending(*tree, node_when, val_opts, when_xp_opts, 1, &pending);
+            LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+        }
+        if (pending && !rc && !failed && !(val_opts & LYD_VALIDATE_OPERATIONAL)) {
+            for (i = 0; !node_when->objs[i] || (node_when->dnodes[i]->flags & LYD_WHEN_TRUE); ++i) {}
+            unresolved = node_when->dnodes[i];
+        }
+        r = cam_finish_values(tree, &values, node_types, meta_types, val_opts);
+        LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+    }
+    if (unresolved) {
+        LOGERR(LYD_CTX(unresolved), LY_EINCOMPLETE, "Unresolved when condition on %s.", unresolved->schema->name);
+        rc = LY_EINCOMPLETE;
+    }
+
+cleanup:
+    ly_set_clean(node_when, cam_restore_when);
+    return rc;
+}
+
+]=])
+replace_range([=[
+        /* evaluate all when conditions */
+]=] [=[
+    }
+
+    if (node_types && node_types->count) {
+        /* finish incompletely validated terminal values (traverse from the end for efficient set removal) */
+]=] [=[
+        r = cam_resolve_when(tree, mod, node_when, when_xp_opts, node_types, meta_types, val_opts, rc ? 1 : 0, diff,
+                NULL);
+        LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+]=])
+replace_once([=[
+            r = lyd_value_validate_incomplete(LYD_CTX(node), type, &node->value, &node->node, *tree);
+]=] [=[
+            changed = 0;
+            r = cam_validate_value(type, &node->value, &node->node, 0, *tree, &changed);
+            LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+            r = changed ? cam_finish_entry(tree, &node->node, val_opts) : LY_SUCCESS;
+]=])
+replace_once([=[
+    LY_ERR r, rc = LY_SUCCESS;
+    uint32_t i;
+
+    if (ext_val && ext_val->count) {
+]=] [=[
+    LY_ERR r, rc = LY_SUCCESS;
+    uint32_t i;
+    ly_bool changed;
+
+    if (ext_val && ext_val->count) {
+]=])
+
+# A hidden node does not select its case.
+replace_once([=[
+        while ((match = lys_getnext_data(match, *first, &iter, scase, NULL))) {
+            if (match->flags & LYD_NEW) {
+]=] [=[
+        while ((match = lys_getnext_data(match, *first, &iter, scase, NULL))) {
+            if (cam_is_gone(match)) {
+                continue;
+            } else if (match->flags & LYD_NEW) {
+]=])
+
+# The default nodes of a nested choice stayed when the case around it had ended.
+replace_range([=[
+    const struct lysc_node *schema;
+    struct lysc_node_choice *choic;
+    struct lyd_node *iter = NULL;
+]=] [=[
+        /* there are only default nodes of the case meaning it does not exist and neither should any default nodes
+]=] [=[
+    ly_bool node_autodel = 0;
+
+    assert((*node)->flags & LYD_DEFAULT);
+
+    if (cam_case_ended((*node)->schema, *first)) {
+]=])
+
+# Whether an entry is a duplicate depends on the final type of a union value.
+replace_once([=[
+        if (node->flags & LYD_NEW) {
+            /* then check new node instance duplicities */
+]=] [=[
+        if ((node->flags & LYD_NEW) && !cam_entry_can_change(node)) {
+            /* then check new node instance duplicities */
 ]=])
 
 # Data from an extension, such as a mounted schema, ends the walk of the whole
@@ -125,6 +874,26 @@ replace_once([=[
     assert(!node_when_p && !node_types_p && !meta_types_p && !ext_val_p);
 ]=])
 replace_once([=[
+    struct ly_ht *getnext_ht = NULL;
+
+    assert(tree && ctx);
+]=] [=[
+    struct ly_ht *getnext_ht = NULL;
+    struct cam_cases cases = {.save = 1};
+
+    assert(tree && ctx);
+]=])
+replace_once([=[
+    next = *tree;
+    while (1) {
+        if (val_opts & LYD_VALIDATE_PRESENT) {
+]=] [=[
+repeat:
+    next = *tree;
+    while (1) {
+        if (val_opts & LYD_VALIDATE_PRESENT) {
+]=])
+replace_once([=[
         /* finish incompletely validated terminal values/attributes and when conditions */
         r = lyd_validate_unres(first2, mod, LYD_TYPE_DATA_YANG, node_when_p, 0, node_types_p, meta_types_p,
                 ext_val_p, val_opts, diff);
@@ -143,56 +912,32 @@ replace_once([=[
     if (*tree) {
         *tree = lyd_first_sibling(*tree);
     }
-    for (i = 0; i < node_when.count; ++i) {
-        iter = node_when.dnodes[i];
-        if (iter->flags & LYD_WHEN_TRUE) {
-            iter->flags = (iter->flags & ~LYD_WHEN_TRUE) | CAM_PREVIOUS_WHEN;
-        }
+    r = cam_resolve_when(tree, NULL, &node_when, 0, &node_types, &meta_types, val_opts, rc ? 1 : 0, diff, &cases);
+    LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
+    if (cases.again) {
+        /* add the default case, and remove other defaults, as for new data */
+        ly_set_clean(&node_types, NULL);
+        ly_set_clean(&meta_types, NULL);
+        ly_set_clean(&mod_set, NULL);
+        ly_set_clean(&getnext_ht_set, lyd_val_getnext_ht_set_free);
+        i = 0;
+        goto repeat;
     }
-
-    uint32_t before;
-    do {
-        before = node_when.count;
-        r = lyd_validate_unres_when(tree, NULL, &node_when, val_opts, 0, &node_types, &meta_types, diff);
-        LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
-    } while (node_when.count && (node_when.count < before));
-
-    if (node_when.count && !rc && !(val_opts & LYD_VALIDATE_OPERATIONAL)) {
-        LOGERR(ctx, LY_EINCOMPLETE, "Unresolved when condition on %s.", node_when.dnodes[0]->schema->name);
-        rc = LY_EINCOMPLETE;
-        goto cleanup;
-    }
-    ly_set_clean(&node_when, cam_restore_when);
     r = lyd_validate_unres(tree, NULL, LYD_TYPE_DATA_YANG, NULL, 0, &node_types, &meta_types, NULL, val_opts, diff);
     LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
 ]=])
-# Restore provisional visibility before continuing after recoverable errors,
-# and also on every early exit. Only unresolved nodes remain in the set.
 replace_once([=[
-LY_ERR
-lyd_validate(struct lyd_node **tree, const struct lys_module *module, const struct ly_ctx *ctx, uint32_t val_opts,
-]=] [=[
-static void
-cam_restore_when(void *ptr)
-{
-    struct lyd_node *node = ptr;
-
-    if (node->flags & CAM_PREVIOUS_WHEN) {
-        node->flags = (node->flags & ~CAM_PREVIOUS_WHEN) | LYD_WHEN_TRUE;
-    }
-}
-
-LY_ERR
-lyd_validate(struct lyd_node **tree, const struct lys_module *module, const struct ly_ctx *ctx, uint32_t val_opts,
-]=])
-replace_once([=[
+cleanup:
     ly_set_erase(&node_when, NULL);
     ly_set_erase(&node_types, NULL);
     ly_set_erase(&meta_types, NULL);
     ly_set_erase(&ext_val, free);
     ly_set_erase(&mod_set, NULL);
 ]=] [=[
-    ly_set_erase(&node_when, cam_restore_when);
+cleanup:
+    ly_set_erase(&cases.hidden, cam_show_hidden);
+    ly_set_erase(&cases.ended, cam_show_ended);
+    ly_set_erase(&node_when, NULL);
     ly_set_erase(&node_types, NULL);
     ly_set_erase(&meta_types, NULL);
     ly_set_erase(&ext_val, free);
@@ -220,13 +965,16 @@ replace_once([=[
             }
             LY_VAL_ERR_GOTO(r, rc = r, val_opts, cleanup);
 ]=])
-# The XPath evaluator needs to know which condition it is resolving.
+# The XPath evaluator needs to know which condition it is resolving. A condition on
+# state data sees state data, also that of a choice or "uses", which is evaluated for
+# a parent that can be configuration.
 replace_once([=[
             r = lyxp_eval(LYD_CTX(node), when->cond, schema->module, LY_VALUE_SCHEMA_RESOLVED, when->prefixes,
                     ctx_node, ctx_node, tree, NULL, &xp_set, LYXP_SCHEMA | xpath_opts);
 ]=] [=[
             r = cam_xpath_eval(LYD_CTX(node), when->cond, schema->module, LY_VALUE_SCHEMA_RESOLVED, when->prefixes,
-                    ctx_node, ctx_node, tree, NULL, &xp_set, LYXP_SCHEMA | xpath_opts, when);
+                    ctx_node, ctx_node, tree, NULL, &xp_set, LYXP_SCHEMA | xpath_opts |
+                    ((schema->flags & LYS_CONFIG_R) ? LYXP_ACCESS_TREE_ALL : 0), when, NULL);
 ]=])
 file(WRITE "${SOURCE}" "${source}")
 
@@ -240,14 +988,64 @@ endif()
 file(READ "${header}" source)
 replace_once("    enum lyxp_node_type root_type;          /**< Type of root node. */"
              "    const struct lysc_when *when;           /**< Condition being evaluated, if any. */
+    const struct lyd_node *when_node;       /**< Context node of the condition. */
+    ly_bool node_text;                      /**< Literals are the text of a node, not to be converted. */
     enum lyxp_node_type root_type;          /**< Type of root node. */")
 set(eval_args [=[const struct ly_ctx *ctx, const struct lyxp_expr *exp, const struct lys_module *cur_mod,
         LY_VALUE_FORMAT format, void *prefix_data, const struct lyd_node *cur_node, const struct lyd_node *ctx_node,
         const struct lyd_node *tree, const struct lyxp_var *vars, struct lyxp_set *set, uint32_t options]=])
 replace_once("LY_ERR lyxp_eval(${eval_args});" "LY_ERR lyxp_eval(${eval_args});
 
+/* Option of cam_xpath_eval(): the literals are the text of a node. */
+#define CAM_NODE_TEXT 0x8000
+
+/* Evaluate the expression of a condition, or a part of the expression of another
+ * set, which has access to the same nodes. */
 LY_ERR cam_xpath_eval(${eval_args},
-        const struct lysc_when *when);")
+        const struct lysc_when *when, const struct lyxp_set *caller);
+
+struct ly_path;
+struct ly_path_predicate;
+struct lyd_value;
+struct lyd_value_union;
+struct lysc_type_leafref;
+struct lysc_type_union;
+LY_ERR cam_resolve_leafref(const struct lysc_type_leafref *lref, const struct lyd_node *node, struct lyd_value *value,
+        const struct lyd_node *tree, struct ly_set **targets, char **errmsg, const struct lyxp_set *caller,
+        uint32_t options, ly_bool adopt);
+LY_ERR cam_add_readings(const struct ly_ctx *ctx, const struct lyd_value *value, const struct lyd_node *tree,
+        struct ly_set *texts);
+LY_ERR cam_read_at(const struct lyd_value *value, const struct lyd_node *target, const struct lyd_node *tree,
+        struct lyd_value *read, ly_bool *same);
+LY_ERR cam_find_sibling(const struct lyd_node *siblings, const struct lyd_node *wanted, struct lyd_node **match);
+LY_ERR cam_union_member(const struct ly_ctx *ctx, const struct lysc_type_union *type, uint32_t index,
+        const struct lyd_value_union *value, struct lyd_value *member);
+LY_ERR cam_union_reset(const struct ly_ctx *ctx, struct lyd_value *value);
+ly_bool cam_union_try(const struct lysc_type_union *type, const struct lyd_value_union *value, uint32_t round,
+        uint32_t *index);
+ly_bool cam_needs_instance(const struct lysc_type *type);
+ly_bool cam_can_change(const struct lysc_type *type);
+ly_bool cam_keeps_type(const struct lysc_type *type, struct lyd_value *value);
+ly_bool cam_type_names_modules(const struct lysc_type *type);
+LY_ERR cam_compile_key(const struct lysc_node *schema, const char *text, uint32_t len, LY_VALUE_FORMAT format,
+        void *prefix_data, ly_bool log, struct ly_path_predicate *key);
+LY_ERR cam_create_key(const struct lysc_node *schema, const struct ly_path_predicate *key, ly_bool store_only,
+        struct lyd_node **node);
+ly_bool cam_path_typed(const struct ly_path *path);
+LY_ERR cam_print_key(const struct lysc_node *schema, const struct ly_path_predicate *key, LY_VALUE_FORMAT format,
+        void *prefix_data, const char **text);
+LY_ERR cam_adopt_keys(struct ly_path *path, const struct lyd_node *node, const struct lyd_node *tree, ly_bool *changed);
+
+/* Private node flags: a node does not exist for any expression or reference, and
+ * validation removes it. Its condition is false, or it is a container whose case has
+ * ended with the last given node in it. */
+#define CAM_WHEN_FALSE 0x20u
+#define CAM_CASE_ENDED 0x100u
+#define CAM_HIDDEN (CAM_WHEN_FALSE | CAM_CASE_ENDED)
+
+/* Whether the node or an ancestor is hidden. */
+ly_bool cam_is_hidden(const struct lyd_node *node);
+ly_bool cam_is_gone(const struct lyd_node *node);")
 file(WRITE "${header}" "${source}")
 
 # For //name, the initial child expansion is only a traversal frontier.
@@ -259,32 +1057,291 @@ if(NOT digest STREQUAL "fc5b382e7510a25a11f6b002fc9d74ec44dec55ff1d91fc32af535ad
     message(FATAL_ERROR "Review the libyang descendant XPath workaround for this version")
 endif()
 file(READ "${xpath}" source)
+replace_once("#include \"hash_table.h\"\n" "#include \"hash_table.h\"\n#include \"hash_table_internal.h\"\n")
 replace_once("    rc = xpath_pi_node(set, LYXP_AXIS_CHILD, options);"
              "    rc = xpath_pi_node(set, LYXP_AXIS_CHILD, options | LYXP_IGNORE_WHEN);")
 replace_once("    new->cur_node = set->cur_node;"
              "    new->cur_node = set->cur_node;
-    new->when = set->when;")
+    new->when = set->when;
+    new->when_node = set->when_node;
+    new->node_text = set->node_text;")
 replace_once("LY_ERR
 lyxp_eval(${eval_args})
 {" "LY_ERR
 lyxp_eval(${eval_args})
 {
-    return cam_xpath_eval(ctx, exp, cur_mod, format, prefix_data, cur_node, ctx_node, tree, vars, set, options, NULL);
+    return cam_xpath_eval(ctx, exp, cur_mod, format, prefix_data, cur_node, ctx_node, tree, vars, set, options, NULL, NULL);
 }
 
 LY_ERR
 cam_xpath_eval(${eval_args},
-        const struct lysc_when *when)
+        const struct lysc_when *when, const struct lyxp_set *caller)
 {")
+replace_once("    set->root_type = lyxp_get_root_type(ctx_node, NULL, options);
+    set_insert_node(set, (struct lyd_node *)ctx_node, 0, ctx_node ? LYXP_NODE_ELEM : set->root_type, 0);"
+             "    set->root_type = caller ? caller->root_type : lyxp_get_root_type(ctx_node, NULL, options);
+    set_insert_node(set, (struct lyd_node *)ctx_node, 0, ctx_node ? LYXP_NODE_ELEM : set->root_type, 0);")
 replace_once("    set->cur_node = cur_node;"
              "    set->cur_node = cur_node;
-    set->when = when;")
+    set->when = caller ? caller->when : when;
+    set->when_node = caller ? caller->when_node : cur_node;
+    set->node_text = (options & CAM_NODE_TEXT) || (caller && caller->node_text);
+    options &= ~CAM_NODE_TEXT;")
+replace_once("            set_fill_string(set, &exp->expr[exp->tok_pos[*tok_idx] + 1], exp->tok_len[*tok_idx] - 2);
+        }"
+             "            set_fill_string(set, &exp->expr[exp->tok_pos[*tok_idx] + 1], exp->tok_len[*tok_idx] - 2);
+        }
+        if (set->node_text) {
+            set->format = LY_VALUE_CANON;
+        }")
 replace_once([=[
     LY_CHECK_GOTO(rc = lyxp_eval(set->ctx, val_exp, set->cur_mod, set->format, set->prefix_data, set->cur_node,
             ctx_node, set->tree, NULL, &set2, 0), cleanup);
 ]=] [=[
     LY_CHECK_GOTO(rc = cam_xpath_eval(set->ctx, val_exp, set->cur_mod, set->format, set->prefix_data, set->cur_node,
-            ctx_node, set->tree, NULL, &set2, 0, set->when), cleanup);
+            ctx_node, set->tree, NULL, &set2, 0, NULL, set), cleanup);
+]=])
+# The search by hash took any value for a text and converted it to the type of
+# the key. It evaluated the value once, although it can depend on the entry or
+# on its parent.
+replace_once([=[
+/**
+ * @brief Append a simple predicate for the node.
+]=] [=[
+/* Whether the value of the expression in tokens @p i to @p end depends on the
+ * context node. A path that starts at the parent does not, as long as all the
+ * context nodes share it. */
+static ly_bool
+cam_uses_context(const struct lyxp_expr *exp, uint32_t i, uint32_t end, ly_bool one_parent)
+{
+    uint32_t depth = 0;
+    enum lyxp_token prev = LYXP_TOKEN_NONE;
+    const char *name;
+
+    for ( ; i < end; prev = exp->tokens[i++]) {
+        if (exp->tokens[i] == LYXP_TOKEN_BRACK1) {
+            ++depth;
+        } else if (exp->tokens[i] == LYXP_TOKEN_BRACK2) {
+            --depth;
+        }
+        if (depth || (prev == LYXP_TOKEN_OPER_PATH) || (prev == LYXP_TOKEN_OPER_RPATH) || (prev == LYXP_TOKEN_DCOLON) ||
+                (prev == LYXP_TOKEN_AT)) {
+            continue;
+        }
+
+        switch (exp->tokens[i]) {
+        case LYXP_TOKEN_DDOT:
+            if (!one_parent) {
+                return 1;
+            }
+            break;
+        case LYXP_TOKEN_DOT:
+        case LYXP_TOKEN_AT:
+        case LYXP_TOKEN_NAMETEST:
+        case LYXP_TOKEN_NODETYPE:
+        case LYXP_TOKEN_AXISNAME:
+        case LYXP_TOKEN_VARREF:
+            /* the value of a variable is an expression as well */
+            return 1;
+        case LYXP_TOKEN_FUNCNAME:
+            /* without arguments, most functions use the context node or its position */
+            name = exp->expr + exp->tok_pos[i];
+            if (((exp->tokens[i + 2] == LYXP_TOKEN_PAR2) && ly_strncmp("current", name, exp->tok_len[i]) &&
+                    ly_strncmp("true", name, exp->tok_len[i]) && ly_strncmp("false", name, exp->tok_len[i])) ||
+                    !ly_strncmp("lang", name, exp->tok_len[i])) {
+                return 1;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return 0;
+}
+
+/* Move @p i from the start of a value to the end of the predicate. LY_ENOT is
+ * returned if it is not only a value, "a = b != c" compares the result of the
+ * first comparison. */
+static LY_ERR
+cam_predicate_end(const struct lyxp_expr *exp, uint32_t *i)
+{
+    uint32_t depth = 0;
+
+    for ( ; ; ++(*i)) {
+        switch (exp->tokens[*i]) {
+        case LYXP_TOKEN_PAR1:
+        case LYXP_TOKEN_BRACK1:
+            ++depth;
+            break;
+        case LYXP_TOKEN_BRACK2:
+            if (!depth) {
+                return LY_SUCCESS;
+            }
+        /* fallthrough */
+        case LYXP_TOKEN_PAR2:
+            --depth;
+            break;
+        case LYXP_TOKEN_OPER_LOG:
+        case LYXP_TOKEN_OPER_EQUAL:
+        case LYXP_TOKEN_OPER_NEQUAL:
+            if (!depth) {
+                return LY_ENOT;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+/**
+ * @brief Append a simple predicate for the node.
+]=])
+foreach(indent IN ITEMS "            " "        ")
+    replace_once("${indent}nested_pred = 1;
+${indent}do {
+${indent}    ++e_idx;
+
+${indent}    if ((nested_pred == 1) && !lyxp_check_token(NULL, exp, e_idx, LYXP_TOKEN_OPER_LOG)) {
+${indent}        /* higher priority than '=' */
+${indent}        rc = LY_ENOT;
+${indent}        goto cleanup;
+${indent}    } else if (!lyxp_check_token(NULL, exp, e_idx, LYXP_TOKEN_BRACK1)) {
+${indent}        /* nested predicate */
+${indent}        ++nested_pred;
+${indent}    } else if (!lyxp_check_token(NULL, exp, e_idx, LYXP_TOKEN_BRACK2)) {
+${indent}        /* predicate end */
+${indent}        --nested_pred;
+${indent}    }
+${indent}} while (nested_pred);
+"
+                 "${indent}LY_CHECK_GOTO(rc = cam_predicate_end(exp, &e_idx), cleanup);
+")
+endforeach()
+replace_once([=[
+        const struct lysc_node *ctx_scnode, const struct lyxp_set *set, const struct lysc_node *pred_node, char **pred,
+        uint32_t *pred_len)
+{
+]=] [=[
+        const struct lysc_node *ctx_scnode, const struct lyxp_set *set, const struct lysc_node *pred_node,
+        struct cam_search *search)
+{
+]=])
+replace_once([=[
+    struct lyxp_set set2 = {0};
+    char quot;
+
+]=] [=[
+    struct lyxp_set set2 = {0};
+
+]=])
+replace_range([=[
+    /* get its atoms */
+    cur_scnode = set->cur_node ? set->cur_node->schema : NULL;
+]=]
+              [=[
+    /* get any data instance of the context node, we checked it makes no difference */
+]=] [=[
+    if (cam_uses_context(val_exp, 0, val_exp->used, set->used == 1)) {
+        rc = LY_ENOT;
+        goto cleanup;
+    }
+
+]=])
+replace_once([=[
+    uint32_t i;
+    const struct lyd_node *siblings;
+    struct lyd_node *ctx_node;
+    const struct lysc_node *sparent, *cur_scnode;
+    struct lyxp_expr *val_exp = NULL;
+]=] [=[
+    const struct lyd_node *siblings;
+    struct lyd_node *ctx_node;
+    struct lyxp_expr *val_exp = NULL;
+]=])
+replace_range([=[
+    /* cast it into a string */
+    LY_CHECK_GOTO(rc = lyxp_set_cast(&set2, LYXP_SET_STRING), cleanup);
+
+    /* append the JSON predicate */
+]=]
+              [=[
+cleanup:
+    lyxp_expr_free(val_exp);
+    lyxp_set_free_content(&set2);
+    return rc;
+}
+]=] [=[
+    rc = cam_add_key(search, pred_node, &set2);
+]=])
+replace_once("const struct lyxp_set *set, struct ly_path_predicate **predicates)" "const struct lyxp_set *set, struct cam_search *search)")
+replace_once("uint32_t e_idx, val_start_idx, pred_idx = 0, *prev_lo, temp_lo = 0, pred_len = 0, nested_pred;"
+             "uint32_t e_idx, val_start_idx, *prev_lo, temp_lo = 0;")
+replace_once([=[
+    const struct lysc_node *key;
+    char *pred = NULL;
+    struct lyxp_expr *exp2 = NULL;
+
+]=] [=[
+    const struct lysc_node *key;
+
+]=])
+replace_once("set, key, &pred, &pred_len), cleanup);" "set, key, search), cleanup);")
+replace_once("ctx_scnode, &pred, &pred_len), cleanup);" "ctx_scnode, search), cleanup);")
+replace_range([=[
+    /* parse the predicate(s) */
+]=]
+              [=[
+    /* success, the predicate must include all the needed information for hash-based search */
+]=] [=[
+    LY_CHECK_GOTO(rc = cam_start_search(search, ctx_scnode, set), cleanup);
+]=])
+# A failed allocation leaves the set empty, which would be cast to an empty text.
+replace_once([=[
+    set_insert_node(trg, src->val.nodes[src_idx].node, src->val.nodes[src_idx].pos, src->val.nodes[src_idx].type, 0);
+]=] [=[
+    set_insert_node(trg, src->val.nodes[src_idx].node, src->val.nodes[src_idx].pos, src->val.nodes[src_idx].type, 0);
+    LY_CHECK_RET(!trg->used, LY_EMEM);
+]=])
+replace_once([=[
+    ly_temp_log_options(prev_lo);
+    lyxp_expr_free(exp2);
+    free(pred);
+    return rc;
+]=] [=[
+    ly_temp_log_options(prev_lo);
+    return rc;
+]=])
+replace_once("    struct ly_path_predicate *predicates = NULL;
+    int scnode_skip_pred = 0;" "    struct cam_search search = {0};
+    int scnode_skip_pred = 0;")
+replace_once([=[
+            if (eval_name_test_try_compile_predicates(exp, tok_idx, scnode, set, &predicates)) {
+                /* hashes cannot be used */
+                scnode = NULL;
+            }
+]=] [=[
+            r = LY_ENOT;
+            if (!lyxp_check_token(NULL, exp, *tok_idx, LYXP_TOKEN_BRACK1) && cam_can_search(set, scnode)) {
+                r = eval_name_test_try_compile_predicates(exp, tok_idx, scnode, set, &search);
+            }
+            LY_CHECK_ERR_GOTO(r == LY_EMEM, rc = r, cleanup);
+            if (r == CAM_NO_ENTRY) {
+                lyxp_set_free_content(set);
+            }
+            if (r) {
+                /* hashes cannot be used */
+                scnode = NULL;
+            }
+]=])
+replace_once("rc = moveto_node_hash_child(set, scnode, predicates, options);"
+             "rc = moveto_node_hash_child(set, scnode, search.count ? &search : NULL, options);")
+replace_once([=[
+    if (predicates) {
+        ly_path_predicates_free(scnode->module->ctx, predicates);
+    }
+]=] [=[
+    cam_free_search(&search);
 ]=])
 
 # RFC 7950 section 7.21.5 hides every node whose existence depends on the
@@ -323,12 +1380,26 @@ cam_contains(const struct lyd_node *parent, const struct lyd_node *node)
     return node ? 1 : 0;
 }
 
+ly_bool
+cam_is_hidden(const struct lyd_node *node)
+{
+    while (node && !(node->flags & CAM_HIDDEN)) {
+        node = node->parent;
+    }
+    return node ? 1 : 0;
+}
+
+/* Whether the evaluation of a type has met a node whose condition is not decided. */
+static THREAD_LOCAL ly_bool cam_met_pending;
+
 static ly_bool
 cam_when_hides(const struct lyxp_set *set, const struct lyd_node *node)
 {
     const struct lysc_node *schema;
 
-    if (!set->when) {
+    if (node->flags & CAM_HIDDEN) {
+        return 1;
+    } else if (!set->when) {
         return 0;
     }
 
@@ -337,9 +1408,131 @@ cam_when_hides(const struct lyxp_set *set, const struct lyd_node *node)
     if (schema && cam_when_governs(set->when, schema)) {
         return 1;
     }
-    schema = lyd_node_schema(set->cur_node);
-    return schema && (node != set->cur_node) && cam_when_governs(set->when, schema) && cam_contains(set->cur_node, node);
+    schema = lyd_node_schema(set->when_node);
+    return schema && (node != set->when_node) && cam_when_governs(set->when, schema) && cam_contains(set->when_node, node);
 }
+
+static struct lyd_value *
+cam_union_value(struct lyd_value *value)
+{
+    /* a member can refer to a leaf that has a union type as well */
+    while (value->realtype->basetype == LY_TYPE_UNION) {
+        value = &value->subvalue->value;
+    }
+    return value;
+}
+
+/* The value of a node of an argument, which can be a leaf or metadata, with its type
+ * and the element that has it. The document root has no node, and opaque and text nodes
+ * have no type. */
+static struct lyd_value *
+cam_node_value(const struct lyxp_set *set, const struct lyxp_set *arg, uint32_t index, const struct lyd_node **node,
+        const struct lysc_type **type)
+{
+    const struct lyxp_set_node *item = &arg->val.nodes[index];
+    struct lyd_value *value;
+
+    if (index >= arg->used) {
+        return NULL;
+    } else if (item->type == LYXP_NODE_META) {
+        value = &((struct lyd_meta *)item->node)->value;
+        *node = ((struct lyd_meta *)item->node)->parent;
+        /* never a leafref, which would have another type here */
+        *type = value->realtype;
+        return value;
+    } else if ((item->type != LYXP_NODE_ELEM) || !item->node->schema ||
+            !(item->node->schema->nodetype & LYD_NODE_TERM) || cam_when_hides(set, item->node)) {
+        return NULL;
+    }
+    *node = item->node;
+    *type = ((const struct lysc_node_leaf *)item->node->schema)->type;
+    return &((struct lyd_node_term *)item->node)->value;
+}
+
+/* Whether validation can reject a value of the type for the data around it. A
+ * union takes the next type then. */
+ly_bool
+cam_needs_instance(const struct lysc_type *type)
+{
+    const struct lysc_type_union *type_u = (const struct lysc_type_union *)type;
+    const struct lysc_type_leafref *type_l;
+    LY_ARRAY_COUNT_TYPE u;
+
+    switch (type->basetype) {
+    case LY_TYPE_LEAFREF:
+        /* no value has the type if an annotation has no target for it */
+        type_l = (const struct lysc_type_leafref *)type;
+        return type_l->realtype && (type_l->require_instance || cam_needs_instance(type_l->realtype));
+    case LY_TYPE_INST:
+        return ((const struct lysc_type_instanceid *)type)->require_instance;
+    case LY_TYPE_UNION:
+        LY_ARRAY_FOR(type_u->types, u) {
+            if (cam_needs_instance(type_u->types[u])) {
+                return 1;
+            }
+        }
+        return 0;
+    default:
+        return 0;
+    }
+}
+
+/* Whether validation can give a value of the type another text. The type of a value
+ * in a union depends on the nodes that exist, a leafref has the value of its target,
+ * and a path has the keys of its target. */
+ly_bool
+cam_can_change(const struct lysc_type *type)
+{
+    const struct lysc_type_leafref *type_l = (const struct lysc_type_leafref *)type;
+
+    if (type->basetype == LY_TYPE_LEAFREF) {
+        return type_l->realtype && cam_can_change(type_l->realtype);
+    }
+    return ((type->basetype == LY_TYPE_UNION) || (type->basetype == LY_TYPE_INST)) && cam_needs_instance(type);
+}
+
+/* Whether validation cannot give the value another type of a union, also after
+ * other nodes have changed. It takes the first type that accepts the value. */
+ly_bool
+cam_keeps_type(const struct lysc_type *type, struct lyd_value *value)
+{
+    const struct lysc_type_union *type_u = (const struct lysc_type_union *)type;
+    const struct lysc_type *member;
+    uint32_t i, round;
+
+    if (type->basetype == LY_TYPE_LEAFREF) {
+        return !((const struct lysc_type_leafref *)type)->require_instance &&
+               cam_keeps_type(((const struct lysc_type_leafref *)type)->realtype, value);
+    } else if (type->basetype != LY_TYPE_UNION) {
+        return !cam_needs_instance(type);
+    }
+
+    for (round = 0; round <= LY_ARRAY_COUNT(type_u->types); ++round) {
+        if (!cam_union_try(type_u, value->subvalue, round, &i)) {
+            continue;
+        }
+        member = type_u->types[i];
+        LY_CHECK_RET(cam_needs_instance(member), 0);
+        if (member->basetype == LY_TYPE_LEAFREF) {
+            member = ((const struct lysc_type_leafref *)member)->realtype;
+        }
+        if (member == value->subvalue->value.realtype) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* What enum-value(), bit-is-set(), derived-from() and derived-from-or-self() read. */
+struct cam_read {
+    const char *bit;                    /* name of a bit */
+    const struct lysc_ident *base;      /* identity from which another one is derived */
+    ly_bool self;                       /* or that is the same one */
+    long double number;                 /* the number of an enum, or 1 if the test is true */
+};
+
+static LY_ERR cam_read_node(const struct lyxp_set *set, const struct lyxp_set *arg, uint32_t index, uint32_t options,
+        struct cam_read *read);
 
 /**
  * @brief Cast nodes recursively to one string @p str.
@@ -362,27 +1555,283 @@ replace_once([=[
     if (!node) {
         /* fake container */
 ]=])
-# These functions read the stored value without casting it to a string. An
-# opaque node has no schema to say what that value is.
-replace_once("    if (args[0]->used && (args[0]->val.nodes[0].node->schema->nodetype & LYD_NODE_TERM)) {"
-             "    if (args[0]->used && args[0]->val.nodes[0].node->schema && !cam_when_hides(set, args[0]->val.nodes[0].node) &&
-            (args[0]->val.nodes[0].node->schema->nodetype & LYD_NODE_TERM)) {")
+# The value of a union was read as a reference whatever its type, which crashed.
+# Targets were returned in reverse, even if the expression must not see them. A
+# target that does not exist is no error, only a type can require it.
+replace_range([=[
+/**
+ * @brief Executes deref function on specific type and value.]=]
+              [=[
+/**
+ * @brief Execute the YANG 1.1 deref(node-set) function. Returns LYXP_SET_NODE_SET with either]=] [=[
+static LY_ERR
+cam_add_target(struct lyxp_set *set, struct lyd_node *node, uint32_t options)
+{
+    LY_ERR rc = moveto_node_check(node, LYXP_NODE_ELEM, set, NULL, 0, NULL, LYXP_AXIS_DESCENDANT, options);
+
+    if (!rc) {
+        set_insert_node(set, node, 0, LYXP_NODE_ELEM, set->used);
+    }
+    return (rc == LY_EINCOMPLETE) ? rc : LY_SUCCESS;
+}
+
+static void
+cam_read_value(struct cam_read *read, struct lyd_value *value)
+{
+    const struct lyd_value_bits *bits;
+    LY_ARRAY_COUNT_TYPE u;
+
+    value = cam_union_value(value);
+    if (read->base) {
+        if (value->realtype->basetype == LY_TYPE_IDENT) {
+            read->number = (read->self && (read->base == value->ident)) ||
+                    !lyplg_type_identity_isderived(read->base, value->ident);
+        }
+    } else if (!read->bit && (value->realtype->basetype == LY_TYPE_ENUM)) {
+        read->number = value->enum_item->value;
+    } else if (read->bit && (value->realtype->basetype == LY_TYPE_BITS)) {
+        LYD_VALUE_GET(value, bits);
+        LY_ARRAY_FOR(bits->items, u) {
+            if (!strcmp(bits->items[u]->name, read->bit)) {
+                read->number = 1;
+            }
+        }
+    }
+}
+
+/* Add the targets of a reference. Of the members of a union, only the first one
+ * that accepts the value counts, and @p found is set for it. If @p read is set,
+ * it gets the content of a value of that member. A target can have a union type,
+ * too, and its value depends on other nodes then. Wait for their conditions. */
+static LY_ERR
+cam_deref(struct lyxp_set *set, const struct lyd_node *node, const struct lysc_type *type, struct lyd_value *value,
+        uint32_t options, ly_bool *found, struct cam_read *read)
+{
+    LY_ERR rc = LY_SUCCESS;
+    const struct lysc_type_leafref *lref = (const struct lysc_type_leafref *)type;
+    const struct lysc_type_union *type_u = (const struct lysc_type_union *)type;
+    struct ly_set *targets = NULL;
+    struct lyd_node *target;
+    struct lyd_value member, *used;
+    char *errmsg = NULL;
+    uint32_t i, index, round, first = set->used;
+    ly_bool inner = 0;
+
+    if (read && cam_keeps_type(type, value)) {
+        /* nothing depends on other nodes */
+        *found = 1;
+        cam_read_value(read, value);
+        return LY_SUCCESS;
+    }
+
+    if (type->basetype == LY_TYPE_LEAFREF) {
+        cam_met_pending = 0;
+        rc = cam_resolve_leafref(lref, node, value, set->tree, &targets, &errmsg, set, options & LYXP_IGNORE_WHEN, 0);
+        rc = (cam_met_pending && !(options & LYXP_IGNORE_WHEN)) ? LY_EINCOMPLETE : rc;
+        for (i = 0; !rc && targets && (i < targets->count); ++i) {
+            rc = cam_add_target(set, targets->dnodes[i], options);
+        }
+        rc = (rc == LY_ENOTFOUND) ? LY_SUCCESS : rc;
+        *found = (set->used > first) || !lref->require_instance;
+        if (!rc && read && (set->used > first) && (value->realtype->basetype == LY_TYPE_UNION)) {
+            /* the target has the same value and knows its own type */
+            target = set->val.nodes[first].node;
+            rc = cam_deref(set, target, ((struct lysc_node_leaf *)target->schema)->type,
+                    &((struct lyd_node_term *)target)->value, options, &inner, read);
+        }
+        if (!rc && read && *found && !inner) {
+            cam_read_value(read, value);
+        }
+        ly_set_free(targets, NULL);
+        free(errmsg);
+        return rc;
+    } else if (type->basetype != LY_TYPE_UNION) {
+        if (type->basetype == LY_TYPE_INST) {
+            cam_met_pending = 0;
+            rc = ly_path_eval(value->target, set->tree, NULL, &target);
+            LY_CHECK_RET(cam_met_pending && !(options & LYXP_IGNORE_WHEN), LY_EINCOMPLETE);
+            rc = rc ? LY_SUCCESS : cam_add_target(set, target, options);
+        }
+        *found = (type->basetype != LY_TYPE_INST) || (set->used > first) ||
+                !((const struct lysc_type_instanceid *)type)->require_instance;
+        if (read) {
+            cam_read_value(read, value);
+        }
+        return rc;
+    }
+
+    /* the stored type is only a guess until the value has been validated */
+    used = &value->subvalue->value;
+    for (round = 0; round <= LY_ARRAY_COUNT(type_u->types); ++round) {
+        if (!cam_union_try(type_u, value->subvalue, round, &index)) {
+            continue;
+        }
+        type = type_u->types[index];
+        lref = (const struct lysc_type_leafref *)type;
+        if (((type->basetype == LY_TYPE_LEAFREF) ? lref->realtype : type) == used->realtype) {
+            rc = cam_deref(set, node, type, used, options, found, read);
+        } else {
+            rc = cam_union_member(LYD_CTX(node), type_u, index, value->subvalue, &member);
+            if (rc == LY_EMEM) {
+                return rc;
+            } else if (rc) {
+                rc = LY_SUCCESS;
+                continue;
+            }
+            rc = cam_deref(set, node, type, &member, options, found, read);
+            LYSC_GET_TYPE_PLG(member.realtype->plugin_ref)->free(LYD_CTX(node), &member);
+        }
+        if (rc || *found) {
+            break;
+        }
+    }
+    return rc;
+}
+
+static LY_ERR
+cam_read_node(const struct lyxp_set *set, const struct lyxp_set *arg, uint32_t index, uint32_t options,
+        struct cam_read *read)
+{
+    const struct lyd_node *node;
+    const struct lysc_type *type;
+    struct lyd_value *value = cam_node_value(set, arg, index, &node, &type);
+    struct lyxp_set targets;
+    ly_bool found = 0;
+    LY_ERR rc = LY_SUCCESS;
+
+    if (value && (value->realtype->basetype == LY_TYPE_UNION)) {
+        set_init(&targets, set);
+        rc = cam_deref(&targets, node, type, value, options, &found, read);
+        lyxp_set_free_content(&targets);
+    }
+    if (value && !rc && !found) {
+        cam_read_value(read, value);
+    }
+    return rc;
+}
+]=])
+# These functions read the stored value of a leaf without casting it.
 replace_once([=[
-    lyxp_set_free_content(set);
+    struct lyd_node_term *leaf;
+    struct lysc_node_leaf *sleaf;
+    struct lyd_value_bits *bits;
+    struct lyd_value *val;
+    LY_ERR rc = LY_SUCCESS;
+    LY_ARRAY_COUNT_TYPE u;
+]=] [=[
+    struct lysc_node_leaf *sleaf;
+    struct cam_read read = {0};
+    LY_ERR rc = LY_SUCCESS;
+]=])
+replace_once([=[
+    set_fill_boolean(set, 0);
+    if (args[0]->used && (args[0]->val.nodes[0].node->schema->nodetype & LYD_NODE_TERM)) {
+        leaf = (struct lyd_node_term *)args[0]->val.nodes[0].node;
+        val = &leaf->value;
+        if (val->realtype->basetype == LY_TYPE_UNION) {
+            val = &val->subvalue->value;
+        }
+        if (val->realtype->basetype == LY_TYPE_BITS) {
+            LYD_VALUE_GET(val, bits);
+            LY_ARRAY_FOR(bits->items, u) {
+                if (!strcmp(bits->items[u]->name, args[1]->val.str)) {
+                    set_fill_boolean(set, 1);
+                    break;
+                }
+            }
+        }
+    }
+
+]=] [=[
+    read.bit = args[1]->val.str;
+    LY_CHECK_RET(cam_read_node(set, args[0], 0, options, &read));
+    set_fill_boolean(set, read.number ? 1 : 0);
+
+]=])
+replace_once([=[
+xpath_deref(struct lyxp_set **args, uint32_t UNUSED(arg_count), struct lyxp_set *set, uint32_t options)
+{
+    struct lyd_node_term *leaf;
+]=] [=[
+xpath_deref(struct lyxp_set **args, uint32_t UNUSED(arg_count), struct lyxp_set *set, uint32_t options)
+{
+    const struct lyd_node *node;
+    const struct lysc_type *type;
+    struct lyd_value *value;
+    ly_bool found;
+]=])
+replace_once([=[
     if (args[0]->used) {
         leaf = (struct lyd_node_term *)args[0]->val.nodes[0].node;
         sleaf = (struct lysc_node_leaf *)leaf->schema;
-        ret = xpath_deref_type(]=] [=[
-    lyxp_set_free_content(set);
-    if (args[0]->used && args[0]->val.nodes[0].node->schema && !cam_when_hides(set, args[0]->val.nodes[0].node)) {
+        ret = xpath_deref_type(leaf, sleaf, &leaf->value, sleaf->type, 1, set);
+    }
+]=] [=[
+    if ((value = cam_node_value(set, args[0], 0, &node, &type))) {
+        ret = cam_deref(set, node, type, value, options, &found, NULL);
+    }
+]=])
+replace_once([=[
+xpath_enum_value(struct lyxp_set **args, uint32_t UNUSED(arg_count), struct lyxp_set *set, uint32_t options)
+{
+    struct lyd_node_term *leaf;
+]=] [=[
+xpath_enum_value(struct lyxp_set **args, uint32_t UNUSED(arg_count), struct lyxp_set *set, uint32_t options)
+{
+    struct cam_read read = {.number = NAN};
+]=])
+replace_once([=[
+    set_fill_number(set, NAN);
+    if (args[0]->used) {
         leaf = (struct lyd_node_term *)args[0]->val.nodes[0].node;
         sleaf = (struct lysc_node_leaf *)leaf->schema;
-        ret = xpath_deref_type(]=])
-replace_once("            if (!sleaf || !(sleaf->nodetype & LYD_NODE_TERM)) {"
-             "            if (!sleaf || !(sleaf->nodetype & LYD_NODE_TERM) || cam_when_hides(set, &leaf->node)) {")
-replace_once("        if ((sleaf->nodetype & (LYS_LEAF | LYS_LEAFLIST)) && (sleaf->type->basetype == LY_TYPE_ENUM)) {"
-             "        if (sleaf && !cam_when_hides(set, &leaf->node) && (sleaf->nodetype & (LYS_LEAF | LYS_LEAFLIST)) &&
-                (sleaf->type->basetype == LY_TYPE_ENUM)) {")
+        if ((sleaf->nodetype & (LYS_LEAF | LYS_LEAFLIST)) && (sleaf->type->basetype == LY_TYPE_ENUM)) {
+            set_fill_number(set, leaf->value.enum_item->value);
+        }
+    }
+
+]=] [=[
+    LY_CHECK_RET(cam_read_node(set, args[0], 0, options, &read));
+    set_fill_number(set, read.number);
+
+]=])
+replace_once([=[
+    struct lyd_node_term *leaf;
+    struct lysc_node_leaf *sleaf;
+    struct lyd_meta *meta;
+    struct lyd_value *val;
+    const struct lys_module *mod;
+]=] [=[
+    struct lysc_node_leaf *sleaf;
+    struct cam_read read = {.self = self_match};
+    const struct lys_module *mod;
+]=])
+replace_once([=[
+    const char *id_name;
+    struct lysc_ident *id;
+    LY_ERR rc = LY_SUCCESS;
+]=] [=[
+    const char *id_name;
+    LY_ERR rc = LY_SUCCESS;
+]=])
+replace_range([=[
+    id = &mod->identities[u];
+
+    set_fill_boolean(set, 0);
+]=] [=[
+/**
+ * @brief Execute the YANG 1.1 derived-from(node-set, string) function. Returns LYXP_SET_BOOLEAN depending
+]=] [=[
+    read.base = &mod->identities[u];
+
+    for (i = 0; (i < args[0]->used) && !read.number; ++i) {
+        LY_CHECK_RET(cam_read_node(set, args[0], i, options, &read));
+    }
+    set_fill_boolean(set, read.number ? 1 : 0);
+    return LY_SUCCESS;
+}
+
+]=])
 replace_once("            if (!set->val.nodes[i].node->schema || (set->val.nodes[i].node->schema->nodetype & (LYS_LEAF | LYS_LEAFLIST))) {"
              "            if (!cam_when_hides(set, set->val.nodes[i].node) && (!set->val.nodes[i].node->schema ||
                     (set->val.nodes[i].node->schema->nodetype & (LYS_LEAF | LYS_LEAFLIST)))) {")
@@ -406,7 +1855,10 @@ replace_once([=[
         return LY_EINCOMPLETE;
     }
 ]=] [=[
-    if (!(options & LYXP_IGNORE_WHEN) && (node != set->cur_node)) {
+    if (set->when ? cam_is_hidden(node) : (node->flags & CAM_HIDDEN)) {
+        return LY_ENOT;
+    }
+    if (node != set->when_node) {
         ly_bool pending = !(node->flags & LYD_WHEN_TRUE) && lysc_has_when(schema);
 
         if (cam_when_hides(set, node)) {
@@ -414,7 +1866,7 @@ replace_once([=[
         }
         if ((axis == LYXP_AXIS_DESCENDANT) || (axis == LYXP_AXIS_DESCENDANT_OR_SELF) ||
                 (axis == LYXP_AXIS_FOLLOWING) || (axis == LYXP_AXIS_PRECEDING)) {
-            for (const struct lyd_node *p = node->parent; p && !cam_contains(p, set->cur_node); p = p->parent) {
+            for (const struct lyd_node *p = node->parent; p && !cam_contains(p, set->when_node); p = p->parent) {
                 if (!p->schema) {
                     continue;
                 }
@@ -426,30 +1878,748 @@ replace_once([=[
                 }
             }
         }
-        if (pending) {
+        if (pending && !(options & LYXP_IGNORE_WHEN)) {
             return LY_EINCOMPLETE;
         }
+        cam_met_pending |= pending;
     }
 ]=])
 # Named child steps find a single instance by hash. Apply the same rules,
 # including visibility of the context node. A dummy has no key or value, so
 # it cannot match a predicate (inst).
+# The hash of a list entry depends on the type of a union that a key has. In
+# JSON, quotes decide which one it is, so look for each of them. The hash only
+# selects candidates. An entry matches if the comparison without the hash finds
+# it equal, so both ways to evaluate a predicate give the same result.
 replace_once([=[
+/**
+ * @brief Move context @p set to child nodes using hashes.]=] [=[
+/* The type that a leaf has the values of. */
+static const struct lysc_type *
+cam_real_type(const struct lysc_node *leaf)
+{
+    const struct lysc_type *type = ((const struct lysc_node_leaf *)leaf)->type;
+
+    return (type->basetype == LY_TYPE_LEAFREF) ? ((const struct lysc_type_leafref *)type)->realtype : type;
+}
+
+/* No entry matches a predicate. The functions that compile it never return this
+ * code themselves. */
+#define CAM_NO_ENTRY LY_EDENIED
+
+/* What a key is equal to. A literal is converted to the type of the value that
+ * it is compared with, the text of a node is compared as it is. */
+struct cam_key {
+    const struct lysc_node *schema;
+    enum {CAM_TEXT, CAM_LITERAL, CAM_NUMBER} kind;
+    char **texts;           /* sorted, for a number the only text that is equal to it, if there is one */
+    uint32_t count;
+    long double number;
+};
+
+/* Predicates on all the keys of a list, or on the value of a leaf-list. */
+struct cam_search {
+    struct cam_key *keys;
+    uint32_t count;
+    uint32_t *hashes;       /* the hashes that a matching entry can have */
+    uint32_t used;
+    uint32_t tries;         /* how many values were stored to get the hashes */
+    ly_bool compare_all;    /* a matching entry can have another hash */
+    LY_VALUE_FORMAT format; /* format of the literals */
+    void *prefix_data;
+};
+
+/* limits of a search, there is a hash for each combination of texts and types */
+#define CAM_MAX_HASHES 64
+#define CAM_MAX_TRIES 1024
+#define CAM_MAX_DEPTH 4
+
+static void
+cam_free_key(struct cam_key *key)
+{
+    uint32_t i;
+
+    for (i = 0; i < key->count; ++i) {
+        free(key->texts[i]);
+    }
+    free(key->texts);
+}
+
+static void
+cam_free_search(struct cam_search *search)
+{
+    uint32_t i;
+
+    for (i = 0; i < search->count; ++i) {
+        cam_free_key(&search->keys[i]);
+    }
+    free(search->keys);
+    free(search->hashes);
+}
+
+/* Get the only text that a key equal to the number can have, if there is one. */
+static LY_ERR
+cam_number_text(const struct lysc_type *type, long double num, char **str)
+{
+    long double limit = 1e15L;
+    uint32_t digits = 0, i;
+    char text[64];
+
+    if (isnan(num)) {
+        return CAM_NO_ENTRY;
+    } else if (type->basetype == LY_TYPE_DEC64) {
+        digits = ((const struct lysc_type_dec *)type)->fraction_digits;
+    } else if (((type->basetype < LY_TYPE_UINT8) || (type->basetype > LY_TYPE_UINT64)) && (type->basetype < LY_TYPE_INT8)) {
+        /* "1" and "01" are equal */
+        return LY_SUCCESS;
+    }
+    for (i = 0; i < digits; ++i) {
+        limit /= 10;
+    }
+    if (!(fabsl(num) < limit)) {
+        /* several keys can be the same number */
+        return LY_SUCCESS;
+    }
+
+    /* a negative zero has no sign */
+    sprintf(text, "%.*Lf", (int)digits, num ? num : 0.0L);
+    if (cast_string_to_number(text) != num) {
+        return CAM_NO_ENTRY;
+    }
+    *str = strdup(text);
+    return *str ? LY_SUCCESS : LY_EMEM;
+}
+
+static int
+cam_compare_texts(const void *text1, const void *text2)
+{
+    return strcmp(*(char * const *)text1, *(char * const *)text2);
+}
+
+/* Get the different texts of the nodes in a set. */
+static LY_ERR
+cam_get_texts(struct cam_key *key, const struct lyxp_set *nodes)
+{
+    struct lyxp_set item = {0};
+    uint32_t i, last = 0;
+    LY_ERR rc;
+
+    key->texts = calloc(nodes->used, sizeof *key->texts);
+    LY_CHECK_RET(!key->texts, LY_EMEM);
+    for (i = 0; i < nodes->used; ++i) {
+        rc = set_comp_cast(&item, nodes, LYXP_SET_STRING, i);
+        if (!rc) {
+            key->texts[key->count++] = item.val.str;
+            item.val.str = NULL;
+        }
+        lyxp_set_free_content(&item);
+        LY_CHECK_RET(rc);
+    }
+
+    qsort(key->texts, key->count, sizeof *key->texts, cam_compare_texts);
+    for (i = 1; i < key->count; ++i) {
+        if (strcmp(key->texts[last], key->texts[i])) {
+            key->texts[++last] = key->texts[i];
+        } else {
+            free(key->texts[i]);
+        }
+    }
+    key->count = last + 1;
+    return LY_SUCCESS;
+}
+
+/* Add the equality of a key and @p value. LY_ENOT is returned if every entry is
+ * equal to it. */
+static LY_ERR
+cam_add_key(struct cam_search *search, const struct lysc_node *schema, struct lyxp_set *value)
+{
+    struct cam_key *key, new = {.schema = schema};
+    char *text = NULL;
+    LY_ERR rc = LY_SUCCESS;
+
+    switch (value->type) {
+    case LYXP_SET_NODE_SET:
+        LY_CHECK_RET(!value->used, CAM_NO_ENTRY);
+        new.kind = CAM_TEXT;
+        LY_CHECK_GOTO(rc = cam_get_texts(&new, value), cleanup);
+        break;
+    case LYXP_SET_STRING:
+        new.kind = (value->format == LY_VALUE_CANON) ? CAM_TEXT : CAM_LITERAL;
+        text = value->val.str;
+        value->val.str = NULL;
+        break;
+    case LYXP_SET_NUMBER:
+        new.kind = CAM_NUMBER;
+        new.number = value->val.num;
+        LY_CHECK_RET(cam_number_text(cam_real_type(schema), new.number, &text));
+        break;
+    case LYXP_SET_BOOLEAN:
+        /* every entry has a key, and a node is true */
+        return value->val.bln ? LY_ENOT : CAM_NO_ENTRY;
+    default:
+        return LY_ENOT;
+    }
+    if (text) {
+        new.texts = malloc(sizeof *new.texts);
+        LY_CHECK_ERR_GOTO(!new.texts, free(text); rc = LY_EMEM, cleanup);
+        new.texts[new.count++] = text;
+    }
+
+    key = realloc(search->keys, (search->count + 1) * sizeof *key);
+    LY_CHECK_ERR_GOTO(!key, rc = LY_EMEM, cleanup);
+    search->keys = key;
+    key[search->count++] = new;
+    return LY_SUCCESS;
+
+cleanup:
+    cam_free_key(&new);
+    return rc;
+}
+
+/* Whether a value was stored with the names or prefixes of modules. */
+static ly_bool
+cam_names_modules(const struct lysc_type *type)
+{
+    const char *id;
+
+    if (type->basetype == LY_TYPE_STRING) {
+        /* types of strings for XPath expressions and instance identifiers */
+        id = LYSC_GET_TYPE_PLG(type->plugin_ref)->id;
+        return strstr(id, "xpath") || strstr(id, "instance-identifier");
+    }
+    return (type->basetype == LY_TYPE_IDENT) || (type->basetype == LY_TYPE_INST);
+}
+
+/* Whether a text that the type rejects can be the canonical form of a value. It
+ * can violate a restriction that the original text satisfied. */
+static ly_bool
+cam_rejects_canonical(const struct lysc_node *schema, const struct lysc_type *type, const char *text)
+{
+    const struct ly_ctx *ctx = schema->module->ctx;
+    struct lyplg_type *type_plg = LYSC_GET_TYPE_PLG(type->plugin_ref);
+    struct lysc_type_str plain;
+    struct lyd_value value = {0};
+    struct ly_err_item *err = NULL;
+    const void *code;
+    LY_ERR rc;
+
+    if ((type->basetype != LY_TYPE_STRING) || cam_exact_text(type)) {
+        return 0;
+    }
+    plain = *(const struct lysc_type_str *)type;
+    if (!plain.patterns && !plain.length) {
+        return 0;
+    } else if (!plain.patterns || cam_names_modules(type)) {
+        return 1;
+    }
+
+    /* the first pattern is the one of the typedef that defines the canonical
+     * form, and its functions can rely on it */
+    if (ly_ctx_shared_data_pattern_get(ctx, plain.patterns[0]->expr, plain.patterns[0]->format, &code)) {
+        return 1;
+    }
+    rc = ly_pat_match(code, NULL, plain.patterns[0]->format, text, strlen(text), &err);
+    ly_err_free(err);
+    LY_CHECK_RET(rc, rc != LY_ENOT);
+
+    plain.patterns = NULL;
+    plain.length = NULL;
+    err = NULL;
+    rc = type_plg->store(ctx, (struct lysc_type *)&plain, text, strlen(text) * 8, 0, LY_VALUE_JSON, NULL,
+            LYD_HINT_DATA, schema, &value, NULL, &err);
+    ly_err_free(err);
+    if (!rc) {
+        type_plg->free(ctx, &value);
+    }
+    return !rc || (rc == LY_EMEM);
+}
+
+static LY_ERR cam_add_key_hashes(struct cam_search *search, uint32_t u, uint32_t hash);
+
+/* Add the hashes of the entries whose key number @p u has the @p text and the
+ * @p type, or one of the types of a union. @p hash includes the keys before it.
+ * The LYB form of a union value starts with the number of its type in one byte.
+ * @p index has them for the @p depth unions around the type. LY_ENOT is returned
+ * if an entry that matches can have another hash. */
+static LY_ERR
+cam_add_hashes(struct cam_search *search, uint32_t u, uint32_t hash, const char *text, const struct lysc_type *type,
+        const char *index, uint32_t depth)
+{
+    const struct cam_key *key = &search->keys[u];
+    const struct lysc_type_union *type_u;
+    struct lyplg_type *type_plg;
+    struct lyd_value value = {0};
+    struct ly_err_item *err = NULL;
+    char indices[CAM_MAX_DEPTH], *form;
+    uint32_t *hashes, i;
+    uint64_t bits;
+    ly_bool dynamic = 0;
+    const void *data;
+    LY_ERR rc;
+
+    if (depth) {
+        memcpy(indices, index, depth);
+    }
+    if (type->basetype == LY_TYPE_LEAFREF) {
+        type = ((const struct lysc_type_leafref *)type)->realtype;
+    }
+    if (type->basetype == LY_TYPE_UNION) {
+        type_u = (const struct lysc_type_union *)type;
+        LY_CHECK_RET(depth == CAM_MAX_DEPTH, LY_ENOT);
+        LY_ARRAY_FOR(type_u->types, i) {
+            indices[depth] = (char)i;
+            LY_CHECK_RET(cam_add_hashes(search, u, hash, text, type_u->types[i], indices, depth + 1));
+        }
+        return LY_SUCCESS;
+    }
+
+    /* a literal that is not valid is compared as it is */
+    LY_CHECK_RET(++search->tries > CAM_MAX_TRIES, LY_ENOT);
+    type_plg = LYSC_GET_TYPE_PLG(type->plugin_ref);
+    rc = type_plg->store(key->schema->module->ctx, type, text, strlen(text) * 8, 0,
+            (key->kind == CAM_LITERAL) ? search->format : LY_VALUE_JSON,
+            (key->kind == CAM_LITERAL) ? search->prefix_data : NULL, LYD_HINT_DATA, key->schema, &value, NULL, &err);
+    ly_err_free(err);
+    if (rc && (rc != LY_EINCOMPLETE) && (rc != LY_EMEM) && (key->kind == CAM_LITERAL) && (search->format != LY_VALUE_JSON)) {
+        memset(&value, 0, sizeof value);
+        err = NULL;
+        rc = type_plg->store(key->schema->module->ctx, type, text, strlen(text) * 8, 0, LY_VALUE_JSON, NULL,
+                LYD_HINT_DATA, key->schema, &value, NULL, &err);
+        ly_err_free(err);
+    }
+    if (rc == LY_EMEM) {
+        return rc;
+    } else if (rc && (rc != LY_EINCOMPLETE)) {
+        /* no entry has this type, unless its canonical form is not valid */
+        return cam_rejects_canonical(key->schema, type, text) ? LY_ENOT : LY_SUCCESS;
+    }
+
+    /* the same data as in lyd_hash() */
+    rc = LY_EMEM;
+    data = type_plg->print(NULL, &value, LY_VALUE_LYB, NULL, &dynamic, &bits);
+    LY_CHECK_GOTO(!data, cleanup);
+    form = malloc(depth + LYPLG_BITS2BYTES(bits) + 1);
+    LY_CHECK_GOTO(!form, cleanup);
+    memcpy(form, indices, depth);
+    memcpy(form + depth, data, LYPLG_BITS2BYTES(bits));
+    hash = lyht_hash_multi(hash, form, depth + LYPLG_BITS2BYTES(bits));
+    free(form);
+
+    if (u + 1 < search->count) {
+        rc = cam_add_key_hashes(search, u + 1, hash);
+        goto cleanup;
+    }
+    hash = lyht_hash_multi(hash, NULL, 0);
+    for (i = 0; (i < search->used) && (search->hashes[i] != hash); ++i) {}
+    if (i == CAM_MAX_HASHES) {
+        rc = LY_ENOT;
+        goto cleanup;
+    } else if (i == search->used) {
+        hashes = realloc(search->hashes, (i + 1) * sizeof *hashes);
+        LY_CHECK_GOTO(!hashes, cleanup);
+        search->hashes = hashes;
+        search->hashes[search->used++] = hash;
+    }
+    rc = LY_SUCCESS;
+
+cleanup:
+    if (dynamic) {
+        free((void *)data);
+    }
+    type_plg->free(key->schema->module->ctx, &value);
+    return rc;
+}
+
+/* Add the hashes of the entries that match from the key number @p u on. */
+static LY_ERR
+cam_add_key_hashes(struct cam_search *search, uint32_t u, uint32_t hash)
+{
+    const struct cam_key *key = &search->keys[u];
+    uint32_t i;
+
+    LY_CHECK_RET(!key->count, LY_ENOT);
+    for (i = 0; i < key->count; ++i) {
+        LY_CHECK_RET(cam_add_hashes(search, u, hash, key->texts[i], cam_real_type(key->schema), NULL, 0));
+    }
+    return LY_SUCCESS;
+}
+
+static LY_ERR
+cam_start_search(struct cam_search *search, const struct lysc_node *schema, const struct lyxp_set *set)
+{
+    uint32_t hash;
+    LY_ERR rc;
+
+    search->format = set->format;
+    search->prefix_data = set->prefix_data;
+    hash = lyht_hash_multi(0, schema->module->name, strlen(schema->module->name));
+    hash = lyht_hash_multi(hash, schema->name, strlen(schema->name));
+    rc = cam_add_key_hashes(search, 0, hash);
+    if (rc == LY_ENOT) {
+        search->compare_all = 1;
+        return LY_SUCCESS;
+    }
+    LY_CHECK_RET(rc);
+    return search->used ? LY_SUCCESS : CAM_NO_ENTRY;
+}
+
+/* Add @p entry if all its keys are equal to the ones of the search. */
+static LY_ERR
+cam_match_entry(const struct cam_search *search, const struct lysc_node *schema, struct lyd_node *entry,
+        struct ly_set *entries)
+{
+    struct lyxp_set_node item = {.type = LYXP_NODE_ELEM};
+    struct lyxp_set text;
+    const char *value;
+    ly_bool equal;
+    uint32_t i;
+
+    if (!lyd_compare_schema_equal(entry->schema, schema, 1)) {
+        return LY_SUCCESS;
+    }
+    item.node = (schema->nodetype == LYS_LIST) ? lyd_child(entry) : entry;
+    for (i = 0; i < search->count; ++i, item.node = item.node->next) {
+        if (!item.node || !item.node->schema || strcmp(item.node->schema->name, search->keys[i].schema->name)) {
+            return LY_SUCCESS;
+        }
+        value = lyd_get_value(item.node);
+        LY_CHECK_RET(!value, LY_EMEM);
+        if (search->keys[i].kind == CAM_NUMBER) {
+            equal = (cast_string_to_number(value) == search->keys[i].number);
+        } else if (search->keys[i].kind == CAM_LITERAL) {
+            memset(&text, 0, sizeof text);
+            text.type = LYXP_SET_STRING;
+            text.format = search->format;
+            text.prefix_data = search->prefix_data;
+            text.val.str = strdup(search->keys[i].texts[0]);
+            LY_CHECK_RET(!text.val.str, LY_EMEM);
+            if (set_comp_canonize(&text, &item)) {
+                free(text.val.str);
+                return LY_EMEM;
+            }
+            equal = !strcmp(value, text.val.str);
+            free(text.val.str);
+        } else {
+            equal = bsearch(&value, search->keys[i].texts, search->keys[i].count, sizeof value, cam_compare_texts) != NULL;
+        }
+        if (!equal) {
+            return LY_SUCCESS;
+        }
+    }
+    return ly_set_add(entries, entry, 1, NULL);
+}
+
+static LY_ERR
+cam_find_entries(const struct cam_search *search, const struct lysc_node *schema, const struct lyd_node *siblings,
+        struct ly_set *entries)
+{
+    struct ly_ht *children = NULL;
+    struct ly_ht_rec *rec;
+    struct lyd_node *node;
+    uint32_t i, rec_idx;
+
+    node = siblings ? lyd_first_sibling(siblings) : NULL;
+    if (!search->compare_all && node && node->parent && node->parent->schema) {
+        children = ((struct lyd_node_inner *)node->parent)->children_ht;
+    }
+    if (!children) {
+        for ( ; node; node = node->next) {
+            for (i = 0; !search->compare_all && (i < search->used) && (node->hash != search->hashes[i]); ++i) {}
+            if (node->schema && (search->compare_all || (i < search->used))) {
+                LY_CHECK_RET(cam_match_entry(search, schema, node, entries));
+            }
+        }
+        return LY_SUCCESS;
+    }
+
+    for (i = 0; i < search->used; ++i) {
+        LYHT_ITER_HLIST_RECS(children, search->hashes[i] & (children->size - 1), rec_idx, rec) {
+            if (rec->hash == search->hashes[i]) {
+                LY_CHECK_RET(cam_match_entry(search, schema, *(struct lyd_node **)rec->val, entries));
+            }
+        }
+    }
+    return LY_SUCCESS;
+}
+
+ly_bool
+cam_type_names_modules(const struct lysc_type *type)
+{
+    const struct lysc_type_union *type_u = (const struct lysc_type_union *)type;
+    LY_ARRAY_COUNT_TYPE u;
+
+    if (type->basetype == LY_TYPE_UNION) {
+        LY_ARRAY_FOR(type_u->types, u) {
+            LY_CHECK_RET(cam_type_names_modules(type_u->types[u]), 1);
+        }
+        return 0;
+    }
+    return cam_names_modules(type);
+}
+
+/* The nodes that identify an entry are its first children, or the entry of a leaf-list. */
+static const struct lyd_node *
+cam_first_key(const struct lyd_node *entry)
+{
+    return (entry->schema->nodetype == LYS_LIST) ? lyd_child(entry) : entry;
+}
+
+static const struct lyd_node *
+cam_next_key(const struct lyd_node *key)
+{
+    key = lysc_is_key(key->schema) ? key->next : NULL;
+    return (key && key->schema && lysc_is_key(key->schema)) ? key : NULL;
+}
+
+/* Add what a key of the wanted entry can be equal to, which is the text that it has
+ * as each of its types. */
+static LY_ERR
+cam_add_wanted(struct cam_search *search, const struct lyd_node *wanted, const struct lyd_node *tree)
+{
+    const struct ly_ctx *ctx = LYD_CTX(wanted);
+    struct ly_set texts = {0};
+    struct cam_key *key;
+    uint32_t i;
+    LY_ERR rc;
+
+    LY_CHECK_GOTO(rc = cam_add_readings(ctx, &((const struct lyd_node_term *)wanted)->value, tree, &texts), cleanup);
+    rc = LY_EMEM;
+    key = realloc(search->keys, (search->count + 1) * sizeof *key);
+    LY_CHECK_GOTO(!key, cleanup);
+    search->keys = key;
+    key += search->count;
+    memset(key, 0, sizeof *key);
+    key->schema = wanted->schema;
+    key->kind = CAM_TEXT;
+    key->texts = calloc(texts.count, sizeof *key->texts);
+    LY_CHECK_GOTO(!key->texts, cleanup);
+    ++search->count;
+    for (i = 0; i < texts.count; ++i) {
+        key->texts[i] = strdup(texts.objs[i]);
+        LY_CHECK_GOTO(!key->texts[i], cleanup);
+        ++key->count;
+    }
+    qsort(key->texts, key->count, sizeof *key->texts, cam_compare_texts);
+    rc = LY_SUCCESS;
+
+cleanup:
+    for (i = 0; i < texts.count; ++i) {
+        lydict_remove(ctx, texts.objs[i]);
+    }
+    ly_set_erase(&texts, NULL);
+    return rc;
+}
+
+/* Whether the keys of the wanted entry have the same values in the place of the entry. */
+static LY_ERR
+cam_compare_wanted(const struct lyd_node *wanted, const struct lyd_node *entry, const struct lyd_node *tree,
+        ly_bool *equal)
+{
+    const struct lyd_node *key1, *key2;
+    const struct lyd_value *value;
+    struct lyd_value read;
+
+    *equal = 1;
+    for (key1 = cam_first_key(wanted), key2 = cam_first_key(entry); *equal && key1 && key2;
+            key1 = cam_next_key(key1), key2 = cam_next_key(key2)) {
+        value = &((const struct lyd_node_term *)key2)->value;
+        LY_CHECK_RET(cam_read_at(&((const struct lyd_node_term *)key1)->value, key2, tree, &read, equal));
+        if (*equal) {
+            /* the text of values of two types can be the same */
+            *equal = !LYSC_GET_TYPE_PLG(value->realtype->plugin_ref)->compare(LYD_CTX(key2), &read, value);
+            LYSC_GET_TYPE_PLG(read.realtype->plugin_ref)->free(LYD_CTX(key2), &read);
+        }
+    }
+    return LY_SUCCESS;
+}
+
+/* Find the sibling that a path names with the keys of the wanted entry. If the type of
+ * a key in a union depends on other nodes, it can differ from the first one that
+ * accepts the text. */
+LY_ERR
+cam_find_sibling(const struct lyd_node *siblings, const struct lyd_node *wanted, struct lyd_node **match)
+{
+    struct cam_search search = {0};
+    struct lyxp_set format = {.format = LY_VALUE_JSON};
+    struct ly_set entries = {0};
+    const struct lyd_node *key, *tree;
+    ly_bool changes = 0, equal = 0;
+    uint32_t i;
+    LY_ERR rc = LY_SUCCESS;
+
+    rc = lyd_find_sibling_first(siblings, wanted, match);
+    for (key = cam_first_key(wanted); key; key = cam_next_key(key)) {
+        changes |= cam_can_change(((const struct lysc_node_leaf *)key->schema)->type);
+    }
+    if ((rc && (rc != LY_ENOTFOUND)) || !changes || !siblings) {
+        return rc;
+    }
+    for (tree = siblings; tree->parent; tree = tree->parent) {}
+    tree = lyd_first_sibling(tree);
+    if (!rc) {
+        LY_CHECK_RET(cam_compare_wanted(wanted, *match, tree, &equal));
+        LY_CHECK_RET(equal, LY_SUCCESS);
+    }
+
+    *match = NULL;
+    for (key = cam_first_key(wanted); key; key = cam_next_key(key)) {
+        LY_CHECK_GOTO(rc = cam_add_wanted(&search, key, tree), cleanup);
+    }
+    rc = cam_start_search(&search, wanted->schema, &format);
+    LY_CHECK_GOTO(rc && (rc != CAM_NO_ENTRY), cleanup);
+    if (!rc) {
+        LY_CHECK_GOTO(rc = cam_find_entries(&search, wanted->schema, siblings, &entries), cleanup);
+    }
+    rc = LY_SUCCESS;
+    for (i = 0; !equal && (i < entries.count); ++i) {
+        LY_CHECK_GOTO(rc = cam_compare_wanted(wanted, entries.dnodes[i], tree, &equal), cleanup);
+        *match = equal ? entries.dnodes[i] : NULL;
+    }
+    rc = equal ? LY_SUCCESS : LY_ENOTFOUND;
+
+cleanup:
+    cam_free_search(&search);
+    ly_set_erase(&entries, NULL);
+    return rc;
+}
+
+/* Whether a search for the values of a predicate finds all nodes that match. It
+ * does not see opaque ones. */
+static ly_bool
+cam_can_search(const struct lyxp_set *set, const struct lysc_node *schema)
+{
+    const struct lyd_node *node;
+    uint32_t i;
+
+    for (i = 0; i < set->used; ++i) {
+        if (set->val.nodes[i].type == LYXP_NODE_META) {
+            continue;
+        }
+        node = set->val.nodes[i].node ? lyd_child(set->val.nodes[i].node) : set->tree;
+        if (!lyd_find_sibling_opaq_next(node, schema->name, NULL)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/**
+ * @brief Move context @p set to child nodes using hashes.]=])
+replace_once([=[
+        /* find the node using hashes */
+        if (inst) {
+            r = lyd_find_sibling_first(siblings, inst, &sub);
+        } else {
+            r = lyd_find_sibling_val(siblings, scnode, NULL, 0, &sub);
+        }
+        if (r == LY_ENOTFOUND) {
+            /* may still be an opaque node */
+            r = lyd_find_sibling_opaq_next(siblings, scnode->name, &sub);
+        }
+        LY_CHECK_ERR_GOTO(r && (r != LY_ENOTFOUND), ret = r, cleanup);
+
+        /* when check */
         if (!(options & LYXP_IGNORE_WHEN) && sub && lysc_has_when(sub->schema) && !(sub->flags & LYD_WHEN_TRUE)) {
             ret = LY_EINCOMPLETE;
             goto cleanup;
         }
-]=] [=[
-        if (!(options & LYXP_IGNORE_WHEN) && sub && (inst || (sub != set->cur_node))) {
-            if (cam_when_hides(set, sub)) {
-                continue;
-            }
-            if ((sub != set->cur_node) && sub->schema && lysc_has_when(sub->schema) && !(sub->flags & LYD_WHEN_TRUE)) {
-                ret = LY_EINCOMPLETE;
-                goto cleanup;
-            }
+
+        if (sub) {
+            /* pos filled later */
+            set_insert_node(&result, sub, 0, LYXP_NODE_ELEM, result.used);
         }
+    }
+
+    /* move result to the set */
+]=] [=[
+        /* find the nodes using hashes */
+        ly_set_clean(&entries, NULL);
+        if (search) {
+            ret = cam_find_entries(search, scnode, siblings, &entries);
+        } else if (!lyd_find_sibling_val(siblings, scnode, NULL, 0, &sub) ||
+                !lyd_find_sibling_opaq_next(siblings, scnode->name, &sub)) {
+            /* may be an opaque node */
+            ret = ly_set_add(&entries, sub, 1, NULL);
+        }
+        LY_CHECK_GOTO(ret, cleanup);
+        order |= (entries.count > 1);
+
+        for (j = 0; j < entries.count; ++j) {
+            sub = entries.dnodes[j];
+
+            /* when check */
+            if ((sub->flags & CAM_HIDDEN) || ((search || (sub != set->when_node)) && cam_when_hides(set, sub))) {
+                continue;
+            } else if ((sub != set->when_node) && sub->schema && lysc_has_when(sub->schema) &&
+                    !(sub->flags & LYD_WHEN_TRUE)) {
+                if (!(options & LYXP_IGNORE_WHEN)) {
+                    ret = LY_EINCOMPLETE;
+                    goto cleanup;
+                }
+                cam_met_pending = 1;
+            }
+
+            /* pos filled later */
+            set_insert_node(&result, sub, 0, LYXP_NODE_ELEM, result.used);
+        }
+    }
+
+    /* move result to the set */
 ]=])
+replace_range([=[
+    /* create specific data instance if needed */
+]=]
+              [=[
+    for (i = 0; i < set->used; ++i) {
+        siblings = NULL;
+
+]=] "")
+replace_once([=[
+moveto_node_hash_child(struct lyxp_set *set, const struct lysc_node *scnode, const struct ly_path_predicate *predicates,
+        uint32_t options)
+{
+    LY_ERR ret = LY_SUCCESS, r;
+    uint32_t i;
+    const struct lyd_node *siblings;
+    struct lyxp_set result;
+    struct lyd_node *sub, *inst = NULL;
+
+    assert(scnode && (!(scnode->nodetype & (LYS_LIST | LYS_LEAFLIST)) || predicates));
+]=] [=[
+moveto_node_hash_child(struct lyxp_set *set, const struct lysc_node *scnode, const struct cam_search *search,
+        uint32_t options)
+{
+    LY_ERR ret = LY_SUCCESS;
+    uint32_t i, j;
+    const struct lyd_node *siblings;
+    struct lyxp_set result;
+    struct lyd_node *sub;
+    struct ly_set entries = {0};
+    ly_bool order = 0;
+
+    assert(scnode && (!(scnode->nodetype & (LYS_LIST | LYS_LEAFLIST)) || search));
+]=])
+replace_once([=[
+    result.type = LYXP_SET_NUMBER;
+    assert(!set_sort(set));
+
+cleanup:
+    lyxp_set_free_content(&result);
+    lyd_free_tree(inst);
+    return ret;
+]=] [=[
+    result.type = LYXP_SET_NUMBER;
+    if (order) {
+        cam_set_order(set);
+    }
+    assert(!set_sort(set));
+
+cleanup:
+    lyxp_set_free_content(&result);
+    ly_set_erase(&entries, NULL);
+    return ret;
+]=])
+
 replace_once([=[
             } else if (rc == LY_EINCOMPLETE) {
                 return rc;
@@ -462,7 +2632,1669 @@ replace_once([=[
             } else if (rc == LY_EINVAL) {
                 goto skip_children;
 ]=])
+
+# Sorting a set numbers its nodes with a walk that starts at the previous one.
+# Starting over reused the walk's old state, which crashed when the last
+# top-level node had no children, and never ended for a node inside anydata.
+# Only the order of the numbers matters, so state nodes are counted as well.
+replace_once("static LY_ERR moveto_op_comp(struct lyxp_set *set1, struct lyxp_set *set2, const char *op, ly_bool *result);"
+             "static LY_ERR moveto_op_comp(struct lyxp_set *set1, struct lyxp_set *set2, const char *op, ly_bool *result);
+static const struct lyd_node *moveto_axis_node_next_dfs_forward(const struct lyd_node *iter, const struct lyd_node *stop);
+static LY_ERR moveto_node_check(const struct lyd_node *node, enum lyxp_node_type node_type, const struct lyxp_set *set,
+        const char *node_name, uint32_t node_name_len, const struct lys_module *moveto_mod, enum lyxp_axis axis,
+        uint32_t options);")
+replace_range("    const struct lyd_node *elem = NULL, *top_sibling;"
+              "    /* remember the last found node for next time */" [=[
+    const struct lyd_node *elem = *prev ? *prev : root;
+    uint32_t pos = *prev ? *prev_pos : 1;
+
+    assert(!root->prev->next);
+
+    if ((node_type == LYXP_NODE_ROOT) || (node_type == LYXP_NODE_ROOT_CONFIG)) {
+        return 0;
+    }
+
+    while (elem && (elem != node)) {
+        elem = moveto_axis_node_next_dfs_forward(elem, NULL);
+        ++pos;
+    }
+
+    if (!elem) {
+        if (!*prev) {
+            /* we went from root and failed to find it, cannot be */
+            LOGINT(LYD_CTX(node));
+            return 0;
+        }
+
+        /* the node is before the previous one, start the search again from the beginning */
+        *prev = NULL;
+        return get_node_pos(node, node_type, root, root_type, prev, prev_pos);
+    }
+
+]=])
+
+# The general sort compares every pair of nodes when a set is far from sorted,
+# and numbers them from the start of the data. Constraints on every entry of a
+# list repeat that. Start at the closest node that contains all of them, and walk
+# only the children of nodes that contain some. The result of a single context
+# node only needs its reverse axes turned around.
+replace_once([=[
+/**
+ * @brief Get the first node on an axis for a context node.
+]=] [=[
+static const struct lyd_node *
+cam_axis_elem(const struct lyd_node *node, enum lyxp_node_type node_type)
+{
+    return (node_type == LYXP_NODE_META) ? ((struct lyd_meta *)node)->parent : node;
+}
+
+/* Put a set in document order. */
+static void
+cam_set_order(struct lyxp_set *set)
+{
+    const struct lyd_node *elem, *first = NULL, *top = NULL;
+    const struct lyd_meta *meta;
+    struct lyxp_set_node *nodes;
+    struct lyxp_set parents;
+    uint32_t i, depth, deepest = 0, used = 0;
+    ly_bool other = 0;
+
+    if (set->used < 2) {
+        return;
+    }
+    nodes = calloc(set->size, sizeof *nodes);
+    if (!nodes) {
+        set_sort(set);
+        return;
+    }
+
+#define CAM_ORDER_NODE(NODE, TYPE) \
+    if (set_dup_node_check(set, (struct lyd_node *)(NODE), TYPE, -1)) { \
+        nodes[used].node = (struct lyd_node *)(NODE); \
+        nodes[used++].type = TYPE; \
+    }
+#define CAM_ORDER_ELEM(ELEM) \
+    CAM_ORDER_NODE(ELEM, LYXP_NODE_ELEM); \
+    if (other) { \
+        LY_LIST_FOR((ELEM)->meta, meta) { \
+            CAM_ORDER_NODE(meta, LYXP_NODE_META); \
+        } \
+        CAM_ORDER_NODE(ELEM, LYXP_NODE_TEXT); \
+    }
+
+    CAM_ORDER_NODE(NULL, set->root_type);
+
+    /* a node and its ancestors are in order without looking at their siblings */
+    for (i = 0; i < set->used; ++i) {
+        depth = 0;
+        for (elem = cam_axis_elem(set->val.nodes[i].node, set->val.nodes[i].type); elem; elem = elem->parent) {
+            ++depth;
+        }
+        if (depth > deepest) {
+            deepest = depth;
+            first = set->val.nodes[i].node;
+            other = (set->val.nodes[i].type != LYXP_NODE_ELEM);
+        }
+    }
+    if (!other && (set->used <= deepest + used)) {
+        i = set->used;
+        for (elem = first; elem; elem = elem->parent) {
+            if (set_dup_node_check(set, elem, LYXP_NODE_ELEM, -1)) {
+                nodes[--i].node = (struct lyd_node *)elem;
+                nodes[i].type = LYXP_NODE_ELEM;
+            }
+        }
+        if (i == used) {
+            free(set->val.nodes);
+            set->val.nodes = nodes;
+            return;
+        }
+    }
+    first = NULL;
+    other = 0;
+
+    /* the closest node that contains all of them */
+    for (i = 0; i < set->used; ++i) {
+        elem = cam_axis_elem(set->val.nodes[i].node, set->val.nodes[i].type);
+        if (!elem) {
+            continue;
+        }
+        other |= (set->val.nodes[i].type != LYXP_NODE_ELEM);
+        if (!first) {
+            first = top = elem;
+        }
+        while (top && !cam_contains(top, elem)) {
+            top = top->parent;
+        }
+    }
+
+    /* the nodes below it that contain some of them */
+    set_init(&parents, set);
+    for (i = 0; i < set->used; ++i) {
+        elem = cam_axis_elem(set->val.nodes[i].node, set->val.nodes[i].type);
+        for (elem = (elem && (elem != top)) ? elem->parent : NULL; elem && (elem != top); elem = elem->parent) {
+            if (set_dup_node_check(&parents, elem, LYXP_NODE_ELEM, -1)) {
+                break;
+            }
+            set_insert_node(&parents, elem, 0, LYXP_NODE_ELEM, parents.used);
+        }
+    }
+
+    if (top) {
+        CAM_ORDER_ELEM(top);
+        elem = lyd_child_any(top);
+    } else {
+        for (elem = first; elem->parent; elem = elem->parent) {}
+        for ( ; elem->prev->next; elem = elem->prev) {}
+    }
+    while (elem && (used < set->used)) {
+        CAM_ORDER_ELEM(elem);
+        if (set_dup_node_check(&parents, elem, LYXP_NODE_ELEM, -1)) {
+            elem = lyd_child_any(elem);
+            continue;
+        }
+        while (elem && !elem->next) {
+            elem = (elem->parent == top) ? NULL : elem->parent;
+        }
+        elem = elem ? elem->next : NULL;
+    }
+#undef CAM_ORDER_ELEM
+#undef CAM_ORDER_NODE
+    lyxp_set_free_content(&parents);
+
+    if (used < set->used) {
+        free(nodes);
+        set_sort(set);
+        return;
+    }
+    free(set->val.nodes);
+    set->val.nodes = nodes;
+}
+
+/**
+ * @brief Get the first node on an axis for a context node.
+]=])
+replace_range([=[
+/**
+ * @brief Merge 2 sorted sets into one.]=]
+              [=[
+LY_ERR
+lyxp_check_token(const struct ly_ctx *ctx, const struct lyxp_expr *exp, uint32_t tok_idx, enum lyxp_token want_tok)
+]=] "")
+replace_once([=[
+    LY_ERR rc;
+
+    if ((set1->type != LYXP_SET_NODE_SET) || (set2->type != LYXP_SET_NODE_SET)) {
+        LOGVAL_DXPATH(set1, LY_VCODE_XP_INOP_2, "union", print_set_type(set1), print_set_type(set2));
+]=] [=[
+    uint32_t i;
+
+    if ((set1->type != LYXP_SET_NODE_SET) || (set2->type != LYXP_SET_NODE_SET)) {
+        LOGVAL_DXPATH(set1, LY_VCODE_XP_INOP_2, "union", print_set_type(set1), print_set_type(set2));
+]=])
+replace_once([=[
+    rc = set_sorted_merge(set1, set2);
+    LY_CHECK_RET(rc);
+]=] [=[
+    for (i = 0; i < set2->used; ++i) {
+        const struct lyxp_set_node *item = &set2->val.nodes[i];
+
+        if (!set_dup_node_check(set1, item->node, item->type, -1)) {
+            set_insert_node(set1, item->node, 0, item->type, set1->used);
+        }
+    }
+    lyxp_set_free_content(set2);
+    cam_set_order(set1);
+]=])
+replace_once([=[
+    /* move result to the set */
+    lyxp_set_free_content(set);
+    *set = result;
+    result.type = LYXP_SET_NUMBER;
+
+    /* sort the final set if the document order could have been broken */
+    if (set->non_child_axis) {
+        set_sort(set);
+    } else {
+        assert(!set_sort(set));
+    }
+]=] [=[
+    /* move result to the set */
+    ly_bool single = (set->used == 1);
+    lyxp_set_free_content(set);
+    *set = result;
+    result.type = LYXP_SET_NUMBER;
+
+    /* sort the final set if the document order could have been broken */
+    if (set->non_child_axis && !single) {
+        cam_set_order(set);
+    } else if ((axis == LYXP_AXIS_ANCESTOR) || (axis == LYXP_AXIS_ANCESTOR_OR_SELF) ||
+            (axis == LYXP_AXIS_PRECEDING) || (axis == LYXP_AXIS_PRECEDING_SIBLING)) {
+        for (i = 0; i < set->used / 2; ++i) {
+            struct lyxp_set_node item = set->val.nodes[i];
+
+            set->val.nodes[i] = set->val.nodes[set->used - 1 - i];
+            set->val.nodes[set->used - 1 - i] = item;
+        }
+    }
+    assert(!set_sort(set));
+]=])
+
+# The string of anydata had the whole document in it, and anydata without
+# content crashed.
+replace_range("            any = (struct lyd_node_any *)node;"
+              "                rc = cast_string_realloc(set->ctx, indent * 2 + strlen(line) + 1, str, used, size);" [=[
+            rc = lyd_any_value_str(node, LYD_XML, &buf);
+            LY_CHECK_ERR_RET(rc, free(buf), rc);
+
+            for (line = buf ? strtok_r(buf, "\n", &ptr) : NULL; line; line = strtok_r(NULL, "\n", &ptr)) {
+]=])
+replace_once([=[            } while ((line = strtok_r(NULL, "\n", &ptr)));]=] "            }")
+replace_once([=[
+    struct lyd_node_any *any;
+    LY_ERR rc;
+
+    if ((set->root_type == LYXP_NODE_ROOT_CONFIG)]=] [=[
+    LY_ERR rc;
+
+    if ((set->root_type == LYXP_NODE_ROOT_CONFIG)]=])
+
+# Summing stops at a node without a string value. Free the item first.
+replace_once([=[
+        rc = cast_node_set_to_string(&set_item, &str);
+        LY_CHECK_RET(rc);
+]=] [=[
+        rc = cast_node_set_to_string(&set_item, &str);
+        LY_CHECK_ERR_RET(rc, free(set_item.val.nodes), rc);
+]=])
+
+# The document root has no schema node.
+replace_once([=[
+                    sleaf = (struct lysc_node_leaf *)args[0]->val.scnodes[i].scnode;
+]=] [=[
+                    sleaf = (struct lysc_node_leaf *)args[0]->val.scnodes[i].scnode;
+                    if (!sleaf) {
+                        continue;
+                    }
+]=])
+
+# The warning about a missing schema node names its parent, which is an item
+# of the set. Adding nodes can move the set, so keep a copy of the item.
+replace_once("            const struct lyxp_set_scnode *scparent = NULL;"
+             "            const struct lyxp_set_scnode *scparent = NULL;
+            struct lyxp_set_scnode parent_item;")
+replace_once("                        scparent = &set->val.scnodes[i];"
+             "                        parent_item = set->val.scnodes[i];
+                        scparent = &parent_item;")
+
+# A set stores metadata in place of a node, but it has no children, and the
+# schema node that converts the other operand is that of its annotation.
+replace_once([=[
+            next = lyd_child_any(node);
+]=] [=[
+            next = (node_type == LYXP_NODE_META) ? NULL : lyd_child_any(node);
+]=])
+replace_once([=[
+        for (i = 0; i < set->used; ++i) {
+            if (moveto_mod && (set->val.nodes[i].type == LYXP_NODE_ELEM) &&
+]=] [=[
+        for (i = 0; i < set->used; ++i) {
+            if (set->val.nodes[i].type == LYXP_NODE_META) {
+                continue;
+            }
+            if (moveto_mod && (set->val.nodes[i].type == LYXP_NODE_ELEM) &&
+]=])
+replace_once([=[
+    siblings = set->val.nodes[0].node ? lyd_child_any(set->val.nodes[0].node) : set->tree;
+]=] [=[
+    if (set->val.nodes[0].type == LYXP_NODE_META) {
+        /* has no children, use the general search */
+        rc = LY_ENOT;
+        goto cleanup;
+    }
+    siblings = set->val.nodes[0].node ? lyd_child_any(set->val.nodes[0].node) : set->tree;
+]=])
+replace_once([=[
+/**
+ * @brief Set content canonization for comparisons.
+]=] [=[
+/* Whether the canonical form of a value is always its text. */
+static ly_bool
+cam_exact_text(const struct lysc_type *type)
+{
+    const char *id = LYSC_GET_TYPE_PLG(type->plugin_ref)->id;
+
+    return !strcmp(id, "ly2 string") || !strcmp(id, "ly2 boolean") || !strcmp(id, "ly2 enumeration");
+}
+
+/* The canonical form of a text as a value of the type. */
+static LY_ERR
+cam_canonize(const struct ly_ctx *ctx, const struct lysc_type *type, const struct lysc_node *schema, const char *str,
+        LY_VALUE_FORMAT format, void *prefix_data, char **canon)
+{
+    struct lyplg_type *type_plg = LYSC_GET_TYPE_PLG(type->plugin_ref);
+    struct lyd_value value = {0};
+    struct ly_err_item *err = NULL;
+    const char *text;
+    uint32_t *prev_lo, temp_lo = 0;
+    LY_ERR rc;
+
+    /* text that is not valid is no error */
+    prev_lo = ly_temp_log_options(&temp_lo);
+    rc = type_plg->store(ctx, type, str, strlen(str) * 8, 0, format, prefix_data, LYD_HINT_DATA, schema, &value, NULL,
+            &err);
+    ly_temp_log_options(prev_lo);
+    ly_err_free(err);
+    if (rc && (rc != LY_EINCOMPLETE)) {
+        return rc;
+    }
+
+    text = LYSC_GET_TYPE_PLG(value.realtype->plugin_ref)->print(ctx, &value, LY_VALUE_CANON, NULL, NULL, NULL);
+    *canon = text ? strdup(text) : NULL;
+    type_plg->free(ctx, &value);
+    LY_CHECK_ERR_RET(!*canon, LOGMEM(ctx), LY_EMEM);
+    return LY_SUCCESS;
+}
+
+/**
+ * @brief Set content canonization for comparisons.
+]=])
+replace_once([=[
+    const struct lysc_type *type = NULL;
+    const char *canon;
+    LY_ERR r;
+]=] [=[
+    const struct lysc_type *type = NULL;
+    const struct lyd_node *node = xp_node->node;
+    char *canon;
+    LY_ERR r;
+]=])
+# Some types of strings, such as IPv6 addresses, have a canonical form.
+replace_once([=[
+    if (!strncmp(type_plg->id, "ly2", 3) && ((type->basetype == LY_TYPE_STRING) || (type->basetype == LY_TYPE_BOOL) ||
+            (type->basetype == LY_TYPE_ENUM))) {
+]=] [=[
+    if (cam_exact_text(type)) {
+]=])
+replace_once([=[
+    struct lyplg_type *type_plg;
+
+    /* is there anything to canonize even? */
+]=] [=[
+
+    /* is there anything to canonize even? */
+]=])
+replace_once([=[
+    /* check for built-in types without required canonization */
+    type_plg = LYSC_GET_TYPE_PLG(type->plugin_ref);
+]=] [=[
+    /* check for built-in types without required canonization */
+]=])
+# The text of a union value is only canonical for the member that has the value.
+replace_once([=[
+            type = ((struct lyd_node_term *)xp_node->node)->value.realtype;
+        } else if (xp_node->type == LYXP_NODE_META) {
+            type = ((struct lyd_meta *)xp_node->node)->value.realtype;
+]=] [=[
+            type = cam_union_value(&((struct lyd_node_term *)xp_node->node)->value)->realtype;
+        } else if (xp_node->type == LYXP_NODE_META) {
+            type = cam_union_value(&((struct lyd_meta *)xp_node->node)->value)->realtype;
+            node = ((struct lyd_meta *)xp_node->node)->parent;
+]=])
+replace_once([=[
+    r = lyd_value_validate3(xp_node->node->schema, set->val.str, strlen(set->val.str), set->format, set->prefix_data,
+            LYD_HINT_DATA, NULL, 0, NULL, &canon);
+    if (r && (r != LY_EINCOMPLETE)) {
+]=] [=[
+    r = cam_canonize(LYD_CTX(node), type, node->schema, set->val.str, set->format, set->prefix_data, &canon);
+    LY_CHECK_RET(r == LY_EMEM, r);
+    if (r) {
+]=])
+replace_once([=[
+    set->val.str = strdup(canon);
+    lydict_remove(set->ctx, canon);
+    LY_CHECK_ERR_RET(!set->val.str, LOGMEM(set->ctx), LY_EMEM);
+
+    return LY_SUCCESS;
+]=] [=[
+    set->val.str = canon;
+
+    return LY_SUCCESS;
+]=])
+# Conversion changed the other operand for all the nodes that follow. Only text
+# in the expression needs it, the text of another node is compared as it is.
+replace_once([=[
+    struct lyxp_set tmp1 = {0};
+    LY_ERR rc = LY_SUCCESS;
+
+    assert(set1->type == LYXP_SET_NODE_SET);
+]=] [=[
+    struct lyxp_set tmp1 = {0}, tmp2 = {0};
+    LY_ERR rc = LY_SUCCESS;
+
+    assert(set1->type == LYXP_SET_NODE_SET);
+]=])
+replace_once([=[
+    /* canonize set2 */
+    LY_CHECK_GOTO(rc = set_comp_canonize(set2, &set1->val.nodes[idx1]), cleanup);
+]=] [=[
+    if (set2->type == LYXP_SET_NODE_SET) {
+        tmp1.format = LY_VALUE_CANON;
+        tmp1.prefix_data = NULL;
+    }
+
+    /* canonize a copy of set2 */
+    if ((set2->type == LYXP_SET_STRING) && (set2->format != LY_VALUE_CANON)) {
+        set_fill_set(&tmp2, set2);
+        LY_CHECK_ERR_GOTO(!tmp2.val.str, LOGMEM(set1->ctx); rc = LY_EMEM, cleanup);
+        LY_CHECK_GOTO(rc = set_comp_canonize(&tmp2, &set1->val.nodes[idx1]), cleanup);
+        set2 = &tmp2;
+    }
+]=])
+replace_once([=[
+cleanup:
+    lyxp_set_free_content(&tmp1);
+    return rc;
+]=] [=[
+cleanup:
+    lyxp_set_free_content(&tmp1);
+    lyxp_set_free_content(&tmp2);
+    return rc;
+]=])
+replace_once([=[
+    if (arg_count) {
+        rc = lyxp_set_cast(args[0], LYXP_SET_STRING);
+        LY_CHECK_RET(rc);
+        set_fill_set(set, args[0]);
+    } else {
+        rc = lyxp_set_cast(set, LYXP_SET_STRING);
+        LY_CHECK_RET(rc);
+    }
+]=] [=[
+    struct lyxp_set *arg = arg_count ? args[0] : set;
+
+    if (arg->type == LYXP_SET_NODE_SET) {
+        arg->format = LY_VALUE_CANON;
+        arg->prefix_data = NULL;
+    }
+    rc = lyxp_set_cast(arg, LYXP_SET_STRING);
+    LY_CHECK_RET(rc);
+    if (arg_count) {
+        set_fill_set(set, arg);
+    }
+]=])
+
+# Metadata replaced its element inside the set, which put the matches of a node
+# in the wrong place and left the hash table of the set with other nodes in it.
+# Collect the matches in a new set. Text nodes only change their type.
+replace_once([=[
+/**
+ * @brief Move context @p set to an attribute. Result is LYXP_SET_NODE_SET.
+]=] [=[
+static LY_ERR
+cam_set_meta(struct lyxp_set *set, const struct lys_module *mod, const char *ncname, uint32_t ncname_len)
+{
+    struct lyxp_set result;
+    struct lyd_meta *sub;
+    uint32_t i;
+
+    set_init(&result, set);
+    for (i = 0; i < set->used; ++i) {
+        if (set->val.nodes[i].type != LYXP_NODE_ELEM) {
+            continue;
+        }
+        LY_LIST_FOR(set->val.nodes[i].node->meta, sub) {
+            /* the first instance of a sorted list has metadata that is never printed */
+            if (!lyd_meta_is_internal(sub) && (!mod || (sub->annotation->module == mod)) &&
+                    (!ncname || !ly_strncmp(sub->name, ncname, ncname_len))) {
+                set_insert_node(&result, (struct lyd_node *)sub, set->val.nodes[i].pos, LYXP_NODE_META, result.used);
+            }
+        }
+    }
+    lyxp_set_free_content(set);
+    *set = result;
+
+    return LY_SUCCESS;
+}
+
+/**
+ * @brief Move context @p set to an attribute. Result is LYXP_SET_NODE_SET.
+]=])
+replace_range([=[
+    for (uint32_t i = 0; i < set->used; ) {
+        ly_bool replaced = 0;
+
+        /* only attributes of an elem (not dummy)]=]
+              [=[
+/**
+ * @brief Move context @p set1 to union with @p set2.]=] [=[
+
+    return cam_set_meta(set, mod, ncname, ncname_len);
+}
+]=])
+replace_range([=[
+    for (uint32_t i = 0; i < set->used; ) {
+        ly_bool replaced = 0;
+]=]
+              [=[
+/**
+ * @brief Move context @p set1 single item to the result of a comparison.]=] [=[
+
+    return cam_set_meta(set, mod, ncname, ncname_len);
+}
+]=])
+replace_once([=[
+{
+    struct lyd_meta *sub;
+
+    if (options & LYXP_SKIP_EXPR) {
+]=] [=[
+{
+    if (options & LYXP_SKIP_EXPR) {
+]=])
+replace_range([=[
+/**
+ * @brief Remove a node from a set. Removing last node changes
+]=]
+              [=[
+/**
+ * @brief Remove a node from a set by setting its type to LYXP_NODE_NONE.
+]=] "")
+replace_once([=[
+    struct lyd_meta *sub;
+    struct lyxp_set *set_all_desc = NULL;
+]=] [=[
+    struct lyxp_set *set_all_desc = NULL;
+]=])
+replace_once([=[
+                set->val.nodes[i].type = LYXP_NODE_TEXT;
+]=] [=[
+                set_remove_node_hash(set, set->val.nodes[i].node, LYXP_NODE_ELEM);
+                set->val.nodes[i].type = LYXP_NODE_TEXT;
+                set_insert_node_hash(set, set->val.nodes[i].node, LYXP_NODE_TEXT);
+]=])
+replace_once([=[
+    if (set->val.nodes[idx].type == LYXP_NODE_ELEM) {
+        set_remove_node_hash(set, set->val.nodes[idx].node, set->val.nodes[idx].type);
+    }
+]=] [=[
+    set_remove_node_hash(set, set->val.nodes[idx].node, set->val.nodes[idx].type);
+]=])
 file(WRITE "${xpath}" "${source}")
+
+# Implicit nodes were added, and their conditions resolved, for each module and
+# each top-level node separately. Add all of them first, because a condition can
+# depend on another top-level node.
+set(new "${directory}/tree_data_new.c")
+file(SHA256 "${new}" digest)
+if(NOT digest STREQUAL "0816c1481e7bd0a9f5f4ccdeea2d4cf898bf71607346afdc8eaf654e47d18a3b")
+    message(FATAL_ERROR "Review the libyang implicit node workaround for this version")
+endif()
+file(READ "${new}" source)
+# The value of a leaf-list entry becomes a predicate to find it.
+replace_once([=[
+                r = lyd_value_validate3(schema, value, LYPLG_BITS2BYTES(value_size_bits), format, NULL, LYD_HINT_DATA,
+                        NULL, 0, NULL, &canon);
+]=] [=[
+                LY_ARRAY_NEW_RET(schema->module->ctx, path[u].predicates, pred, LY_EMEM);
+                r = cam_compile_key(schema, value, LYPLG_BITS2BYTES(value_size_bits), format, NULL, 0, pred);
+]=])
+replace_once([=[
+                /* store the new predicate so that it is used when searching for this instance */
+                LY_ARRAY_NEW_RET(schema->module->ctx, path[u].predicates, pred, LY_EMEM);
+                pred->type = LY_PATH_PREDTYPE_LEAFLIST;
+                pred->value = canon;
+]=] [=[
+                /* store the new predicate so that it is used when searching for this instance */
+                pred->type = LY_PATH_PREDTYPE_LEAFLIST;
+]=])
+replace_once([=[
+    LY_ARRAY_COUNT_TYPE u, new_count;
+    const char *canon;
+    int create = 0;
+]=] [=[
+    LY_ARRAY_COUNT_TYPE u, new_count;
+    int create = 0;
+]=])
+# The type of a key can depend on the data, so create it from the text in the path.
+replace_once([=[
+        ret = lyd_create_term(predicates[u].key, NULL, value, strlen(value) * 8, 1, store_only, NULL, LY_VALUE_JSON,
+                NULL, LYD_HINT_DATA, NULL, &key);
+]=] [=[
+        if (predicates[u].typed) {
+            ret = cam_create_key(predicates[u].key, &predicates[u], store_only, &key);
+        } else {
+            ret = lyd_create_term(predicates[u].key, NULL, value, strlen(value) * 8, 1, store_only, NULL, LY_VALUE_JSON,
+                    NULL, LYD_HINT_DATA, NULL, &key);
+        }
+]=])
+replace_once([=[
+            /* create a leaf-list instance */
+            if (val) {
+]=] [=[
+            /* create a leaf-list instance */
+            if (val && p[path_idx].predicates[0].typed) {
+                LY_CHECK_GOTO(ret = cam_create_key(schema, &p[path_idx].predicates[0], store_only, &node), cleanup);
+            } else if (val) {
+]=])
+# A node found for a choice can be in a choice inside its case. The other defaults of
+# the outer case were left out.
+replace_once([=[
+            assert(node->schema->parent->nodetype == LYS_CASE);
+            LY_CHECK_RET(lyd_new_implicit(parent, first, node->schema->parent, NULL, node_when, node_types,
+]=] [=[
+            for (scase = node->schema->parent; scase->parent != snode; scase = scase->parent) {}
+            LY_CHECK_RET(lyd_new_implicit(parent, first, scase, NULL, node_when, node_types,
+]=])
+replace_once([=[
+        node = lys_getnext_data(NULL, *first, NULL, snode, NULL);
+        if (!node && ((struct lysc_node_choice *)snode)->dflt) {
+]=] [=[
+        node = NULL;
+        last = NULL;
+        do {
+            node = lys_getnext_data(node, *first, &last, snode, NULL);
+        } while (node && cam_is_gone(node));
+        if (!node && ((struct lysc_node_choice *)snode)->dflt) {
+]=])
+replace_once([=[
+    const struct lysc_node *snode, **choices, **snodes;
+    struct lyd_node *node = NULL;
+    struct lysc_value *dflts;
+]=] [=[
+    const struct lysc_node *snode, *scase, *last, **choices, **snodes;
+    struct lyd_node *node = NULL;
+    struct lysc_value *dflts;
+]=])
+replace_once([=[
+    const struct lys_module *mod;
+    struct lyd_node *d = NULL;
+    uint32_t i = 0;
+    LY_ERR rc = LY_SUCCESS;
+]=] [=[
+    const struct lys_module *mod;
+    struct lyd_node *root, *node;
+    struct ly_set node_when = {0};
+    struct ly_ht *getnext_ht = NULL;
+    uint32_t i = 0;
+    LY_ERR rc = LY_SUCCESS;
+]=])
+replace_once([=[
+        LY_CHECK_GOTO(rc = lyd_new_implicit_module(tree, mod, implicit_options, diff ? &d : NULL), cleanup);
+        if (d) {
+            /* merge into one diff */
+            lyd_insert_sibling(*diff, d, diff);
+
+            d = NULL;
+        }
+    }
+
+cleanup:
+]=] [=[
+        /* the hash table is for the top-level nodes of one module */
+        lyd_val_getnext_ht_free(getnext_ht);
+        getnext_ht = NULL;
+        LY_CHECK_GOTO(rc = lyd_val_getnext_ht_new(&getnext_ht), cleanup);
+        LY_CHECK_GOTO(rc = lyd_new_implicit(NULL, tree, NULL, mod, &node_when, NULL, NULL, implicit_options,
+                getnext_ht, diff), cleanup);
+    }
+
+    LY_LIST_FOR(*tree, root) {
+        LYD_TREE_DFS_BEGIN(root, node) {
+            if (node->schema && (node->schema->nodetype & LYD_NODE_INNER)) {
+                LY_CHECK_GOTO(rc = lyd_new_implicit(node, lyd_node_child_p(node), NULL, NULL, &node_when, NULL, NULL,
+                        implicit_options, getnext_ht, diff), cleanup);
+            }
+            LYD_TREE_DFS_END(root, node);
+        }
+    }
+
+    /* resolve when and remove any invalid defaults */
+    rc = lyd_validate_unres(tree, NULL, 0, &node_when, LYXP_IGNORE_WHEN, NULL, NULL, NULL, 0, diff);
+
+cleanup:
+    ly_set_erase(&node_when, NULL);
+    lyd_val_getnext_ht_free(getnext_ht);
+]=])
+file(WRITE "${new}" "${source}")
+
+# An instance-identifier does not refer to a hidden node. The condition of a list
+# has the same result for all entries, so none of them is left to be found.
+set(path "${directory}/path.c")
+file(SHA256 "${path}" digest)
+if(NOT digest STREQUAL "ae5557e5b6f8bcf18baea2c1625c5630c1cb5167161a7a8008db5dcf3149ded0")
+    message(FATAL_ERROR "Review the libyang data path workaround for this version")
+endif()
+file(READ "${path}" source)
+# The text of a key is needed to find out which value it is.
+replace_once("#include \"plugins_types.h\"\n" "#include \"plugins_internal.h\"\n#include \"plugins_types.h\"\n")
+replace_once([=[
+/**
+ * @brief Parse NameTest and get the corresponding schema node.
+]=] [=[
+static const struct lysc_type *
+cam_final_type(const struct lyd_value *value)
+{
+    /* a member can refer to a leaf that has a union type as well */
+    while (value->realtype->basetype == LY_TYPE_UNION) {
+        value = &value->subvalue->value;
+    }
+    return value->realtype;
+}
+
+/* Get the text that a value was read from. Only the names of modules are converted. */
+static LY_ERR
+cam_written_text(const struct ly_ctx *ctx, const struct lyd_value *value, const char **text)
+{
+    if (cam_type_names_modules(cam_final_type(value))) {
+        return lydict_insert(ctx, lyd_value_get_canonical(ctx, value), 0, text);
+    }
+    return lydict_insert(ctx, value->subvalue->original, LYPLG_BITS2BYTES(value->subvalue->orig_size_bits), text);
+}
+
+static void
+cam_free_typed(const struct ly_ctx *ctx, struct lyd_value *typed)
+{
+    if (typed) {
+        LYSC_GET_TYPE_PLG(typed->realtype->plugin_ref)->free(ctx, typed);
+        free(typed);
+    }
+}
+
+/* Store a value like that of a leaf. */
+static LY_ERR
+cam_store_text(const struct lysc_node *schema, const char *text, uint32_t len, LY_VALUE_FORMAT format, void *prefix_data,
+        struct lyd_value *value)
+{
+    const struct lysc_type *type = ((const struct lysc_node_leaf *)schema)->type;
+    struct ly_err_item *err = NULL;
+    LY_ERR rc;
+
+    rc = LYSC_GET_TYPE_PLG(type->plugin_ref)->store(schema->module->ctx, type, len ? text : "", len * 8, 0, format,
+            prefix_data, LYD_HINT_DATA, schema, value, NULL, &err);
+    ly_err_free(err);
+    return (rc == LY_EINCOMPLETE) ? LY_SUCCESS : rc;
+}
+
+/* Whether a path has a key that needs its type. */
+ly_bool
+cam_path_typed(const struct ly_path *path)
+{
+    LY_ARRAY_COUNT_TYPE u, v;
+
+    LY_ARRAY_FOR(path, u) {
+        LY_ARRAY_FOR(path[u].predicates, v) {
+            LY_CHECK_RET(path[u].predicates[v].typed ? 1 : 0, 1);
+        }
+    }
+    return 0;
+}
+
+/* Store the text of a key in a path. The canonical text is enough, unless the key is a
+ * union that can give it another type than the text, or a path with such a key. Keep the
+ * text and its prefixes, too, then. */
+LY_ERR
+cam_compile_key(const struct lysc_node *schema, const char *text, uint32_t len, LY_VALUE_FORMAT format, void *prefix_data,
+        ly_bool log, struct ly_path_predicate *key)
+{
+    const struct ly_ctx *ctx = schema->module->ctx;
+    const struct lysc_type *type = ((const struct lysc_node_leaf *)schema)->type;
+    struct lyd_value *typed, canonical;
+    const char *value = NULL;
+    ly_bool same;
+    LY_ERR r, rc;
+
+    rc = lyd_value_validate3(schema, text, len, format, prefix_data, LYD_HINT_DATA, NULL, log, NULL, &value);
+    LY_CHECK_RET(rc && (rc != LY_EINCOMPLETE), rc);
+    key->value = value;
+
+    typed = calloc(1, sizeof *typed);
+    LY_CHECK_ERR_GOTO(!typed, r = LY_EMEM, error);
+    r = cam_store_text(schema, text, len, format, prefix_data, typed);
+    LY_CHECK_ERR_GOTO(r, free(typed), error);
+    same = (typed->realtype->basetype == LY_TYPE_INST) ? !cam_path_typed(typed->target) :
+            (typed->realtype->basetype != LY_TYPE_UNION);
+    if (!same && (typed->realtype->basetype == LY_TYPE_UNION) && cam_keeps_type(type, typed) &&
+            !cam_store_text(schema, value, strlen(value), LY_VALUE_JSON, NULL, &canonical)) {
+        same = cam_keeps_type(type, &canonical) &&
+                (canonical.subvalue->value.realtype == typed->subvalue->value.realtype);
+        LYSC_GET_TYPE_PLG(canonical.realtype->plugin_ref)->free(ctx, &canonical);
+    }
+    if (same) {
+        cam_free_typed(ctx, typed);
+        return rc;
+    }
+    r = cam_written_text(ctx, typed, &value);
+    LY_CHECK_ERR_GOTO(r, cam_free_typed(ctx, typed), error);
+    lydict_remove(ctx, key->value);
+    key->value = value;
+    key->typed = typed;
+    return rc;
+
+error:
+    lydict_remove(ctx, key->value);
+    key->value = NULL;
+    return r;
+}
+
+/* Create a key or an entry of a leaf-list with the text and the prefixes of a path. */
+LY_ERR
+cam_create_key(const struct lysc_node *schema, const struct ly_path_predicate *key, ly_bool store_only,
+        struct lyd_node **node)
+{
+    const struct lyd_value_union *value = key->typed->subvalue;
+
+    if (key->typed->realtype->basetype != LY_TYPE_UNION) {
+        return lyd_create_term(schema, NULL, key->value, strlen(key->value) * 8, 1, store_only, NULL, LY_VALUE_JSON, NULL,
+                LYD_HINT_DATA, NULL, node);
+    }
+    return lyd_create_term(schema, NULL, value->original, value->orig_size_bits, 1, store_only, NULL, value->format,
+            value->prefix_data, value->hints, NULL, node);
+}
+
+/* Whether JSON data shows the type of a value, because it is not a string there. */
+static ly_bool
+cam_json_has_type(const struct lysc_type *type)
+{
+    switch (type->basetype) {
+    case LY_TYPE_BOOL:
+    case LY_TYPE_EMPTY:
+    case LY_TYPE_INT8:
+    case LY_TYPE_INT16:
+    case LY_TYPE_INT32:
+    case LY_TYPE_UINT8:
+    case LY_TYPE_UINT16:
+    case LY_TYPE_UINT32:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Print the text of a key in a path. Reading it has to find the same entry. XML data has
+ * the canonical text of the key, whatever this means. JSON data can show its type. */
+LY_ERR
+cam_print_key(const struct lysc_node *schema, const struct ly_path_predicate *key, LY_VALUE_FORMAT format,
+        void *prefix_data, const char **text)
+{
+    const struct ly_ctx *ctx = schema->module->ctx;
+    const char *str;
+    ly_bool dynamic = 0;
+
+    if (!key->typed) {
+        return lyplg_type_print_val(schema, key->value, format, prefix_data, text);
+    } else if ((format == LY_VALUE_CANON) || (format == LY_VALUE_LYB) ||
+            ((format == LY_VALUE_JSON) && cam_json_has_type(cam_final_type(key->typed)))) {
+        return lydict_dup(ctx, key->value, text);
+    }
+    str = LYSC_GET_TYPE_PLG(key->typed->realtype->plugin_ref)->print(ctx, key->typed, format, prefix_data, &dynamic, NULL);
+    LY_CHECK_RET(!str, LY_EMEM);
+    return dynamic ? lydict_insert_zc(ctx, (char *)str, text) : lydict_insert(ctx, str, 0, text);
+}
+
+/* Get one text for all paths that lead to an entry. It is the canonical text of the key,
+ * unless this means another value there. */
+static LY_ERR
+cam_entry_text(const struct lyd_value *typed, const struct lyd_node *key, const struct lyd_node *tree, const char **text)
+{
+    const struct ly_ctx *ctx = LYD_CTX(key);
+    const struct lyplg_type *plugin = LYSC_GET_TYPE_PLG(typed->realtype->plugin_ref);
+    const char *canonical = lyd_value_get_canonical(ctx, typed);
+    const struct lyd_value *entry = &((const struct lyd_node_term *)key)->value;
+    struct lyd_value value, read;
+    ly_bool same = 0;
+    LY_ERR rc = LY_SUCCESS;
+
+    LY_CHECK_RET(!canonical, LY_EMEM);
+    if (!cam_store_text(key->schema, canonical, strlen(canonical), LY_VALUE_JSON, NULL, &value)) {
+        rc = cam_read_at(&value, key, tree, &read, &same);
+        plugin->free(ctx, &value);
+        LY_CHECK_RET(rc);
+        if (same) {
+            same = !plugin->compare(ctx, &read, typed);
+            plugin->free(ctx, &read);
+        }
+    }
+    if (same) {
+        return lydict_insert(ctx, canonical, 0, text);
+    }
+    /* an entry from LYB data has no text */
+    same = (entry->realtype->basetype == LY_TYPE_UNION) && (entry->subvalue->format != LY_VALUE_LYB);
+    return cam_written_text(ctx, same ? entry : typed, text);
+}
+
+/* Give the keys in a path the types that they have in the node that it leads to. The
+ * path is @p changed if one of them gets another text. */
+LY_ERR
+cam_adopt_keys(struct ly_path *path, const struct lyd_node *node, const struct lyd_node *tree, ly_bool *changed)
+{
+    struct ly_path_predicate *pred;
+    const struct lysc_node *schema;
+    struct lyd_node *key;
+    struct lyd_value read;
+    const char *text;
+    LY_ARRAY_COUNT_TYPE u, v;
+    ly_bool same;
+
+    *changed = 0;
+    for (u = LY_ARRAY_COUNT(path); u && node; --u, node = node->parent) {
+        LY_ARRAY_FOR(path[u - 1].predicates, v) {
+            pred = &path[u - 1].predicates[v];
+            if (!pred->typed) {
+                continue;
+            }
+            schema = (pred->type == LY_PATH_PREDTYPE_LIST) ? pred->key : NULL;
+            key = (struct lyd_node *)node;
+            if (schema && lyd_find_sibling_schema(lyd_child(node), schema, &key)) {
+                continue;
+            }
+            LY_CHECK_RET(cam_read_at(pred->typed, key, tree, &read, &same));
+            if (!same) {
+                continue;
+            }
+            LYSC_GET_TYPE_PLG(pred->typed->realtype->plugin_ref)->free(LYD_CTX(node), pred->typed);
+            *pred->typed = read;
+            LY_CHECK_RET(cam_entry_text(pred->typed, key, tree, &text));
+            *changed |= (text != pred->value);
+            lydict_remove(LYD_CTX(node), pred->value);
+            pred->value = text;
+        }
+    }
+    return LY_SUCCESS;
+}
+
+/**
+ * @brief Parse NameTest and get the corresponding schema node.
+]=])
+replace_once("                r = lyd_value_validate3(key, val, val_len, format, prefix_data, LYD_HINT_DATA, NULL, 1, NULL, &p->value);"
+             "                r = cam_compile_key(key, val, val_len, format, prefix_data, 1, p);")
+replace_once("        r = lyd_value_validate3(ctx_node, val, val_len, format, prefix_data, LYD_HINT_DATA, NULL, 1, NULL, &p->value);"
+             "        r = cam_compile_key(ctx_node, val, val_len, format, prefix_data, 1, p);")
+replace_once([=[
+            (*dup)[u].key = pred[u].key;
+            lydict_dup(ctx, pred[u].value, &(*dup)[u].value);
+            break;
+]=] [=[
+            (*dup)[u].key = pred[u].key;
+            lydict_dup(ctx, pred[u].value, &(*dup)[u].value);
+            if (pred[u].typed) {
+                (*dup)[u].typed = malloc(sizeof *(*dup)[u].typed);
+                LY_CHECK_RET(!(*dup)[u].typed, LY_EMEM);
+                rc = LYSC_GET_TYPE_PLG(pred[u].typed->realtype->plugin_ref)->duplicate(ctx, pred[u].typed, (*dup)[u].typed);
+                LY_CHECK_ERR_RET(rc, free((*dup)[u].typed); (*dup)[u].typed = NULL, rc);
+            }
+            break;
+]=])
+replace_once([=[
+ly_path_dup_predicates(const struct ly_ctx *ctx, const struct ly_path_predicate *pred, struct ly_path_predicate **dup)
+{
+    LY_ARRAY_COUNT_TYPE u;
+]=] [=[
+ly_path_dup_predicates(const struct ly_ctx *ctx, const struct ly_path_predicate *pred, struct ly_path_predicate **dup)
+{
+    LY_ARRAY_COUNT_TYPE u;
+    LY_ERR rc;
+]=])
+replace_once([=[
+            lydict_remove(ctx, predicates[u].value);
+]=] [=[
+            lydict_remove(ctx, predicates[u].value);
+            cam_free_typed(ctx, predicates[u].typed);
+]=])
+replace_once([=[
+                LY_CHECK_RET(lyd_create_term(path[u].node, prev_node, path[u].predicates[0].value,
+                        strlen(path[u].predicates[0].value) * 8, 1, 1, NULL, LY_VALUE_CANON, NULL, LYD_HINT_DATA,
+                        NULL, &target));
+                lyd_find_sibling_first(ctx_node, target, &node);
+                lyd_free_tree(target);
+]=] [=[
+                if (path[u].predicates[0].typed) {
+                    LY_CHECK_RET(cam_create_key(path[u].node, &path[u].predicates[0], 1, &target));
+                } else {
+                    LY_CHECK_RET(lyd_create_term(path[u].node, prev_node, path[u].predicates[0].value,
+                            strlen(path[u].predicates[0].value) * 8, 1, 1, NULL, LY_VALUE_CANON, NULL, LYD_HINT_DATA,
+                            NULL, &target));
+                }
+                rc = cam_find_sibling(ctx_node, target, &node);
+                lyd_free_tree(target);
+                LY_CHECK_RET(rc == LY_EMEM, rc);
+]=])
+replace_once([=[
+                LY_CHECK_RET(lyd_create_list(path[u].node, path[u].predicates, vars, 1, &target));
+                lyd_find_sibling_first(ctx_node, target, &node);
+                lyd_free_tree(target);
+                break;
+            }
+        } else {
+]=] [=[
+                LY_CHECK_RET(lyd_create_list(path[u].node, path[u].predicates, vars, 1, &target));
+                rc = cam_find_sibling(ctx_node, target, &node);
+                lyd_free_tree(target);
+                LY_CHECK_RET(rc == LY_EMEM, rc);
+                break;
+            }
+        } else {
+]=])
+replace_once([=[
+    struct lyd_node *prev_node = NULL, *elem, *node = NULL, *target;
+    uint64_t pos;
+
+    assert(path && (ctx_node || tree));
+]=] [=[
+    struct lyd_node *prev_node = NULL, *elem, *node = NULL, *target;
+    uint64_t pos;
+    LY_ERR rc;
+
+    assert(path && (ctx_node || tree));
+]=])
+replace_once([=[
+        if (!node) {
+            /* no matching nodes */
+            break;
+        }
+]=] [=[
+        if (node && (node->flags & CAM_HIDDEN)) {
+            node = NULL;
+        }
+        if (!node) {
+            /* no matching nodes */
+            break;
+        }
+]=])
+file(WRITE "${path}" "${source}")
+
+set(paths "${directory}/path.h")
+file(SHA256 "${paths}" digest)
+if(NOT digest STREQUAL "10fee41dbda59e01d0572724487e7692a91dc21d18c217889e49ab9d797efdea")
+    message(FATAL_ERROR "Review the libyang data path workaround for this version")
+endif()
+file(READ "${paths}" source)
+replace_once([=[
+                char *variable;             /**< XPath variable used instead of the value */
+            };
+        };
+    };
+};
+]=] [=[
+                char *variable;             /**< XPath variable used instead of the value */
+            };
+        };
+    };
+    struct lyd_value *typed;                /**< the key with the text and prefixes of the path, if the
+                                                 canonical text can have another type */
+};
+]=])
+file(WRITE "${paths}" "${source}")
+
+# A path is printed with the names that its keys have in the data.
+foreach(plugin instanceid:ce4d0fae44a1522521230a9c25cc0fcf9297fe16322657a854e1ae2996a138b9
+        node_instanceid:1879f73918864523be8f2ccbe836292f7e3d75a9ebc2f1c9588dc581a0f61595)
+    string(REPLACE ":" ";" plugin "${plugin}")
+    list(GET plugin 0 name)
+    list(GET plugin 1 expected)
+    set(instance "${directory}/plugins_types/${name}.c")
+    file(SHA256 "${instance}" digest)
+    if(NOT digest STREQUAL expected)
+        message(FATAL_ERROR "Review the libyang ${name} workaround for this version")
+    endif()
+    file(READ "${instance}" source)
+    replace_once("lyplg_type_print_val(pred->key, pred->value, format" "cam_print_key(pred->key, pred, format")
+    replace_once("lyplg_type_print_val(path[u].node, pred->value, format" "cam_print_key(path[u].node, pred, format")
+    if(name STREQUAL "instanceid")
+        replace_once("#include \"path.h\"\n" "#include \"path.h\"\n#include \"xpath.h\"\n")
+        replace_once([=[
+        const struct lyd_node *ctx_node, const struct lyd_node *UNUSED(tree), struct lyd_value *storage,
+        struct ly_err_item **err)
+{
+    LY_ERR ret = LY_SUCCESS;
+    struct lysc_type_instanceid *type_inst = (struct lysc_type_instanceid *)storage->realtype;
+    const char *value;
+    char *path;
+]=] [=[
+        const struct lyd_node *ctx_node, const struct lyd_node *tree, struct lyd_value *storage,
+        struct ly_err_item **err)
+{
+    LY_ERR ret = LY_SUCCESS;
+    struct lysc_type_instanceid *type_inst = (struct lysc_type_instanceid *)storage->realtype;
+    struct lyd_node *target;
+    const char *value;
+    char *path;
+    ly_bool changed;
+]=])
+        replace_once("instanceid_path2str(path, LY_VALUE_JSON, NULL, &canon)" "instanceid_path2str(path, LY_VALUE_CANON, NULL, &canon)")
+        replace_once("(format == LY_VALUE_CANON) || (format == LY_VALUE_JSON) || (format == LY_VALUE_LYB)"
+                     "(format == LY_VALUE_CANON) || (format == LY_VALUE_LYB) ||
+            ((format == LY_VALUE_JSON) && !cam_path_typed(value->target))")
+        # The names in a path do not depend on the module of the leaf in JSON.
+        replace_once("instanceid_path2str(value->target, format, prefix_data, &ret)"
+                     "instanceid_path2str(value->target, format, (format == LY_VALUE_JSON) ? NULL : prefix_data, &ret)")
+        replace_once("ly_path_eval(storage->target, ctx_node, NULL, NULL)" "ly_path_eval(storage->target, ctx_node, NULL, &target)")
+        replace_once([=[
+        return ly_err_new(err, ret, LYVE_DATA, path, strdup("instance-required"), LY_ERRMSG_NOINST, value);
+    }
+
+    return LY_SUCCESS;
+]=] [=[
+        return ly_err_new(err, ret, LYVE_DATA, path, strdup("instance-required"), LY_ERRMSG_NOINST, value);
+    }
+
+    ret = cam_adopt_keys(storage->target, target, tree, &changed);
+    if (!ret && changed) {
+        LY_CHECK_RET(instanceid_path2str(storage->target, LY_VALUE_CANON, NULL, &path));
+        lydict_remove(ctx, storage->_canonical);
+        storage->_canonical = NULL;
+        ret = lydict_insert_zc(ctx, path, &storage->_canonical);
+    }
+    return ret;
+]=])
+    endif()
+    file(WRITE "${instance}" "${source}")
+endforeach()
+
+# The check of the schema has to see the same nodes, or it warns about them.
+set(compile "${directory}/schema_compile.c")
+file(SHA256 "${compile}" digest)
+if(NOT digest STREQUAL "ed85de36bae3e47999ed187d5d81462f77e784b7a49656b24b7971c4bc8875f2")
+    message(FATAL_ERROR "Review the libyang condition check workaround for this version")
+endif()
+file(READ "${compile}" source)
+replace_once([=[
+                        when->context, when->context, &tmp_set, LYXP_SCNODE_SCHEMA);
+]=] [=[
+                        when->context, when->context, &tmp_set, LYXP_SCNODE_SCHEMA |
+                        ((node->flags & LYS_CONFIG_R) ? LYXP_ACCESS_TREE_ALL : 0));
+]=])
+replace_once([=[
+    opts = LYXP_SCNODE_SCHEMA | ((node->flags & LYS_IS_OUTPUT) ? LYXP_SCNODE_OUTPUT : 0);
+
+    /* check "when" */
+]=] [=[
+    opts = LYXP_SCNODE_SCHEMA | ((node->flags & LYS_IS_OUTPUT) ? LYXP_SCNODE_OUTPUT : 0) |
+            ((node->flags & LYS_CONFIG_R) ? LYXP_ACCESS_TREE_ALL : 0);
+
+    /* check "when" */
+]=])
+file(WRITE "${compile}" "${source}")
+
+# A leafref has the values of its target (RFC 7950 section 9.9), also of a union.
+# There a value can get another type than the first one that accepts it, so look for
+# each text that it can have. A leafref followed by "deref" has access to the same
+# nodes as the rest of the expression.
+set(plugins "${directory}/plugins_types.c")
+file(SHA256 "${plugins}" digest)
+if(NOT digest STREQUAL "7e0c6bea996c9e5f1533b4f49496a134828ba1e34f5c5596a895ef01678a3708")
+    message(FATAL_ERROR "Review the libyang leafref resolution workaround for this version")
+endif()
+file(READ "${plugins}" source)
+replace_range([=[
+LIBYANG_API_DEF LY_ERR
+lyplg_type_resolve_leafref(const struct lysc_type_leafref *lref,]=]
+              [=[
+LIBYANG_API_DEF uint64_t
+lyplg_type_get_highest_set_bit_pos(]=] [=[
+static LY_ERR
+cam_add_text(const struct ly_ctx *ctx, const struct lyd_value *value, struct ly_set *texts)
+{
+    const char *text = lyd_value_get_canonical(ctx, value);
+    LY_ERR rc;
+
+    LY_CHECK_RET(!text, LY_EMEM);
+    LY_CHECK_RET(lydict_insert(ctx, text, 0, &text));
+    rc = ly_set_contains(texts, (void *)text, NULL) ? LY_EEXIST : ly_set_add(texts, text, 1, NULL);
+    if (rc) {
+        lydict_remove(ctx, text);
+    }
+    return (rc == LY_EEXIST) ? LY_SUCCESS : rc;
+}
+
+/* Add the texts that a value has as each of the types of its union, or as a path to an
+ * entry in the @p tree. They are in the dictionary. */
+LY_ERR
+cam_add_readings(const struct ly_ctx *ctx, const struct lyd_value *value, const struct lyd_node *tree, struct ly_set *texts)
+{
+    const struct lysc_type_union *type_u = (const struct lysc_type_union *)value->realtype;
+    const struct lyplg_type *plugin = LYSC_GET_TYPE_PLG(value->realtype->plugin_ref);
+    struct lyd_value member;
+    struct ly_err_item *err = NULL;
+    uint32_t i, round, *prev_lo, temp_lo = 0;
+    LY_ERR rc;
+
+    if ((type_u->basetype == LY_TYPE_INST) && tree && cam_path_typed(value->target)) {
+        LY_CHECK_RET(plugin->duplicate(ctx, value, &member));
+        prev_lo = ly_temp_log_options(&temp_lo);
+        rc = plugin->validate_tree(ctx, member.realtype, tree, tree, &member, &err);
+        ly_temp_log_options(prev_lo);
+        ly_err_free(err);
+        rc = rc ? rc : cam_add_text(ctx, &member, texts);
+        plugin->free(ctx, &member);
+        LY_CHECK_RET(rc == LY_EMEM, rc);
+    }
+    if (type_u->basetype != LY_TYPE_UNION) {
+        return cam_add_text(ctx, value, texts);
+    }
+
+    for (round = 0; round <= LY_ARRAY_COUNT(type_u->types); ++round) {
+        if (!cam_union_try(type_u, value->subvalue, round, &i)) {
+            continue;
+        }
+        rc = cam_union_member(ctx, type_u, i, value->subvalue, &member);
+        LY_CHECK_RET(rc == LY_EMEM, rc);
+        if (!rc) {
+            rc = cam_add_readings(ctx, &member, tree, texts);
+            LYSC_GET_TYPE_PLG(member.realtype->plugin_ref)->free(ctx, &member);
+            LY_CHECK_RET(rc);
+        }
+    }
+    return LY_SUCCESS;
+}
+
+/* Get what the value of a union would be in the leaf @p target, if that is the @p same
+ * value as the one there. A chain of leafrefs ends, also through unions. */
+LY_ERR
+cam_read_at(const struct lyd_value *value, const struct lyd_node *target, const struct lyd_node *tree,
+        struct lyd_value *read, ly_bool *same)
+{
+    const struct ly_ctx *ctx = LYD_CTX(target);
+    const struct lysc_type *type = ((const struct lysc_node_leaf *)target->schema)->type;
+    const struct lyd_value *other = &((const struct lyd_node_term *)target)->value;
+    struct ly_err_item *err = NULL;
+    uint32_t *prev_lo, temp_lo = 0;
+    LY_ERR rc;
+
+    *same = 0;
+    LY_CHECK_RET(LYSC_GET_TYPE_PLG(value->realtype->plugin_ref)->duplicate(ctx, value, read));
+    if (value->realtype == other->realtype) {
+        prev_lo = ly_temp_log_options(&temp_lo);
+        rc = LYSC_GET_TYPE_PLG(type->plugin_ref)->validate_tree ?
+                LYSC_GET_TYPE_PLG(type->plugin_ref)->validate_tree(ctx, type, target, tree, read, &err) : LY_SUCCESS;
+        ly_temp_log_options(prev_lo);
+        ly_err_free(err);
+        if (rc) {
+            LYSC_GET_TYPE_PLG(read->realtype->plugin_ref)->free(ctx, read);
+            return (rc == LY_EMEM) ? rc : LY_SUCCESS;
+        }
+    }
+    *same = !strcmp(lyd_value_get_canonical(ctx, read), lyd_value_get_canonical(ctx, other));
+    if (!*same) {
+        LYSC_GET_TYPE_PLG(read->realtype->plugin_ref)->free(ctx, read);
+    }
+    return LY_SUCCESS;
+}
+
+LIBYANG_API_DEF LY_ERR
+lyplg_type_resolve_leafref(const struct lysc_type_leafref *lref, const struct lyd_node *node, struct lyd_value *value,
+        const struct lyd_node *tree, struct ly_set **targets, char **errmsg)
+{
+    return cam_resolve_leafref(lref, node, value, tree, targets, errmsg, NULL, LYXP_IGNORE_WHEN, 0);
+}
+
+/* Find the targets with the value of a leafref. A value in a union has the type that
+ * it would have in the target. If @p adopt is set, it gets this type. */
+LY_ERR
+cam_resolve_leafref(const struct lysc_type_leafref *lref, const struct lyd_node *node, struct lyd_value *value,
+        const struct lyd_node *tree, struct ly_set **targets, char **errmsg, const struct lyxp_set *caller,
+        uint32_t options, ly_bool adopt)
+{
+    LY_ERR rc = LY_SUCCESS, r;
+    const struct ly_ctx *ctx;
+    struct lyxp_expr *path = NULL;
+    const struct ly_err_item *e;
+    struct lyxp_set set = {0};
+    struct ly_set texts = {0};
+    struct lyd_value read;
+    struct lyd_node *target;
+    const char *text;
+    uint32_t i, t;
+    int len;
+    ly_bool same, found = 0;
+
+    LY_CHECK_ARG_RET(NULL, lref, node, value, errmsg, LY_EINVAL);
+    ctx = LYD_CTX(node);
+    *errmsg = NULL;
+    if (targets) {
+        *targets = NULL;
+    }
+
+    if (cam_can_change(value->realtype)) {
+        LY_CHECK_GOTO(rc = cam_add_readings(ctx, value, tree, &texts), cleanup);
+    }
+    for (t = 0; !t || (t < texts.count); ++t) {
+        text = texts.count ? texts.objs[t] : lyd_value_get_canonical(ctx, value);
+        lyxp_expr_free(path);
+        path = NULL;
+        lyxp_set_free_content(&set);
+        memset(&set, 0, sizeof set);
+
+        if (!strchr(text, '\"') || !strchr(text, '\'')) {
+            /* get the path with the value */
+            r = lyplg_type_resolve_leafref_get_target_path(lref->path, node->schema, LY_VALUE_SCHEMA_RESOLVED,
+                    lref->prefixes, text, &path);
+            LY_CHECK_GOTO(r == LY_ENOT, cleanup);
+            LY_CHECK_ERR_GOTO(r, rc = r, cleanup);
+        } /* else value with both ' and ", XPath does not support that */
+
+        /* The value has the names of modules, not the prefixes of the schema, so do not convert it. */
+        rc = cam_xpath_eval(ctx, path ? path : lref->path, node->schema->module, LY_VALUE_SCHEMA_RESOLVED, lref->prefixes,
+                node, node, tree, NULL, &set, options | CAM_NODE_TEXT, NULL, caller);
+        if (rc) {
+            e = ly_err_last(ctx);
+            if (e && (e->err == rc) && e->msg) {
+                len = asprintf(errmsg, "Invalid leafref value \"%s\" - XPath evaluation error (%s).", text, e->msg);
+            } else {
+                len = asprintf(errmsg, "Invalid leafref value \"%s\" - XPath evaluation error.", text);
+            }
+            LY_CHECK_ERR_GOTO(len == -1, *errmsg = NULL; rc = LY_EMEM, cleanup);
+            goto cleanup;
+        }
+
+        for (i = 0; i < set.used; ++i) {
+            if (set.val.nodes[i].type != LYXP_NODE_ELEM) {
+                continue;
+            }
+            target = set.val.nodes[i].node;
+            if (strcmp(lyd_get_value(target), text)) {
+                continue;
+            }
+            if (texts.count && target->schema) {
+                LY_CHECK_GOTO(rc = cam_read_at(value, target, tree, &read, &same), cleanup);
+                if (!same) {
+                    continue;
+                }
+                if (adopt && !found) {
+                    LYSC_GET_TYPE_PLG(value->realtype->plugin_ref)->free(ctx, value);
+                    *value = read;
+                } else {
+                    LYSC_GET_TYPE_PLG(read.realtype->plugin_ref)->free(ctx, &read);
+                }
+            }
+            found = 1;
+            if (!targets) {
+                goto cleanup;
+            } else if (!*targets) {
+                LY_CHECK_GOTO(rc = ly_set_new(targets), cleanup);
+            }
+            LY_CHECK_GOTO(rc = ly_set_add(*targets, target, 0, NULL), cleanup);
+        }
+    }
+
+    if (!found) {
+        rc = LY_ENOTFOUND;
+        if (asprintf(errmsg, LY_ERRMSG_NOLREF_VAL, lyd_value_get_canonical(ctx, value), lref->path->expr) == -1) {
+            *errmsg = NULL;
+            rc = LY_EMEM;
+        }
+    }
+
+cleanup:
+    for (t = 0; t < texts.count; ++t) {
+        lydict_remove(ctx, texts.objs[t]);
+    }
+    ly_set_erase(&texts, NULL);
+    lyxp_expr_free(path);
+    lyxp_set_free_content(&set);
+    return rc;
+}
+
+]=])
+file(WRITE "${plugins}" "${source}")
+
+# The compiler resolves the target of a leafref only for schema nodes. An
+# annotation keeps a type without a target, and storing a value crashed.
+set(leafref "${directory}/plugins_types/leafref.c")
+file(SHA256 "${leafref}" digest)
+if(NOT digest STREQUAL "16418aac4544f81dbc9ac129c1c348956b91f83b429d6a0c4afba6826265ddd5")
+    message(FATAL_ERROR "Review the libyang leafref annotation workaround for this version")
+endif()
+file(READ "${leafref}" source)
+replace_once([=[
+    assert(type_lr->realtype);
+]=] [=[
+    if (!type_lr->realtype) {
+        if (options & LYPLG_TYPE_STORE_DYNAMIC) {
+            free((void *)value);
+        }
+        return ly_err_new(err, LY_EVALID, LYVE_DATA, NULL, NULL, "An annotation with a leafref type is not supported.");
+    }
+]=])
+replace_once([=[
+#include "tree_data_internal.h" /* lyd_link_leafref_node */
+]=] [=[
+#include "tree_data_internal.h" /* lyd_link_leafref_node */
+#include "xpath.h"
+]=])
+replace_once([=[
+    rc = lyplg_type_resolve_leafref(type_lr, ctx_node, storage, tree,
+            (ly_ctx_get_options(ctx) & LY_CTX_LEAFREF_LINKING) ? &targets : NULL, &errmsg);
+]=] [=[
+    link = type_lr->require_instance && (ly_ctx_get_options(ctx) & LY_CTX_LEAFREF_LINKING);
+    rc = cam_resolve_leafref(type_lr, ctx_node, storage, tree, link ? &targets : NULL, &errmsg, NULL, LYXP_IGNORE_WHEN, 1);
+    if (rc && !type_lr->require_instance) {
+        /* without a target nothing decides about the type */
+        free(errmsg);
+        rc = (rc == LY_EMEM) ? rc : cam_union_reset(ctx, storage);
+        goto cleanup;
+    }
+]=])
+# The value of a target can have another type than the first one that accepts the text.
+replace_once([=[
+    if (!type_lr->require_instance) {
+        /* redundant to resolve */
+        return LY_SUCCESS;
+    }
+
+    link = ]=] [=[
+    if (!type_lr->require_instance && !cam_can_change(type)) {
+        /* redundant to resolve */
+        return LY_SUCCESS;
+    }
+
+    link = ]=])
+replace_once([=[
+    char *errmsg = NULL, *path;
+    struct ly_set *targets = NULL;
+    uint32_t i;
+]=] [=[
+    char *errmsg = NULL, *path;
+    struct ly_set *targets = NULL;
+    uint32_t i;
+    ly_bool link;
+]=])
+replace_once([=[
+    if (ly_ctx_get_options(ctx) & LY_CTX_LEAFREF_LINKING) {
+        for (i = 0; i < targets->count; ++i) {
+]=] [=[
+    if (link) {
+        for (i = 0; i < targets->count; ++i) {
+]=])
+file(WRITE "${leafref}" "${source}")
+
+# A union reports every failed leafref as a missing target.
+set(union "${directory}/plugins_types/union.c")
+file(SHA256 "${union}" digest)
+if(NOT digest STREQUAL "f425777693f79db5fcfdc588150f5f209a8b32a480238e46cff36ae1605b9535")
+    message(FATAL_ERROR "Review the libyang union annotation workaround for this version")
+endif()
+file(READ "${union}" source)
+replace_once([=[
+#include "plugins_internal.h" /* LY_TYPE_*_STR */
+]=] [=[
+#include "plugins_internal.h" /* LY_TYPE_*_STR */
+#include "xpath.h"
+]=])
+# Some types, such as date-and-time, read the text up to a zero at its end.
+replace_once("*original = calloc(1, LYPLG_BITS2BYTES(value_size_bits));"
+             "*original = calloc(1, LYPLG_BITS2BYTES(value_size_bits) + 1);")
+replace_once("dup_val->original = calloc(1, LYPLG_BITS2BYTES(orig_val->orig_size_bits));"
+             "dup_val->original = calloc(1, LYPLG_BITS2BYTES(orig_val->orig_size_bits) + 1);")
+replace_once("    if (!err || (type->basetype != LY_TYPE_LEAFREF)) {"
+             "    if (!err || (type->basetype != LY_TYPE_LEAFREF) || !((const struct lysc_type_leafref *)type)->realtype) {")
+replace_once([=[
+/**
+ * @brief Find the first valid type for a union value.
+]=] [=[
+/* The member that LYB data names, which has accepted the original text. */
+static uint32_t
+cam_union_first(const struct lyd_value_union *value)
+{
+    uint32_t index = 0;
+
+    if (value->format == LY_VALUE_LYB) {
+        lyb_parse_union(value->original, 0, &index, NULL, NULL);
+    }
+    return index;
+}
+
+/* Get the member that validation tries in the @p round, from 0 up to the number of
+ * members. It starts with the one that LYB data names. The members before that one
+ * have rejected the original text, but can accept it if other nodes exist now. */
+ly_bool
+cam_union_try(const struct lysc_type_union *type, const struct lyd_value_union *value, uint32_t round, uint32_t *index)
+{
+    uint32_t first = cam_union_first(value);
+
+    *index = round ? round - 1 : first;
+    return !round || (*index > first) || ((*index < first) && cam_needs_instance(type->types[*index]));
+}
+
+/* Store the value of a union as one of its members. */
+LY_ERR
+cam_union_member(const struct ly_ctx *ctx, const struct lysc_type_union *type, uint32_t index,
+        const struct lyd_value_union *value, struct lyd_value *member)
+{
+    struct lyd_value_union copy = *value;
+    struct ly_err_item *err = NULL;
+    uint32_t *prev_lo, temp_lo = 0;
+    LY_ERR rc;
+
+    memset(&copy.value, 0, sizeof copy.value);
+    prev_lo = ly_temp_log_options(&temp_lo);
+    rc = union_store_type(ctx, (struct lysc_type_union *)type, index, &copy, 0, 0, NULL, NULL, NULL, &err);
+    ly_temp_log_options(prev_lo);
+    ly_err_free(err);
+    *member = copy.value;
+    return (rc == LY_EINCOMPLETE) ? LY_SUCCESS : rc;
+}
+
+/* Give the value of a union the first type that accepts its text. */
+LY_ERR
+cam_union_reset(const struct ly_ctx *ctx, struct lyd_value *value)
+{
+    const struct lysc_type_union *type_u = (const struct lysc_type_union *)value->realtype;
+    struct lyd_value member;
+    uint32_t i, round;
+    LY_ERR rc;
+
+    for (round = 0; round <= LY_ARRAY_COUNT(type_u->types); ++round) {
+        if (!cam_union_try(type_u, value->subvalue, round, &i)) {
+            continue;
+        }
+        rc = cam_union_member(ctx, type_u, i, value->subvalue, &member);
+        LY_CHECK_RET(rc == LY_EMEM, rc);
+        if (!rc) {
+            LYSC_GET_TYPE_PLG(value->subvalue->value.realtype->plugin_ref)->free(ctx, &value->subvalue->value);
+            value->subvalue->value = member;
+            lydict_remove(ctx, value->_canonical);
+            value->_canonical = NULL;
+            return lydict_insert(ctx, lyd_value_get_canonical(ctx, &value->subvalue->value), 0, &value->_canonical);
+        }
+    }
+    return LY_SUCCESS;
+}
+
+/**
+ * @brief Find the first valid type for a union value.
+]=])
+# Trying all members with the text of the stored value turned the string "01" from
+# LYB data into a number.
+replace_once("    for (u = 0; u < LY_ARRAY_COUNT(type_u->types); ++u) {
+        ret = union_store_type("
+             "    for (round = 0; round <= LY_ARRAY_COUNT(type_u->types); ++round) {
+        if (!cam_union_try(type_u, subvalue, round, &index)) {
+            continue;
+        }
+        u = index;
+        ret = union_store_type(")
+replace_once("    if (u == LY_ARRAY_COUNT(type_u->types)) {" "    if (round > LY_ARRAY_COUNT(type_u->types)) {")
+replace_once([=[
+    struct ly_err_item **errs = NULL, *e;
+    uint32_t *prev_lo, temp_lo = 0;
+]=] [=[
+    struct ly_err_item **errs = NULL, *e;
+    uint32_t *prev_lo, temp_lo = 0, round, index;
+]=])
+# The canonical text of a value can be another text for the types that follow.
+replace_once([=[
+                &subvalue->format, &subvalue->prefix_data);
+        LY_CHECK_GOTO(ret, cleanup);
+
+        /* use the first usable and valid subtype to store the value */
+]=] [=[
+                &subvalue->format, &subvalue->prefix_data);
+        LY_CHECK_GOTO(ret, cleanup);
+        subvalue->format = (subvalue->format == LY_VALUE_CANON) ? LY_VALUE_JSON : subvalue->format;
+
+        /* use the first usable and valid subtype to store the value */
+]=])
+# LYB data names the type, and so does the hash of a list entry, which is made of the
+# LYB form of its keys. The pinned engine stored the value again to get the number,
+# which gave a validated value its first type back.
+replace_once([=[
+/**
+ * @brief Create LYB data for printing.
+]=] [=[
+/* The number of the type that the value has. */
+static uint32_t
+cam_union_index(const struct lysc_type_union *type_u, const struct lyd_value_union *value)
+{
+    const struct lysc_type *type;
+    uint32_t i = cam_union_first(value), first = i;
+
+    do {
+        type = type_u->types[i];
+        if (type->basetype == LY_TYPE_LEAFREF) {
+            type = ((const struct lysc_type_leafref *)type)->realtype;
+        }
+        if (type == value->value.realtype) {
+            return i;
+        }
+        i = (i + 1) % LY_ARRAY_COUNT(type_u->types);
+    } while (i != first);
+    return first;
+}
+
+/**
+ * @brief Create LYB data for printing.
+]=])
+replace_once([=[
+    LY_ERR r;
+    struct ly_err_item *err;
+    uint64_t pval_size_bits;
+    uint32_t num = 0, type_idx = 0;
+    ly_bool dynamic;
+    void *pval;
+]=] [=[
+    uint64_t pval_size_bits;
+    uint32_t num = 0;
+    ly_bool dynamic = 0;
+    void *pval;
+]=])
+replace_range([=[
+    /* learn the type index, must succeed because have been called before */
+]=]
+              [=[
+    /* print subvalue in LYB format */
+]=] "")
+replace_once("lyb_union_print(const struct ly_ctx *ctx, struct" "lyb_union_print(const struct ly_ctx *UNUSED(ctx), struct")
+replace_once("    num = htole32(type_idx);" "    num = htole32(cam_union_index(type_u, subvalue));")
+replace_once("    if ((format == LY_VALUE_LYB) && (subvalue->format == LY_VALUE_LYB)) {
+        /* The return value is already ready. */"
+             "    if ((format == LY_VALUE_LYB) && (subvalue->format == LY_VALUE_LYB) &&
+            (subvalue->value.realtype->basetype != LY_TYPE_UNION) &&
+            (cam_union_index(type_u, subvalue) == cam_union_first(subvalue))) {
+        /* The return value is already ready. */")
+replace_once("    } else if ((format == LY_VALUE_LYB) && (subvalue->format != LY_VALUE_LYB)) {"
+             "    } else if (format == LY_VALUE_LYB) {")
+file(WRITE "${union}" "${source}")
 
 # The parsers check nested nodes and queue conditions as they go, which loses
 # conditions from LYB and can leave the queue pointing at replaced defaults.
@@ -495,3 +4327,26 @@ replace_once([=[
         LY_CHECK_ERR_GOTO(r, rc = r, cleanup);
 ]=])
 file(WRITE "${parser}" "${source}")
+
+# The size of a leafref value in LYB comes from its target. Without one, the
+# value of an annotation cannot be read, not even to skip it.
+set(lyb "${directory}/parser_lyb.c")
+file(SHA256 "${lyb}" digest)
+if(NOT digest STREQUAL "8c114ab8fdf7a2e548dcda9694e87026965b536daa878a5c1696c7def2be24e9")
+    message(FATAL_ERROR "Review the libyang LYB leafref annotation workaround for this version")
+endif()
+file(READ "${lyb}" source)
+replace_once([=[
+        /* meta value */
+        rc = lyb_read_value(ant_type, &value, &value_size_bits, lybctx->parse_ctx);
+]=] [=[
+        if ((ant_type->basetype == LY_TYPE_LEAFREF) && !((const struct lysc_type_leafref *)ant_type)->realtype) {
+            LOGVAL(lybctx->parse_ctx->ctx, NULL, LYVE_DATA, "An annotation with a leafref type is not supported.");
+            rc = LY_EVALID;
+            goto cleanup;
+        }
+
+        /* meta value */
+        rc = lyb_read_value(ant_type, &value, &value_size_bits, lybctx->parse_ctx);
+]=])
+file(WRITE "${lyb}" "${source}")

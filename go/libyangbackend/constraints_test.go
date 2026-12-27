@@ -15,7 +15,7 @@ import (
 	b "github.com/signalbreak-labs/cambium/go/libyangbackend"
 )
 
-func constraintContext(t *testing.T, files ...string) *b.Context {
+func constraintContext(t testing.TB, files ...string) *b.Context {
 	t.Helper()
 	dir := t.TempDir()
 	c, err := b.NewContext()
