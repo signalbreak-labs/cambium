@@ -6,6 +6,7 @@
 package libyangbackend_test
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -406,7 +407,7 @@ func TestPathsInOutput(t *testing.T) {
 
 // A request has only the input nodes and a reply only the output nodes (RFC 7950
 // section 6.4.1), so the path must be valid for the side that the tree has.
-func TestPathsInBothSides(t *testing.T) {
+func TestPathsOfOperation(t *testing.T) {
 	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
  leaf other {type string;}
  container cfg {leaf note {type string;} leaf x {type string;}}
@@ -451,35 +452,12 @@ func TestPathsInBothSides(t *testing.T) {
 	empty := parse(b.OpTypeRPC, `{"a:r":{"args":{"x":"a"}}}`)
 	reply := parse(b.OpTypeReply, `{"a:r":{"out":"o","res":{"x":"r"},"item":[{"k":"a"}],"entry":{"k":"e"},"num":[{"k":1}]}}`)
 	unknown := rootTree(t, ctx, `{"a:other":"o"}`)
-	both := parse(b.OpTypeReply, `{"a:r":{"box":{"x":5}}}`)
-	if _, err := both.NewPath("/a:r/box", nil, b.NewPathOpts{}); err != nil { // an empty container is implicit
-		t.Fatal(err)
-	}
-	bodies, body := parse(b.OpTypeRPC, `{"a:r":{"body":{"a:cfg":{"note":"n"}}}}`), `{"a:cfg":{"x":"5"}}`
-	if _, err := bodies.NewPath("/a:r/body", &body, b.NewPathOpts{Output: true}); err != nil {
-		t.Fatal(err)
-	}
+	blank := parse(b.OpTypeReply, `{"a:r":{}}`)
 	defaults := parse(b.OpTypeReply, `{"a:r":{}}`)
 	if err := defaults.AddDefaults(b.ImplicitOpts{Output: true}); err != nil {
 		t.Fatal(err)
 	}
 	action := parse(b.OpTypeRPC, `{"a:l":[{"id":"a/r[]","r":{"item":[{"k":1}]}}]}`)
-	filled, value := ctx.NewData(), "5"
-	t.Cleanup(filled.Close)
-	if _, err := filled.NewPath("/a:r/box/note", &value, b.NewPathOpts{}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := filled.NewPath("/a:r/box/x", &value, b.NewPathOpts{Output: true}); err != nil {
-		t.Fatal(err)
-	}
-	mostly := ctx.NewData()
-	t.Cleanup(mostly.Close)
-	if _, err := mostly.NewPath("/a:r/box/x", &value, b.NewPathOpts{Output: true}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := mostly.NewPath("/a:r/in", &value, b.NewPathOpts{}); err != nil {
-		t.Fatal(err)
-	}
 	for _, tc := range []struct {
 		name  string
 		tree  *b.DataTree
@@ -508,17 +486,10 @@ func TestPathsInBothSides(t *testing.T) {
 		{"no operation, container of the output", unknown, "/a:r/entry/k", "", "path not found", `{}`},
 		{"no operation, invalid key", unknown, "/a:r/entry[k='bad']", "", "bad", "bad"},
 		{"reply, container", reply, "/a:r/entry/k", "e", "", `{"a:r":{"entry":{"k":"e"}}}`},
-		{"both", both, "/a:r/box/x", "5", "", `{"a:r":{"box":{"x":5}}}`},
-		{"both, only in input", both, "/a:r/box/note", "", `"note"`, `"note"`},
 		{"only defaults, invalid key", defaults, "/a:r/num[k='bad']", "", "bad", "bad"},
-		{"both, invalid key", both, "/a:r/num[k='bad']", "", "bad", "bad"},
-		{"both filled, input", filled, "/a:r/box/note", "5", "", `{"a:r":{"box":{"note":"5"}}}`},
-		{"both filled, output", filled, "/a:r/box/x", "5", "", `{"a:r":{"box":{"x":5}}}`},
-		{"other side filled", mostly, "/a:r/box/x", "5", "", `{"a:r":{"box":{"x":5}}}`},
-		{"both filled, in anydata", bodies, "/a:r/body/a:cfg/x", "5", "", "must not descend into anydata"},
-		{"two sides, key of the input", mostly, "/a:r/num[k='bad']", "", "path not found", `{}`},
-		{"two sides, key of the output", mostly, "/a:r/item[k='bad']", "", "path not found", `{}`},
-		{"two sides, invalid key", mostly, "/a:r/entry[k='bad']", "", "bad", "bad"},
+		{"empty operation, key of the input", blank, "/a:r/num[k='bad']", "", "path not found", `{}`},
+		{"empty operation, key of the output", blank, "/a:r/item[k='bad']", "", "path not found", `{}`},
+		{"empty operation, invalid key", blank, "/a:r/entry[k='bad']", "", "bad", "bad"},
 		{"action", action, "/a:l[id='a/r[]']/r/item[k='1']/k", "1", "", `{"a:l":[{"id":"a/r[]","r":{"item":[{"k":1}]}}]}`},
 		{"action, invalid key", action, "/a:l[id='a/r[]']/r/item[k='bad']", "", "bad", "bad"},
 	} {
@@ -554,97 +525,134 @@ func TestPathsInBothSides(t *testing.T) {
 	}
 }
 
-// NewPath can add nodes of the other side to an operation. The nodes of one side
-// stay together, those of the input first.
-func TestInsertBesideOtherSide(t *testing.T) {
+// A request has only the input nodes of an operation and a reply only the output
+// nodes (RFC 7950 section 6.4.1).
+func TestOperationHasOneSide(t *testing.T) {
 	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
- grouping g {
-  leaf first {type string;}
-  leaf-list list {type string; ordered-by user;}
-  leaf last {type string;}
-  leaf num {type uint8;}
- }
- rpc r {input {uses g; container i {leaf x {type string;}}} output {uses g; container o {leaf x {type string;}}}}
+ leaf other {type string;}
+ grouping g {leaf x {type string;} leaf num {type uint8;} leaf-list tag {type string;} container box {leaf y {type string;}}}
+ grouping in {uses g; leaf in {type string; default i;} choice c {leaf i1 {type string;}}}
+ grouping out {uses g; leaf out {type string; default o;} choice c {leaf o1 {type string;}}}
+ rpc r {input {uses in;} output {uses out;}}
+ container c {list l {key id; leaf id {type string;} action r {input {uses in;} output {uses out;}}}}
 }`)
-	for _, op := range []b.OpType{b.OpTypeRPC, b.OpTypeReply} {
-		reply := op == b.OpTypeReply
-		for i := range 12 {
-			count, opaque := i/2+1, i%2 == 1 // the engine finds the place in another way if there are many nodes
-			t.Run(fmt.Sprintf("reply %v, %d entries, opaque %v", reply, count, opaque), func(t *testing.T) {
-				parse := func(values ...string) *b.DataTree {
-					tree, err := ctx.ParseOp(b.FormatJSONIETF, op, []byte(`{"a:r":{"list":["`+strings.Join(values, `","`)+`"]}}`))
-					if err != nil {
-						t.Fatal(err)
-					}
-					t.Cleanup(tree.Close)
-					return tree
-				}
-				values := strings.Split("a,b,c,d,e,f", ",")[:count]
-				tree := parse(values...)
-				other := map[bool]string{true: "/a:r/i", false: "/a:r/o"}[reply]
-				if _, err := tree.NewPath(other, nil, b.NewPathOpts{Output: !reply}); err != nil {
-					t.Fatal(err)
-				}
-				bad, end := "bad", "}"
-				if opaque {
-					end = `,"num":"bad"}`
-					if _, err := tree.NewPath("/a:r/num", &bad, b.NewPathOpts{Output: reply, Opaque: true}); err != nil {
-						t.Fatal(err)
-					}
-				}
-				for _, name := range []string{"last", "first"} {
-					if _, err := tree.NewPath("/a:r/"+name, &name, b.NewPathOpts{Output: reply}); err != nil {
-						t.Fatal(err)
-					}
-				}
-				y := "y"
-				if _, err := tree.NewPath("/a:r/list[.='y']", &y, b.NewPathOpts{Output: reply}); err != nil {
-					t.Fatal(err)
-				}
-				list, err := tree.UserOrderedListAt("/a:r/list[.='a']")
-				if err != nil {
-					t.Fatal(err)
-				}
-				entry, err := parse("z").UnlinkPath("/a:r/list[.='z']")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := list.InsertLast(entry); err != nil {
-					t.Fatal(err)
-				}
-				values = append(values, "y", "z")
-				want := `"first":"first","list":["` + strings.Join(values, `","`) + `"],"last":"last"`
-				if reply {
-					want = `{"a:r":{"i":{},` + want + end
-				} else {
-					want = `{"a:r":{` + want + `,"o":{}` + end
-				}
-				if got := rootJSON(t, tree); !strings.HasPrefix(got, want) {
-					t.Errorf("got %s, want %s", got, want)
-				}
-				part, err := tree.Slice([]string{"/a:r"})
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer part.Close()
-				if got := rootJSON(t, part); got != want+"}" {
-					t.Errorf("slice: got %s, want %s}", got, want)
-				}
-				for _, value := range values {
-					node, err := tree.Get("/a:r/list[.='" + value + "']")
-					if err != nil {
-						t.Fatal(err)
-					}
-					path, err := node.Path()
-					if err != nil {
-						t.Fatal(err)
-					}
-					if again, err := tree.Get(path); err != nil || nodeValues(t, []b.NodeRef{again})[0] != value {
-						t.Errorf("%s does not find %s: %v", path, value, err)
-					}
-				}
-			})
+	all := func(tree *b.DataTree) string {
+		out, err := tree.Serialize(b.FormatJSONIETF, b.SerializeFlags{Siblings: true, Shrink: true, WithDefaults: b.WithDefaultsAll})
+		if err != nil {
+			t.Fatal(err)
 		}
+		return string(out)
+	}
+	const op = "/a:r"
+	const action = "/a:c/l[id='1']/r"
+	parse := func(typ b.OpType, path, doc string) *b.DataTree {
+		doc = `{"a:r":` + doc + `}`
+		if path == action {
+			doc = `{"a:c":{"l":[{"id":"1","r":` + doc[len(`{"a:r":`):len(doc)-1] + `}]}}`
+		}
+		tree, err := ctx.ParseOp(b.FormatJSONIETF, typ, []byte(doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tree.Close)
+		return tree
+	}
+	code := func(err error) b.RuleCode {
+		var detail *b.Error
+		errors.As(err, &detail)
+		if detail == nil || !strings.Contains(err.Error(), "RFC 7950 section 6.4.1") {
+			t.Errorf("got %v", err)
+			return ""
+		}
+		return detail.Code
+	}
+	value := "v"
+	for _, reply := range []bool{false, true} {
+		typ, otherTyp := b.OpTypeRPC, b.OpTypeReply
+		if reply {
+			typ, otherTyp = otherTyp, typ
+		}
+		for _, path := range []string{op, action} {
+			for name, tree := range map[string]*b.DataTree{
+				"leaf":      parse(typ, path, `{"x":"x"}`),
+				"container": parse(typ, path, `{"box":{}}`),
+				"choice":    parse(typ, path, map[bool]string{false: `{"i1":"1"}`, true: `{"o1":"1"}`}[reply]),
+				"defaults":  parse(typ, path, `{}`),
+			} {
+				t.Run(fmt.Sprintf("reply %v, %s, %s", reply, path, name), func(t *testing.T) {
+					if name == "defaults" {
+						if err := tree.AddDefaults(b.ImplicitOpts{Output: reply}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					before := all(tree)
+					handle, err := tree.Get(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					// new nodes
+					for _, add := range []string{"/x", "/tag", "/box", "/box/y", map[bool]string{false: "/o1", true: "/i1"}[reply]} {
+						text := &value
+						if add == "/box" {
+							text = nil
+						}
+						for _, update := range []bool{false, true} {
+							_, err := tree.NewPath(path+add, text, b.NewPathOpts{Output: !reply, Update: update})
+							if got := code(err); got != b.RuleCodeDataPath {
+								t.Errorf("NewPath %s: got %q", add, got)
+							}
+						}
+					}
+					// nodes of another tree
+					other, blank := parse(otherTyp, path, `{"x":"x","box":{"y":"y"}}`), parse(otherTyp, path, `{}`)
+					source := all(other)
+					if got := code(tree.Merge(other, b.MergeOpts{})); got != b.RuleCodeValidate {
+						t.Errorf("Merge: got %q", got)
+					}
+					diff, err := blank.Diff(other, b.DiffOpts{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer diff.Close()
+					if got := code(tree.DiffApply(diff)); got != b.RuleCodeDataPath {
+						t.Errorf("DiffApply: got %q", got)
+					}
+					if got := all(tree); got != before || all(other) != source {
+						t.Errorf("the tree changed: got %s, want %s", got, before)
+					}
+					if _, err := handle.Path(); err != nil {
+						t.Errorf("the handle is stale: %v", err)
+					}
+					// the own side
+					if _, err := tree.NewPath(path+"/tag", &value, b.NewPathOpts{Output: reply}); err != nil {
+						t.Error(err)
+					}
+					if err := tree.Merge(parse(typ, path, `{"box":{"y":"y"}}`), b.MergeOpts{}); err != nil {
+						t.Error(err)
+					}
+					if !tree.Exists(path+"/box/y") || len(selectNodes(t, tree, "//a:tag")) != 1 {
+						t.Errorf("got %s", all(tree))
+					}
+				})
+			}
+		}
+	}
+	// a diff can lead from a request to its reply
+	request, reply := parse(b.OpTypeRPC, op, `{"x":"x","in":"1"}`), parse(b.OpTypeReply, op, `{"x":"y","out":"2"}`)
+	diff, err := request.Diff(reply, b.DiffOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer diff.Close()
+	if err := request.DiffApply(diff); err != nil {
+		t.Fatal(err)
+	}
+	if got := all(request); got != all(reply) {
+		t.Errorf("got %s, want %s", got, all(reply))
+	}
+	// a node without a schema has no side
+	if _, err := reply.NewPath("/a:r/num", &value, b.NewPathOpts{Opaque: true}); err != nil {
+		t.Error(err)
 	}
 }
 
@@ -693,34 +701,37 @@ func TestAddDefaultsOfOperation(t *testing.T) {
 	}
 }
 
-// A path of the engine can be the one of another node, so it is only used if it
-// finds the node again.
-func TestPathFindsItsNode(t *testing.T) {
+// Each operation in a tree has its own side.
+func TestAddDefaultsOfActions(t *testing.T) {
 	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
- rpc r {input {leaf-list tag {type string;}} output {leaf-list tag {type string;}}}
+ list l {key id; leaf id {type string;}
+  action r {
+   input {leaf arg {type string;} leaf in {type string; default i;}}
+   output {leaf res {type string;} choice c {default d; leaf d {type string; default o;}}}
+  }}
 }`)
-	reply, err := ctx.ParseOp(b.FormatJSONIETF, b.OpTypeReply, []byte(`{"a:r":{"tag":["blue"]}}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reply.Close()
-	red := "red"
-	if _, err := reply.NewPath("/a:r/tag", &red, b.NewPathOpts{}); err != nil {
-		t.Fatal(err)
-	}
-	node, err := reply.Get("/a:r/tag[.='blue']")
-	if err != nil {
-		t.Fatal(err)
-	}
-	path, err := node.Path()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := reply.SetValue(path, "green"); err != nil {
-		t.Fatal(err)
-	}
-	if got := nodeValues(t, selectNodes(t, reply, "//a:tag")); !slices.Equal(got, []string{"red", "green"}) {
-		t.Errorf("%s changed another node: got %q", path, got)
+	value := "v"
+	for _, tc := range []struct {
+		output bool
+		want   string
+	}{{false, "i o i"}, {true, "i o o"}} {
+		tree := ctx.NewData()
+		t.Cleanup(tree.Close)
+		for _, node := range []struct {
+			path   string
+			value  *string
+			output bool
+		}{{"/a:l[id='1']/r/arg", &value, false}, {"/a:l[id='2']/r/res", &value, true}, {"/a:l[id='3']/r", nil, false}} {
+			if _, err := tree.NewPath(node.path, node.value, b.NewPathOpts{Output: node.output}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tree.AddDefaults(b.ImplicitOpts{Output: tc.output}); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(nodeValues(t, selectNodes(t, tree, "//a:in | //a:d")), " "); got != tc.want {
+			t.Errorf("Output %v: got %q, want %q", tc.output, got, tc.want)
+		}
 	}
 }
 

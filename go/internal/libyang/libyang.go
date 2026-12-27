@@ -544,6 +544,11 @@ func (t *RawDataTree) NewPath(path string, value *string, options uint32) error 
 		return lyError(t.ctx, "new path", int(rc))
 	}
 
+	err := refuseOtherSide(newParent)
+	if err != nil {
+		return err
+	}
+
 	// Re-anchor the canonical first sibling. libyang may insert a new top-level
 	// node before the previous root, and an empty tree starts with t.tree == nil.
 	if t.tree == nil {
@@ -682,7 +687,7 @@ func (t *RawDataTree) AddDefaults(options uint32) error {
 	if ctxErr != nil {
 		return ctxErr
 	}
-	rc := t.addDefaults(options)
+	rc := C.lyd_new_implicit_all(&t.tree, t.ctx, C.uint32_t(options), nil) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
 	// An implicit node may be inserted before the current first sibling;
 	// re-anchor so serialize and Close see the canonical root.
 	t.changed()
@@ -1388,6 +1393,9 @@ func (t *RawDataTree) Merge(source *RawDataTree) error {
 		return fmt.Errorf("merge requires both trees to share the same context")
 	}
 	sourceFirst := C.lyd_first_sibling(source.tree)
+	if err := t.checkSides("merge", sourceFirst, false); err != nil {
+		return err
+	}
 	rc := C.lyd_merge_siblings(&t.tree, sourceFirst, 0) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
 	t.changed()
 	if rc != C.LY_SUCCESS {
@@ -1414,6 +1422,9 @@ func (t *RawDataTree) DiffApply(diff *RawDataDiff) error {
 	// raw layer to match Merge and Diff.
 	if t.ctx != diff.ctx {
 		return fmt.Errorf("diff apply requires the diff and tree to share the same context")
+	}
+	if err := t.checkSides("diff apply", diff.tree, true); err != nil {
+		return err
 	}
 	rc := C.lyd_diff_apply_all(&t.tree, diff.tree) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
 	t.changed()

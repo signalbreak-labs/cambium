@@ -67,8 +67,6 @@ func TestJSONIETFAtomicUpdateRejectsPredicatedPath(t *testing.T) {
 	}
 }
 
-// If a tree has nodes of both sides of an operation, the value is that of the
-// node that Get finds.
 func TestJSONIETFAtomicUpdateOfRequest(t *testing.T) {
 	dir := t.TempDir()
 	module := `module a {yang-version 1.1; namespace "urn:a"; prefix a;
@@ -90,22 +88,13 @@ func TestJSONIETFAtomicUpdateOfRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tree.Close()
-	other := "z"
-	for name, change := range map[string]func() error{
-		"defaults": func() error { return tree.AddDefaults(backend.ImplicitOpts{Output: true}) },
-		"node of the output": func() error {
-			_, err := tree.NewPath("/a:r/box/tag", &other, backend.NewPathOpts{Output: true})
-			return err
-		},
-	} {
-		if err := change(); err != nil {
-			t.Fatal(err)
-		}
-		for path, want := range map[string]string{"/a:r/box": `{"tag":["b","a"]}`, "/a:r/box/tag": `["b","a"]`} {
-			update, err := gnmi.JSONIETFAtomicUpdate(tree, path, backend.SerializeFlags{Siblings: true, Shrink: true})
-			if err != nil || string(update.Value) != want {
-				t.Errorf("%s, %s: got %s, %v, want %s", name, path, update.Value, err, want)
-			}
+	if err := tree.AddDefaults(backend.ImplicitOpts{Output: true}); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{"/a:r/box": `{"tag":["b","a"]}`, "/a:r/box/tag": `["b","a"]`} {
+		update, err := gnmi.JSONIETFAtomicUpdate(tree, path, backend.SerializeFlags{Siblings: true, Shrink: true})
+		if err != nil || string(update.Value) != want {
+			t.Errorf("%s: got %s, %v, want %s", path, update.Value, err, want)
 		}
 	}
 }

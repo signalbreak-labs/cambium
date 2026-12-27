@@ -5194,6 +5194,25 @@ replace_once([=[
                 LY_CHECK_GOTO(ret = cam_create_key(schema, &p[path_idx].predicates[0], store_only, &node), cleanup);
             } else if (val) {
 ]=])
+# The defaults of an operation are those of the side that its nodes have. The option only
+# decides if it has none. The child nodes of the side are the key in the hash table, because
+# another instance of the operation can have the other side.
+replace_once([=[
+    /* get cached getnext schema nodes */
+    LY_CHECK_RET(lyd_val_getnext_get(NULL, sparent, mod, impl_opts & LYD_IMPLICIT_OUTPUT, getnext_ht, &choices, &snodes));
+]=] [=[
+    if (sparent && (sparent->nodetype & (LYS_RPC | LYS_ACTION))) {
+        for (node = *first; node && !node->schema; node = node->next) {}
+        if (node ? node->schema->flags & LYS_IS_OUTPUT : impl_opts & LYD_IMPLICIT_OUTPUT) {
+            sparent = &((struct lysc_node_action *)sparent)->output.node;
+        } else {
+            sparent = &((struct lysc_node_action *)sparent)->input.node;
+        }
+    }
+
+    /* get cached getnext schema nodes */
+    LY_CHECK_RET(lyd_val_getnext_get(NULL, sparent, mod, impl_opts & LYD_IMPLICIT_OUTPUT, getnext_ht, &choices, &snodes));
+]=])
 # A node found for a choice can be in a choice inside its case. The other defaults of
 # the outer case were left out.
 replace_once([=[
@@ -6304,55 +6323,6 @@ replace_once([=[
             (*first_sibling_p)->prev = node;
 ]=] [=[
             lyd_first_sibling(*first_sibling_p)->prev = node;
-]=])
-# An operation can have nodes of its input and its output, for example after adding the
-# defaults of the other side. A node was put before all nodes of the other side or after
-# them, which split lists. Keep each side together, the input first.
-replace_once([=[
-            schema = lys_getnext(schema, sparent, NULL, getnext_opts);
-        }
-    } else {
-]=] [=[
-            schema = lys_getnext(schema, sparent, NULL, getnext_opts);
-        }
-        if (!match && (new_node->schema->flags & LYS_IS_INPUT)) {
-            /* the first node of the output, only opaque nodes can be behind them */
-            first_sibling = lyd_first_sibling(first_sibling);
-            for (iter = first_sibling->prev; !iter->schema || (iter->schema->flags & LYS_IS_OUTPUT); iter = iter->prev) {
-                if (iter->schema) {
-                    match = iter;
-                }
-                if (iter == first_sibling) {
-                    break;
-                }
-            }
-        }
-    } else {
-]=])
-replace_once([=[
-    const struct lysc_node *schema, *sparent;
-    struct lyd_node *match = NULL;
-    ly_bool found;
-    uint32_t getnext_opts;
-]=] [=[
-    const struct lysc_node *schema, *sparent;
-    struct lyd_node *match = NULL, *iter;
-    ly_bool found;
-    uint32_t getnext_opts;
-]=])
-replace_once([=[
-            /* skip schema nodes until we find the instantiated one */
-            while (!found) {
-]=] [=[
-            if ((match->schema->flags ^ new_node->schema->flags) & LYS_IS_OUTPUT) {
-                if (match->schema->flags & LYS_IS_OUTPUT) {
-                    break;
-                }
-                continue;
-            }
-
-            /* skip schema nodes until we find the instantiated one */
-            while (!found) {
 ]=])
 file(WRITE "${parser}" "${source}")
 

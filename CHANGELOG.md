@@ -407,14 +407,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and a reply only the output nodes (RFC 7950 section 6.4.1). `Slice` returns
   `CAMBIUM_E0006` for other paths. It returned an empty tree for a reply if the
   path was valid for the input.
+- An RPC or action in a data tree has nodes of its input or of its output, not
+  both (RFC 7950 section 6.4.1). `NewPath`, `Merge` and `DiffApply` return an
+  error if a change would mix them, and leave the tree as it is. They created
+  operations with both, in which lookups and changes used the wrong node.
 - `AddDefaults` adds the defaults of the input to a request and those of the
   output to a reply (RFC 7950 sections 7.14.2 and 7.14.3). It added those of the
   other side if `ImplicitOpts.Output` did not match the data. The option now only
   decides for an operation without nodes.
-- `NewPath` can add nodes of the other side to an operation. The nodes of each
-  side now stay together, the input first. An insert, `NewPath` and `Slice` could
-  put a new entry of a list on the other side of these nodes. JSON output then had
-  the list twice, and lookups missed entries.
 - `gnmi.JSONIETFAtomicUpdate` tells apart nodes with the same name from two
   modules. For `/m:c/n:tag` it returned the value of `/m:c/m:tag`.
 - Native schema and diff handles now report user ordering only for lists

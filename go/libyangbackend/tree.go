@@ -86,7 +86,9 @@ type Value struct {
 type NewPathOpts struct {
 	// Update replaces an existing leaf/list value instead of returning an error.
 	Update bool
-	// Output creates the path under an RPC/action output node.
+	// Output creates the path under an RPC/action output node. An operation that
+	// has nodes of its input cannot get nodes of its output, and the other way
+	// around.
 	Output bool
 	// Opaque creates opaque nodes for unknown data.
 	Opaque bool

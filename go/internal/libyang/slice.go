@@ -87,39 +87,10 @@ static const struct lyd_node *cam_operation(const struct lyd_node *node) {
     return node;
 }
 
-// The sides of the explicit nodes of an operation, or of the implicit ones if
-// there are no others.
-static uint16_t cam_operation_sides(const struct lyd_node *operation) {
-    uint16_t explicit = 0, implicit = 0;
-    for (const struct lyd_node *child = lyd_child(operation); child; child = child->next) {
-        if (child->schema) *((child->flags & LYD_DEFAULT) ? &implicit : &explicit) |= child->schema->flags;
-    }
-    return (explicit ? explicit : implicit) & (LYS_IS_INPUT | LYS_IS_OUTPUT);
-}
-
-// The defaults of the input belong to a request and those of the output to a
-// reply (RFC 7950 sections 7.14.2 and 7.14.3). The caller only decides if the
-// operation has no side yet.
-static uint32_t cam_implicit_options(const struct lyd_node *tree, uint32_t options) {
-    for (const struct lyd_node *root = lyd_first_sibling(tree); root; root = root->next) {
-        const struct lyd_node *node;
-        LYD_TREE_DFS_BEGIN(root, node) {
-            if (cam_operation(node) == node) {
-                uint16_t sides = cam_operation_sides(node);
-                if (sides == LYS_IS_INPUT) options &= ~LYD_IMPLICIT_OUTPUT;
-                if (sides == LYS_IS_OUTPUT) options |= LYD_IMPLICIT_OUTPUT;
-                return options;
-            }
-            LYD_TREE_DFS_END(root, node);
-        }
-    }
-    return options;
-}
-
 // Paths do not tell the input of an operation from its output. A request has only
 // the input nodes and a reply only the output nodes (RFC 7950 section 6.4.1), so
-// a path without a node must be valid for the side that the data have. If they
-// have no side or both, one of the sides must accept it: the output is used if
+// a path without a node must be valid for the side that the data have. If the
+// operation has no nodes, one of the sides must accept it: the output is used if
 // only the output does.
 static ly_bool cam_path_output(const struct lyd_node *tree, const char *path, ly_bool only_output) {
     const struct lyd_node *operation = NULL;
@@ -139,8 +110,9 @@ static ly_bool cam_path_output(const struct lyd_node *tree, const char *path, ly
         }
     }
     free(prefix);
-    uint16_t sides = cam_operation_sides(operation);
-    return (sides == LYS_IS_INPUT) || (sides == LYS_IS_OUTPUT) ? sides == LYS_IS_OUTPUT : only_output;
+    const struct lyd_node *child = lyd_child(operation);
+    while (child && !child->schema) child = child->next;
+    return child ? !!(child->schema->flags & LYS_IS_OUTPUT) : only_output;
 }
 
 // Finds a node of the input first, then of the output. Only the last lookup
@@ -160,10 +132,8 @@ static LY_ERR cam_find_path(const struct lyd_node *tree, const char *path, struc
     return done ? output : lyd_find_path(tree, path, side, match);
 }
 
-// The path of a node can be the one of another node, for example if both sides of
-// an operation have a leaf-list, whose entries have a position in the path. A key
-// with both kinds of quotes has no path at all, because the quoted strings have
-// no escapes (RFC 7950 section 14).
+// A key with both kinds of quotes has no path, because the quoted strings in a
+// path have no escapes (RFC 7950 section 14). The engine still returns one.
 static ly_bool cam_path_finds(const struct lyd_node *tree, const char *path, const struct lyd_node *node) {
     uint32_t quiet = 0, *options = ly_temp_log_options(&quiet);
     struct lyd_node *match = NULL;
@@ -323,12 +293,6 @@ func (t *RawDataTree) findNode(path string) (*C.struct_lyd_node, bool, error) {
 		return nil, false, nil
 	}
 	return node, true, nil
-}
-
-// addDefaults adds the defaults of the side that an operation in the tree has.
-func (t *RawDataTree) addDefaults(options uint32) C.LY_ERR {
-	options = uint32(C.cam_implicit_options(t.tree, C.uint32_t(options)))
-	return C.lyd_new_implicit_all(&t.tree, t.ctx, C.uint32_t(options), nil) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
 }
 
 // canonicalPath returns the canonical path of a node that path found, or path if
