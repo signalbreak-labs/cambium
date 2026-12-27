@@ -6,6 +6,7 @@
 package gnmi_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -63,6 +64,96 @@ func TestJSONIETFAtomicUpdateRejectsPredicatedPath(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "predicates are not supported; pass the list path for an atomic I6 update") {
 		t.Fatalf("predicated path error = %v, want unsupported predicate guidance", err)
+	}
+}
+
+func TestJSONIETFAtomicUpdateOfRequest(t *testing.T) {
+	dir := t.TempDir()
+	module := `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ rpc r {
+  input {container box {leaf-list tag {type string; ordered-by user;}}}
+  output {container box {leaf-list tag {type string; ordered-by user;} leaf d {type string; default d;}}}
+ }
+}`
+	if err := os.WriteFile(filepath.Join(dir, "a.yang"), []byte(module), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := backend.LoadModules([]string{dir}, []string{"a"}, backend.LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.Close()
+	tree, err := ctx.ParseOp(backend.FormatJSONIETF, backend.OpTypeRPC, []byte(`{"a:r":{"box":{"tag":["b","a"]}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	if err := tree.AddDefaults(backend.ImplicitOpts{Output: true}); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{"/a:r/box": `{"tag":["b","a"]}`, "/a:r/box/tag": `["b","a"]`} {
+		update, err := gnmi.JSONIETFAtomicUpdate(tree, path, backend.SerializeFlags{Siblings: true, Shrink: true})
+		if err != nil || string(update.Value) != want {
+			t.Errorf("%s: got %s, %v, want %s", path, update.Value, err, want)
+		}
+	}
+}
+
+func TestJSONIETFAtomicUpdateTellsModulesApart(t *testing.T) {
+	dir := t.TempDir()
+	for name, text := range map[string]string{
+		"m": `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ container c {leaf-list tag {type string; ordered-by user;} leaf only {type string;} container sub {leaf v {type string;}} anydata any;}
+}`,
+		"n": `module n {yang-version 1.1; namespace "urn:n"; prefix n; import m {prefix m;}
+ augment "/m:c" {leaf-list tag {type string; ordered-by user;} container box {leaf v {type string;}}}
+ augment "/m:c/m:sub" {leaf v {type string;}}
+}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name+".yang"), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, err := backend.LoadModules([]string{dir}, []string{"m", "n"}, backend.LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.Close()
+	tree, err := ctx.Parse(backend.FormatJSONIETF, backend.ParseMode{Strict: true}, []byte(
+		`{"m:c":{"tag":["of m"],"n:tag":["of n"],"only":"m","n:box":{"v":"box"},"sub":{"v":"m","n:v":"n"},"any":{"m:c":{"only":"in any"}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	for path, want := range map[string]string{
+		"/m:c/tag":            `["of m"]`,
+		"/m:c/m:tag":          `["of m"]`,
+		"/m:c/n:tag":          `["of n"]`,
+		"/m:c/only":           `"m"`,
+		"/m:c/m:only":         `"m"`,
+		"/m:c/n:only":         "",
+		"/m:c/box":            "",
+		"/m:c/n:box/v":        `"box"`,
+		"/m:c/n:box/n:v":      `"box"`,
+		"/m:c/n:box/m:v":      "",
+		"/m:c/sub/v":          `"m"`,
+		"/m:c/m:sub/n:v":      `"n"`,
+		"/c/n:tag":            `["of n"]`,
+		"/c/m:tag":            `["of m"]`,
+		"/m:c/any/m:c/m:only": `"in any"`,
+	} {
+		update, err := gnmi.JSONIETFAtomicUpdate(tree, path, backend.DefaultSerializeFlags())
+		var backendErr *backend.Error
+		if want == "" {
+			if !errors.As(err, &backendErr) || backendErr.RuleCode() != backend.RuleCodeDataPath {
+				t.Errorf("%s: got %s, %v, want no value", path, update.Value, err)
+			}
+			continue
+		}
+		var compact bytes.Buffer
+		if err != nil || json.Compact(&compact, update.Value) != nil || compact.String() != want {
+			t.Errorf("%s: got %s, %v, want %s", path, update.Value, err, want)
+		}
 	}
 }
 

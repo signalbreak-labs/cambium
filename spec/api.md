@@ -1439,6 +1439,17 @@ Backend/data-tier fixtures where both sides have a comparable backend.
   position, so a freshly built tree already serializes in declaration order. `select()` returns
   document order (I5). `set_value` reports changed-vs-same for idempotency/diff. **Reordering stays
   exclusively on the ordered-by-user handle** (§D); the CRUD layer never reorders.
+  An RPC or action in a data tree has nodes of its input or of its output, never both
+  (RFC 7950 section 6.4.1). `new_path` and `diff_apply` return `CAMBIUM_E0006` and `merge` returns
+  `CAMBIUM_E0003` for a change that would mix them, and leave the tree unchanged.
+  `add_defaults` adds the defaults of the input to a request and those of the output to a reply
+  (RFC 7950 sections 7.14.2 and 7.14.3). The caller only selects the side of an operation without nodes.
+  Implicit nodes are no data. So edits give the same result whether the tree has defaults or not, and
+  `add_defaults` and validation remove the defaults that are not in use any more: data that changed get
+  the same defaults as new data (RFC 7950 sections 7.6.1, 7.7.2 and 7.9.3). An empty non-presence
+  container with an annotation stays, but it selects no case (section 7.5.1), and it has no defaults if its
+  case or condition does not permit them. An opaque node counts as the node that it names. With the option
+  to skip state data, `add_defaults` adds no defaults of state data, and those that the tree has stay.
   The native Go backend's `DataTree.Slice(paths)` copies the union of exact
   instance subtrees and their ancestor chains, including ancestor keys, into
   an independent tree. Preserve source order, metadata and selected subtree
@@ -1447,7 +1458,10 @@ Backend/data-tier fixtures where both sides have a comparable backend.
   A configuration leaf-list requires a value predicate. Union predicates
   use the first matching member. Select `anydata` and `anyxml` as whole
   nodes only. Missing instances contribute nothing. Invalid
-  paths return `CAMBIUM_E0006`, including on empty trees. An empty selection
+  paths return `CAMBIUM_E0006`, including on empty trees. A path is invalid if
+  the schema has no such node or a predicate value does not match the type of its
+  key. In RPC and action data, a request has only the input nodes and a reply only
+  the output nodes (RFC 7950 section 6.4.1). An empty selection
   yields an empty tree and `/` selects all data. Slicing does not validate
   the result or add defaults.
 - **D · Ordered nodes (Backend/data tier).** `UserOrdered`/`UserOrderedLeafList` are **positional-only**

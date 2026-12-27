@@ -409,6 +409,7 @@ func TestNodeRefValueStrAndIsDefault(t *testing.T) {
 	}
 }
 
+// The path does not depend on how the node was found.
 func TestNodeRefPathReturnsStablePath(t *testing.T) {
 	ctx, tree := loadOrderDemo(t)
 	defer ctx.Close()
@@ -422,7 +423,7 @@ func TestNodeRefPathReturnsStablePath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Path: %v", err)
 	}
-	want := "/order-demo:top/order-demo:z"
+	want := "/order-demo:top/z"
 	if path != want {
 		t.Fatalf("Path = %q, want %q", path, want)
 	}

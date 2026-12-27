@@ -412,10 +412,77 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     path, so it replaced a value without a conflict in an entry that has the same
     path as another one and in the reply of an RPC, and it reported a conflict
     for state data without keys in another order.
+  - `Path` returns the canonical path. After `Get` or `TryGet`, it returned the
+    argument, such as `/m:item[k='+01']` for `/m:item[k='1']`. It still does if
+    the canonical path does not find the node, for example because a key has both
+    kinds of quotes.
+  - `Value` of a union returns the type of the member that accepted the value,
+    such as `ValueUint8` for the number `1` and `ValueStr` for the string `"1"`.
+    It returned `ValueStr` for all of them. `ValueStr()` still returns the text.
   - Handles are stale after a change that fails when it may have started, such as
     `AddDefaults`, `DiffApply` or `NewPath` with an invalid value. They stay valid
     after a conflict in `Merge` and if the node of `NewPath` exists. Handles to a
     tree are also stale after it was inserted into a list.
+- `SetValue` on the first entry of a sorted list or leaf-list at the top level
+  could move this entry behind the others. `Serialize` then left out the others,
+  and later changes could lose them or put nodes in the wrong place.
+- `UserOrderedList` works for a list at the top level and directly in `anydata`.
+  All its functions failed there, and the inserts lost the entry. An entry that
+  got defaults from `AddDefaults` can be inserted. `InsertLast` moved the
+  defaults of the top level beside it into the list's parent. An insert of the
+  tree of the list into itself is refused and leaves the tree as it is.
+- `Get`, `TryGet`, `Exists`, `SetValue`, `RemovePath`, `UnlinkPath`,
+  `UserOrderedListAt` and `Slice` find the nodes in the output of an RPC or
+  action. They looked only for nodes of the input. A path must be valid for the
+  side of the operation that the tree has: a request has only the input nodes
+  and a reply only the output nodes (RFC 7950 section 6.4.1). `Slice` returns
+  `CAMBIUM_E0006` for other paths. It returned an empty tree for a reply if the
+  path was valid for the input.
+- An RPC or action in a data tree has nodes of its input or of its output, not
+  both (RFC 7950 section 6.4.1). `NewPath`, `Merge` and `DiffApply` return an
+  error if a change would mix them, and leave the tree as it is. They created
+  operations with both, in which lookups and changes used the wrong node.
+- `AddDefaults` adds the defaults of the input to a request and those of the
+  output to a reply (RFC 7950 sections 7.14.2 and 7.14.3). It added those of the
+  other side if `ImplicitOpts.Output` did not match the data. The option now only
+  decides for an operation without nodes.
+- `AddDefaults` on data that got defaults before and then changed gives the same
+  defaults as on new data. It kept defaults that were not in use any more: those
+  of a leaf-list with a given entry, of a case that is not selected, and with a
+  condition that is not true any more (RFC 7950 sections 7.6.1, 7.7.2 and 7.9.3).
+  It adds no default beside an opaque node with an invalid value for the same
+  node, which JSON printed as two members with one name.
+- `Validate` uses the same rules before it checks the data. It kept the other
+  defaults of a leaf-list if the given entry has the value of a default, so
+  `must` expressions counted them. It also did not add a default entry again
+  after `RemovePath`.
+- `Validate` reports data in two cases of a choice, or beside a false condition,
+  also if the node was a default before it got this data (RFC 7950 sections 8.1
+  and 8.3.1). It removed the data and returned no error. It also finds an entry
+  with the same key or value as another one after an insert into a
+  `UserOrderedList` or a `SetValue` of a key, if the data was valid before.
+- For `Validate`, an empty container without a `presence` statement is no data of
+  its case (RFC 7950 section 7.5.1). It returned an error if another case had data,
+  or removed this data if it was there first.
+- An empty container with an annotation does not select its case, so
+  `AddDefaults` adds the default case (RFC 7950 section 7.5.1). The container
+  stays, but has no defaults if its case or its condition does not permit them.
+- `Merge` keeps the metadata of a node if the tree has only a default for it.
+- `NewPath` for a leaf-list replaces its defaults. With the value of a default it
+  returned no error, but the entry was not printed. A position in the path counts
+  only given entries, and is an error below a new node if it is not the first one.
+  It updated or replaced another entry, or created the first one.
+- `NewPath` with `Opaque` creates an opaque node only if the value is not valid.
+  It created one for each value. An opaque node replaces the defaults of the leaf
+  or leaf-list. For a leaf with a default, the call returned an error, and for a
+  leaf-list no error, but it wrote nothing.
+- A leaf has one value, valid or not. `NewPath` returns an error for a leaf that
+  has an opaque node, and replaces it with `Update`. It added a second node, and
+  JSON had the name twice.
+- The name of an opaque node tells its case, and the side of its operation if
+  only one side has this name.
+- `gnmi.JSONIETFAtomicUpdate` tells apart nodes with the same name from two
+  modules. For `/m:c/n:tag` it returned the value of `/m:c/m:tag`.
 - Native schema and diff handles now report user ordering only for lists
   and leaf-lists. An explicit `mandatory false` on a leaf, choice,
   `anydata` or `anyxml` could previously be mistaken for `ordered-by user`.

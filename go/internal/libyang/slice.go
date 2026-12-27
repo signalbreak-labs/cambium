@@ -81,16 +81,80 @@ static LY_ERR cam_slice_copy(const struct lyd_node *siblings, const struct ly_ht
     return LY_SUCCESS;
 }
 
+uint16_t cam_node_side(const struct lyd_node *node);  // of the engine
+
+// The operation that the node is in, also if it is inside anydata there.
+static const struct lyd_node *cam_operation(const struct lyd_node *node) {
+    while (node && !(node->schema && (node->schema->nodetype & (LYS_RPC | LYS_ACTION)))) node = lyd_parent(node);
+    return node;
+}
+
+// Paths do not tell the input of an operation from its output. A request has only
+// the input nodes and a reply only the output nodes (RFC 7950 section 6.4.1), so
+// a path without a node must be valid for the side that the data have. If the
+// operation has no nodes, one of the sides must accept it: the output is used if
+// only the output does.
+static ly_bool cam_path_output(const struct lyd_node *tree, const char *path, ly_bool only_output) {
+    const struct lyd_node *operation = NULL;
+    char *prefix = strdup(path), quote = 0;
+    for (char *c = prefix; tree && c && *c && !operation; ++c) {
+        if (quote) {
+            if (*c == quote) quote = 0;
+        } else if (*c == '\'' || *c == '"') {
+            quote = *c;
+        } else if (*c == '/' && c != prefix) {
+            struct lyd_node *match = NULL;
+            *c = '\0';
+            LY_ERR rc = lyd_find_path(tree, prefix, 0, &match);
+            *c = '/';
+            if (rc) break;
+            operation = cam_operation(match);
+        }
+    }
+    free(prefix);
+    const struct lyd_node *child = lyd_child(operation);
+    while (child && !cam_node_side(child)) child = child->next;
+    return child ? cam_node_side(child) == LYS_IS_OUTPUT : only_output;
+}
+
+// Finds a node of the input first, then of the output. Only the last lookup
+// reports errors, because a failed attempt is no error.
+static LY_ERR cam_find_path(const struct lyd_node *tree, const char *path, struct lyd_node **match) {
+    uint32_t quiet = 0, *options = ly_temp_log_options(&quiet);
+    LY_ERR input = lyd_find_path(tree, path, 0, match), output = input;
+    ly_bool side = 0, done = !input || (input == LY_ENOTFOUND) || ((input == LY_EINCOMPLETE) && !cam_operation(*match));
+    if (!done) {
+        output = lyd_find_path(tree, path, 1, match);
+        done = !output;
+    }
+    if (!done) {
+        side = cam_path_output(tree, path, (input != LY_EINCOMPLETE) && ((output == LY_EINCOMPLETE) || (output == LY_ENOTFOUND)));
+    }
+    ly_temp_log_options(options);
+    return done ? output : lyd_find_path(tree, path, side, match);
+}
+
+// A key with both kinds of quotes has no path, because the quoted strings in a
+// path have no escapes (RFC 7950 section 14). The engine still returns one.
+static ly_bool cam_path_finds(const struct lyd_node *tree, const char *path, const struct lyd_node *node) {
+    uint32_t quiet = 0, *options = ly_temp_log_options(&quiet);
+    struct lyd_node *match = NULL;
+    ly_bool found = !lyd_find_path(tree, path, 0, &match) || !lyd_find_path(tree, path, 1, &match);
+    ly_temp_log_options(options);
+    return found && (match == node);
+}
+
 struct cam_slice_steps {
     size_t count;
     size_t predicated;
 };
 
-static LY_ERR cam_slice_find(const struct ly_ctx *ctx, const struct lyd_node *anchor,
-        const char *path, struct cam_slice_steps steps, struct lyd_node **match, const char **problem) {
+static LY_ERR cam_slice_find_side(const struct ly_ctx *ctx, const struct lyd_node *anchor,
+        const char *path, struct cam_slice_steps steps, ly_bool output, struct lyd_node **match,
+        ly_bool *operation, const char **problem) {
     // Validate against schema even when there are no data. lys_find_path checks
     // key types and arity, but also accepts lists with NO predicates.
-    const struct lysc_node *schema = lys_find_path(ctx, NULL, path, 0);
+    const struct lysc_node *schema = lys_find_path(ctx, NULL, path, output);
     if (!schema) return LY_EVALID;
     if (lysc_is_dup_inst_list(schema)) {
         *problem = "a keyless list or state leaf-list has no unique key or value predicate";
@@ -102,6 +166,7 @@ static LY_ERR cam_slice_find(const struct ly_ctx *ctx, const struct lyd_node *an
     for (; schema; schema = lysc_data_parent(schema)) {
         ++depth;
         if (schema->nodetype & (LYS_LIST | LYS_LEAFLIST)) ++required;
+        if (schema->nodetype & (LYS_RPC | LYS_ACTION)) *operation = 1;
     }
     if (depth != steps.count) {
         *problem = "path must not descend into anydata or anyxml";
@@ -112,7 +177,7 @@ static LY_ERR cam_slice_find(const struct ly_ctx *ctx, const struct lyd_node *an
         return LY_EVALID;
     }
     if (!anchor) return LY_SUCCESS;
-    LY_ERR rc = lyd_find_path(anchor, path, 0, match);
+    LY_ERR rc = lyd_find_path(anchor, path, output, match);
     if (rc == LY_ENOTFOUND || rc == LY_EINCOMPLETE) {
         *match = NULL;  // partial ancestors do not belong to the result
         return LY_SUCCESS;
@@ -120,11 +185,28 @@ static LY_ERR cam_slice_find(const struct ly_ctx *ctx, const struct lyd_node *an
     return rc;
 }
 
+static LY_ERR cam_slice_find(const struct ly_ctx *ctx, const struct lyd_node *anchor,
+        const char *path, struct cam_slice_steps steps, struct lyd_node **match, const char **problem) {
+    const char *ignored;
+    ly_bool operation = 0, side = 0;
+    uint32_t quiet = 0, *options = ly_temp_log_options(&quiet);
+    LY_ERR input = cam_slice_find_side(ctx, anchor, path, steps, 0, match, &operation, &ignored);
+    ly_bool done = !input && (*match || !operation);
+    if (!done) {
+        LY_ERR output = cam_slice_find_side(ctx, anchor, path, steps, 1, match, &operation, &ignored);
+        done = !output && *match;
+        if (!done) side = cam_path_output(anchor, path, input && !output);
+    }
+    ly_temp_log_options(options);
+    if (done) return LY_SUCCESS;
+    return cam_slice_find_side(ctx, anchor, path, steps, side, match, &operation, problem);
+}
+
 static LY_ERR cam_slice(const struct ly_ctx *ctx, const struct lyd_node *tree,
         const char *paths, const struct cam_slice_steps *steps, size_t count, ly_bool all,
         size_t *index, const char **problem, struct lyd_node **out) {
     const struct lyd_node *first = lyd_first_sibling(tree);
-    const struct lyd_node *anchor = all ? NULL : first;
+    const struct lyd_node *anchor = first;
     while (anchor && !anchor->schema) anchor = anchor->next;
     struct ly_ht *marks = lyht_new(8, sizeof(struct cam_slice_mark), cam_slice_same, NULL, 1);
     if (!marks) return LY_EMEM;
@@ -186,6 +268,49 @@ func slicePathSteps(path string) (C.struct_cam_slice_steps, error) {
 		rest = rest[len(step):]
 	}
 	return steps, nil
+}
+
+func (t *RawDataTree) findNode(path string) (*C.struct_lyd_node, bool, error) {
+	defer pinToOSThread()()
+	defer runtime.KeepAlive(t)
+	defer runtime.KeepAlive(t.owner)
+	ctxErr := t.requireContext()
+	if ctxErr != nil {
+		return nil, false, ctxErr
+	}
+	if t.tree == nil {
+		return nil, false, nil
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+	var node *C.struct_lyd_node
+	rc := C.cam_find_path(t.tree, cpath, &node) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+	if rc == C.LY_ENOTFOUND || rc == C.LY_EINCOMPLETE {
+		return nil, false, nil
+	}
+	if rc != C.LY_SUCCESS {
+		return nil, false, lyError(t.ctx, "find path", int(rc))
+	}
+	if node == nil {
+		return nil, false, nil
+	}
+	return node, true, nil
+}
+
+// canonicalPath returns the canonical path of a node that path found, or path if
+// the canonical one does not find the node.
+func (t *RawDataTree) canonicalPath(path string, node *C.struct_lyd_node) string {
+	defer pinToOSThread()()
+	canonical := lydPathStd(node)
+	if canonical == "" || canonical == path {
+		return path
+	}
+	cpath := C.CString(canonical)
+	defer C.free(unsafe.Pointer(cpath))
+	if C.cam_path_finds(t.tree, cpath, node) == 0 { //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+		return path
+	}
+	return canonical
 }
 
 // Slice copies selected instance subtrees with their ancestor nodes and keys.
