@@ -562,6 +562,12 @@ func TestSuccessfulLookupIsQuiet(t *testing.T) {
 		}
 		t.Cleanup(part.Close)
 	}
+	// without data of the operation, the path can belong to both sides
+	part, err := ctx.NewData().Slice([]string{"/a:r/in", "/a:r/out"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	part.Close()
 }
 
 func TestPathOfHandleIsCanonical(t *testing.T) {
