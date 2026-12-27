@@ -400,9 +400,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   tree of the list into itself is refused and leaves the tree as it is.
 - `Get`, `TryGet`, `Exists`, `SetValue`, `RemovePath`, `UnlinkPath`,
   `UserOrderedListAt` and `Slice` find the nodes in the output of an RPC or
-  action. They looked only for nodes of the input. If no node has the path, it
-  must be valid for the side of the operation that the tree has. If only the
-  other side has such a schema node, the node is missing and the path is valid.
+  action. They looked only for nodes of the input. A path must be valid for the
+  side of the operation that the tree has: a request has only the input nodes
+  and a reply only the output nodes (RFC 7950 section 6.4.1). `Slice` returns
+  `CAMBIUM_E0006` for other paths. It returned an empty tree for a reply if the
+  path was valid for the input.
 - `gnmi.JSONIETFAtomicUpdate` tells apart nodes with the same name from two
   modules. For `/m:c/n:tag` it returned the value of `/m:c/m:tag`.
 - Native schema and diff handles now report user ordering only for lists

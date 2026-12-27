@@ -81,40 +81,16 @@ static LY_ERR cam_slice_copy(const struct lyd_node *siblings, const struct ly_ht
     return LY_SUCCESS;
 }
 
-// Paths do not tell the input of an operation from its output. cam_path_output
-// returns the side a path without a node belongs to, so that the right error is
-// reported: the only side that has such a schema node, or the side of the data.
+// Paths do not tell the input of an operation from its output. A request has only
+// the input nodes and a reply only the output nodes (RFC 7950 section 6.4.1), so
+// a path without a node must be valid for the side that the data have. Without
+// data of the operation, it can belong to both.
 static ly_bool cam_path_output(const struct ly_ctx *ctx, const struct lyd_node *tree, const char *path) {
     uint32_t quiet = 0, *options = ly_temp_log_options(&quiet);
-    ly_bool output = 0;
-    char *names = calloc(1, strlen(path) + 1), *prefix = strdup(path), quote = 0;
-    if (!names || !prefix) goto cleanup;
-
-    // the schema nodes, whatever the predicates
-    size_t len = 0, depth = 0;
-    for (const char *c = path; *c; ++c) {
-        if (quote) {
-            if (*c == quote) quote = 0;
-        } else if (*c == '\'' || *c == '"') {
-            quote = *c;
-        } else if (*c == '[') {
-            ++depth;
-        } else if (*c == ']') {
-            if (depth) --depth;
-        } else if (!depth) {
-            names[len++] = *c;
-        }
-    }
-    ly_bool in_input = lys_find_path(ctx, NULL, names, 0) != NULL;
-    if (in_input != (lys_find_path(ctx, NULL, names, 1) != NULL)) {
-        output = !in_input;
-        goto cleanup;
-    }
-
-    // the operation in the data
+    const struct lyd_node *side = NULL;
     struct lyd_node *match = NULL;
-    quote = 0;
-    for (char *c = prefix; tree && *c; ++c) {
+    char *prefix = strdup(path), quote = 0;
+    for (char *c = prefix; tree && c && *c; ++c) {
         if (quote) {
             if (*c == quote) quote = 0;
         } else if (*c == '\'' || *c == '"') {
@@ -127,7 +103,7 @@ static ly_bool cam_path_output(const struct ly_ctx *ctx, const struct lyd_node *
             if (rc || (match->schema->nodetype & (LYS_RPC | LYS_ACTION))) break;
         }
     }
-    const struct lyd_node *side = NULL;
+    free(prefix);
     if (match && (match->schema->nodetype & (LYS_RPC | LYS_ACTION))) {
         // implicit nodes can be of the other side
         for (const struct lyd_node *child = lyd_child(match); child; child = child->next) {
@@ -135,12 +111,8 @@ static ly_bool cam_path_output(const struct ly_ctx *ctx, const struct lyd_node *
             if (side && !(side->flags & LYD_DEFAULT)) break;
         }
     }
-    output = side ? !!(side->schema->flags & LYS_IS_OUTPUT) :
+    ly_bool output = side ? !!(side->schema->flags & LYS_IS_OUTPUT) :
             !lys_find_path(ctx, NULL, path, 0) && lys_find_path(ctx, NULL, path, 1);
-
-cleanup:
-    free(names);
-    free(prefix);
     ly_temp_log_options(options);
     return output;
 }

@@ -1447,7 +1447,10 @@ Backend/data-tier fixtures where both sides have a comparable backend.
   A configuration leaf-list requires a value predicate. Union predicates
   use the first matching member. Select `anydata` and `anyxml` as whole
   nodes only. Missing instances contribute nothing. Invalid
-  paths return `CAMBIUM_E0006`, including on empty trees. An empty selection
+  paths return `CAMBIUM_E0006`, including on empty trees. A path is invalid if
+  the schema has no such node or a predicate value does not match the type of its
+  key. In RPC and action data, a request has only the input nodes and a reply only
+  the output nodes (RFC 7950 section 6.4.1). An empty selection
   yields an empty tree and `/` selects all data. Slicing does not validate
   the result or add defaults.
 - **D · Ordered nodes (Backend/data tier).** `UserOrdered`/`UserOrderedLeafList` are **positional-only**

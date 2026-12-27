@@ -376,7 +376,6 @@ func TestPathsInOutput(t *testing.T) {
 		doc, path, want string
 	}{
 		{b.OpTypeRPC, `{"a:r":{"x":"2"}}`, "/a:r/x", `{"a:r":{"x":"2"}}`},
-		{b.OpTypeRPC, `{"a:r":{"x":"2"}}`, "/a:r/only", `{}`},
 		{b.OpTypeReply, `{"a:r":{"x":2,"only":"o"}}`, "/a:r/x", `{"a:r":{"x":2}}`},
 		{b.OpTypeReply, `{"a:r":{"x":2,"only":"o"}}`, "/a:r/only", `{"a:r":{"only":"o"}}`},
 		{b.OpTypeReply, `{"a:r":{"x":2,"row":[{"k":"a"},{"k":"b"}]}}`, "/a:r/row[k='b']", `{"a:r":{"row":[{"k":"b"}]}}`},
@@ -404,7 +403,8 @@ func TestPathsInOutput(t *testing.T) {
 	}
 }
 
-// If both sides of an operation have a node with the path, the data decide.
+// A request has only the input nodes and a reply only the output nodes (RFC 7950
+// section 6.4.1), so the path must be valid for the side that the tree has.
 func TestPathsInBothSides(t *testing.T) {
 	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
  leaf other {type string;}
@@ -444,6 +444,7 @@ func TestPathsInBothSides(t *testing.T) {
 		return tree
 	}
 	request := parse(b.OpTypeRPC, `{"a:r":{"in":"i","args":{"x":"a"},"item":[{"k":1}],"entry":[{"k":1}]}}`)
+	empty := parse(b.OpTypeRPC, `{"a:r":{"args":{"x":"a"}}}`)
 	reply := parse(b.OpTypeReply, `{"a:r":{"out":"o","res":{"x":"r"},"item":[{"k":"a"}],"entry":{"k":"e"},"num":[{"k":1}]}}`)
 	unknown := rootTree(t, ctx, `{"a:other":"o"}`)
 	both := parse(b.OpTypeReply, `{"a:r":{"box":{"x":5}}}`)
@@ -476,14 +477,16 @@ func TestPathsInBothSides(t *testing.T) {
 		slice string // or an error
 	}{
 		{"request", request, "/a:r/in", "i", "", `{"a:r":{"in":"i"}}`},
-		{"request, only in output", request, "/a:r/out", "", "path not found", `{}`},
-		{"request, list only in output", request, "/a:r/only[k='a']", "", "path not found", `{}`},
+		{"request, only in output", request, "/a:r/out", "", `"out"`, `"out"`},
+		{"request, list only in output", request, "/a:r/only[k='a']", "", `"only"`, `"only"`},
+		{"request, missing", empty, "/a:r/in", "", "path not found", `{}`},
 		{"request, no such node", request, "/a:r/args/none", "", `"none"`, `"none"`},
 		{"request, invalid key", request, "/a:r/item[k='bad']", "", "bad", "bad"},
 		{"request, other key", request, "/a:r/item[k='2']", "", "path not found", `{}`},
 		{"request, no key", request, "/a:r/entry/k", "", "", "requires an instance predicate"},
 		{"reply", reply, "/a:r/res/x", "r", "", `{"a:r":{"res":{"x":"r"}}}`},
-		{"reply, only in input", reply, "/a:r/in", "", "path not found", `{}`},
+		{"reply, only in input", reply, "/a:r/in", "", `"in"`, `"in"`},
+		{"reply, missing", reply, "/a:r/only[k='a']", "", "path not found", `{}`},
 		{"reply, no such node", reply, "/a:r/res/none", "", `"none"`, `"none"`},
 		{"reply, same name", reply, "/a:r/item[k='a']/k", "a", "", `{"a:r":{"item":[{"k":"a"}]}}`},
 		{"reply, other key", reply, "/a:r/item[k='b']", "", "path not found", `{}`},
@@ -493,7 +496,7 @@ func TestPathsInBothSides(t *testing.T) {
 		{"no operation, invalid key", unknown, "/a:r/entry[k='bad']", "", "bad", "bad"},
 		{"reply, container", reply, "/a:r/entry/k", "e", "", `{"a:r":{"entry":{"k":"e"}}}`},
 		{"both", both, "/a:r/box/x", "5", "", `{"a:r":{"box":{"x":5}}}`},
-		{"both, missing", both, "/a:r/box/note", "", "path not found", `{}`},
+		{"both, only in input", both, "/a:r/box/note", "", `"note"`, `"note"`},
 		{"both, invalid key", both, "/a:r/num[k='bad']", "", "bad", "bad"},
 		{"both filled, input", filled, "/a:r/box/note", "5", "", `{"a:r":{"box":{"note":"5"}}}`},
 		{"both filled, output", filled, "/a:r/box/x", "5", "", `{"a:r":{"box":{"x":5}}}`},
@@ -541,7 +544,7 @@ func TestSuccessfulLookupIsQuiet(t *testing.T) {
 	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
  rpc r {input {leaf in {type string;} leaf x {type string;}} output {leaf out {type string;} leaf x {type string;}}}
 }`)
-	for _, op := range []b.OpType{b.OpTypeRPC, b.OpTypeReply} {
+	for path, op := range map[string]b.OpType{"/a:r/in": b.OpTypeRPC, "/a:r/out": b.OpTypeReply} {
 		tree, err := ctx.ParseOp(b.FormatJSONIETF, op, []byte(`{"a:r":{"x":"x"}}`))
 		if err != nil {
 			t.Fatal(err)
@@ -550,16 +553,14 @@ func TestSuccessfulLookupIsQuiet(t *testing.T) {
 		if _, err := tree.Get("/a:r/x"); err != nil {
 			t.Error(err)
 		}
-		for _, path := range []string{"/a:r/in", "/a:r/out"} {
-			if tree.Exists(path) {
-				t.Errorf("%s exists", path)
-			}
-			part, err := tree.Slice([]string{path, "/a:r/x"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(part.Close)
+		if tree.Exists(path) {
+			t.Errorf("%s exists", path)
 		}
+		part, err := tree.Slice([]string{path, "/a:r/x"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(part.Close)
 	}
 }
 
