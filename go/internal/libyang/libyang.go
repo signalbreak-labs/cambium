@@ -54,6 +54,25 @@ static struct lyd_node *cam_lyd_child(const struct lyd_node *node) {
 	return lyd_child(node);
 }
 
+// The next default node for which NewPath added an opaque node.
+static struct lyd_node *cam_replaced_default(const struct lyd_node *added) {
+    if (!added || added->schema) return NULL;
+    for (struct lyd_node *node = lyd_first_sibling(added); node; node = node->next) {
+        if (node->schema && (node->flags & LYD_DEFAULT) && node->schema->module == lyd_node_module(added) &&
+            !strcmp(node->schema->name, LYD_NAME(added))) return node;
+    }
+    return NULL;
+}
+
+static ly_bool cam_any_metadata(const struct lyd_node *tree) {
+    const struct lyd_node *node;
+    LYD_TREE_DFS_BEGIN(tree, node) {
+        if (node->schema && node->meta) return 1;
+        LYD_TREE_DFS_END(tree, node);
+    }
+    return 0;
+}
+
 static const char *cam_lyd_get_value(const struct lyd_node *node) {
 	return lyd_get_value(node);
 }
@@ -561,6 +580,10 @@ func (t *RawDataTree) NewPath(path string, value *string, options uint32) error 
 		}
 	} else {
 		t.tree = C.lyd_first_sibling(t.tree)
+	}
+	for old := C.cam_replaced_default(newNode); old != nil; old = C.cam_replaced_default(newNode) {
+		t.reanchorBeforeDetach(old)
+		C.lyd_free_tree(old)
 	}
 
 	t.incrementGen()
@@ -1685,7 +1708,7 @@ type RawUserOrderedList struct {
 // list before that, so the entry stays usable. Schema nodes belong to one
 // context, so an entry from another context is refused too. AddDefaults on the
 // entry adds implicit nodes at the top level beside it, which can be of the same
-// leaf-list. They are freed.
+// leaf-list. They are freed, but not if they have metadata.
 func (l *RawUserOrderedList) take(entry *RawDataTree) (*C.struct_lyd_node, error) {
 	err := entry.requireContext()
 	if err != nil {
@@ -1697,7 +1720,7 @@ func (l *RawUserOrderedList) take(entry *RawDataTree) (*C.struct_lyd_node, error
 	var explicit, implicit []*C.struct_lyd_node
 	for cur := C.lyd_first_sibling(entry.tree); cur != nil; cur = cur.next {
 		switch {
-		case cur.schema == nil || cur.flags&C.LYD_DEFAULT == 0:
+		case cur.schema == nil || cur.flags&C.LYD_DEFAULT == 0 || C.cam_any_metadata(cur) != 0:
 			explicit = append(explicit, cur)
 		case cur.schema == l.entry.schema:
 			implicit = append(implicit, cur)

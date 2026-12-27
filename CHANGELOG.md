@@ -421,8 +421,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   condition that is not true any more (RFC 7950 sections 7.6.1, 7.7.2 and 7.9.3).
   It adds no default beside an opaque node with an invalid value for the same
   node, which JSON printed as two members with one name.
-- `NewPath` with the value of a default entry of a leaf-list makes it a given
-  entry, as for a leaf. It returned no error, but the entry was not printed.
+- `Validate` uses the same rules before it checks the data. It kept the other
+  defaults of a leaf-list if the given entry has the value of a default, so
+  `must` expressions counted them. It also did not add a default entry again
+  after `RemovePath`.
+- An empty container with an annotation does not select its case, so
+  `AddDefaults` adds the default case (RFC 7950 section 7.5.1).
+- `NewPath` with the value of a default entry of a leaf-list adds a given entry at
+  the end, as in data without defaults. It returned no error, but the entry was
+  not printed.
+- `NewPath` with `Opaque` creates an opaque node only if the value is not valid.
+  It created one for each value. An opaque node replaces the defaults of the leaf
+  or leaf-list. For a leaf with a default, the call returned an error, and for a
+  leaf-list no error, but it wrote nothing.
 - `gnmi.JSONIETFAtomicUpdate` tells apart nodes with the same name from two
   modules. For `/m:c/n:tag` it returned the value of `/m:c/m:tag`.
 - Native schema and diff handles now report user ordering only for lists

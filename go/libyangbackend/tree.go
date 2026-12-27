@@ -90,7 +90,8 @@ type NewPathOpts struct {
 	// has nodes of its input cannot get nodes of its output, and the other way
 	// around.
 	Output bool
-	// Opaque creates opaque nodes for unknown data.
+	// Opaque creates an opaque node if the value is not valid. It replaces the
+	// defaults of the node. A valid value creates an ordinary node.
 	Opaque bool
 }
 
@@ -110,7 +111,7 @@ func (o NewPathOpts) raw() uint32 {
 
 // ImplicitOpts controls which implicit/default nodes AddDefaults materializes.
 type ImplicitOpts struct {
-	// NoState skips state data while adding defaults.
+	// NoState adds no defaults of state data. Those that the tree has stay.
 	NoState bool
 	// Output adds the defaults of the output of an RPC or action that has no
 	// nodes yet. Otherwise its nodes decide: a request gets the defaults of the
