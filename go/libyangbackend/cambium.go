@@ -125,13 +125,15 @@ type WithDefaults int
 const (
 	// WithDefaultsExplicit prints explicit nodes only (value 0).
 	WithDefaultsExplicit WithDefaults = iota
-	// WithDefaultsTrim suppresses nodes whose value equals the schema default.
+	// WithDefaultsTrim suppresses leaves and leaf-list entries whose value equals
+	// the schema default, also inside anydata. Reading the output can then give
+	// other data, for example the default case of a choice.
 	WithDefaultsTrim
 	// WithDefaultsAll prints all the default nodes that the tree has. Validation
 	// and AddDefaults add them.
 	WithDefaultsAll
-	// WithDefaultsAllTagged also tags defaults with ietf-netconf-with-defaults
-	// in XML and JSON.
+	// WithDefaultsAllTagged also tags defaults in XML and JSON if the context has
+	// the module ietf-netconf-with-defaults.
 	WithDefaultsAllTagged
 )
 
@@ -141,8 +143,9 @@ type SerializeFlags struct {
 	// always has them.
 	Siblings bool
 	// Shrink removes insignificant whitespace (LYD_PRINT_SHRINK). In LYB, it
-	// leaves out the defaults that validation adds again. Added defaults with
-	// an annotation stay, and are given nodes when they are read.
+	// leaves out the defaults that validation adds again. An added default with
+	// an annotation stays, for a leaf-list with all its entries, unless
+	// WithDefaultsTrim leaves it out. It is a given node when it is read.
 	Shrink bool
 	// KeepEmptyContainers preserves empty non-presence containers.
 	KeepEmptyContainers bool

@@ -6321,17 +6321,34 @@ lyd_is_default(const struct lyd_node *node)
 static ly_bool
 cam_has_default(const struct lyd_node *node, const struct lysc_value *dflt)
 {
+    const struct ly_ctx *ctx = node->schema->module->ctx;
     const struct lyd_value *value = &((const struct lyd_node_term *)node)->value;
-    const struct lysc_type *member = NULL;
+    const struct lysc_type *type = ((const struct lysc_node_leaf *)node->schema)->type;
+    const struct lyplg_type *plugin = LYSC_GET_TYPE_PLG(type->plugin_ref);
+    struct lyd_value other = {0};
+    struct ly_err_item *err = NULL;
+    ly_bool equal, stored;
+    LY_ERR rc;
 
     if (lysc_value_cmp(node->schema, node, dflt, lyd_get_value(node))) {
         return 0;
     } else if (value->realtype->basetype != LY_TYPE_UNION) {
         return 1;
     }
-    lyd_value_validate3(node->schema, dflt->str, strlen(dflt->str), LY_VALUE_SCHEMA_RESOLVED, dflt->prefixes,
-            LYD_HINT_SCHEMA, node, 0, &member, NULL);
-    return member == value->subvalue->value.realtype;
+
+    /* the member type can be a union as well, also that of the target of a leafref */
+    rc = plugin->store(ctx, type, dflt->str, strlen(dflt->str) * 8, 0, LY_VALUE_SCHEMA_RESOLVED, dflt->prefixes,
+            LYD_HINT_SCHEMA, node->schema, &other, NULL, &err);
+    stored = !rc || (rc == LY_EINCOMPLETE);
+    if (rc == LY_EINCOMPLETE) {
+        rc = plugin->validate_tree(ctx, type, node, node, &other, &err);
+    }
+    ly_err_free(err);
+    equal = !rc && !LYSC_GET_TYPE_PLG(value->realtype->plugin_ref)->compare(ctx, value, &other);
+    if (stored) {
+        plugin->free(ctx, &other);
+    }
+    return equal;
 }
 
 LIBYANG_API_DEF ly_bool
@@ -6340,3 +6357,168 @@ lyd_is_default(const struct lyd_node *node)
 replace_once("!lysc_value_cmp(node->schema, node, &leaf->dflt, lyd_get_value(node))" "cam_has_default(node, &leaf->dflt)")
 replace_once("!lysc_value_cmp(node->schema, node, &llist->dflts[u], lyd_get_value(node))" "cam_has_default(node, &llist->dflts[u])")
 file(WRITE "${values}" "${source}")
+
+# A container without other content was left out with its annotations.
+set(out "${directory}/out.c")
+file(SHA256 "${out}" digest)
+if(NOT digest STREQUAL "4862de8d8c11965db81b61e39263891a63eccc65a04ef9e22c4775ce1e5ca0e1")
+    message(FATAL_ERROR "Review the libyang container annotation workaround for this version")
+endif()
+file(READ "${out}" source)
+replace_once([=[
+LIBYANG_API_DEF ly_bool
+lyd_node_should_print(const struct lyd_node *node, uint32_t options)
+]=] [=[
+/**
+ * @brief Check whether a container without other content is printed.
+ *
+ * It is for its annotations (RFC 7952 section 5.1), or for a container in it.
+ *
+ * @param[in] node Node to check.
+ * @param[in] options Printer options.
+ * @return Whether it is.
+ */
+static ly_bool
+cam_print_container(const struct lyd_node *node, uint32_t options)
+{
+    const struct lyd_node *child;
+    const struct lyd_meta *meta;
+
+    if (!lysc_is_np_cont(node->schema)) {
+        return 0;
+    }
+    LY_LIST_FOR(node->meta, meta) {
+        if (lyd_metadata_should_print(meta)) {
+            return 1;
+        }
+    }
+    LY_LIST_FOR(lyd_child(node), child) {
+        if (lyd_node_should_print(child, options)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+LIBYANG_API_DEF ly_bool
+lyd_node_should_print(const struct lyd_node *node, uint32_t options)
+]=])
+replace_once([=[
+            /* implicit default node/NP container with only default nodes */
+            return 0;
+]=] [=[
+            /* implicit default node/NP container with only default nodes */
+            return cam_print_container(node, options);
+]=])
+replace_range([=[
+            LY_LIST_FOR(lyd_child(node), elem) {
+]=]
+              [=[
+        }
+    } else if ((node->flags & LYD_DEFAULT) && (node->schema->nodetype == LYS_CONTAINER)) {
+]=] [=[
+            return cam_print_container(node, options);
+]=])
+# This looked at all nodes below, and again for each container among them, so each level
+# of containers doubled the time.
+replace_range([=[
+        /* avoid empty default containers */
+]=]
+              [=[
+    } else if ((node->flags & LYD_DEFAULT) && !(options & LYD_PRINT_WD_MASK) && !(node->schema->flags & LYS_CONFIG_R)) {
+]=] [=[
+        /* avoid empty default containers */
+        return cam_print_container(node, options);
+]=])
+file(WRITE "${out}" "${source}")
+
+# The annotations of a leaf-list are an array beside that of its values. It also had places
+# for the entries that WithDefaultsTrim or a missing Siblings leaves out. If the last entry
+# was left out, the array was printed later, outside the parent.
+set(json "${directory}/printer_json.c")
+file(SHA256 "${json}" digest)
+if(NOT digest STREQUAL "f38f928285b40f5ad9b69382614a4ac53aee74e00ff631cc10a76cd0a899f87b")
+    message(FATAL_ERROR "Review the libyang leaf-list annotation workaround for this version")
+endif()
+file(READ "${json}" source)
+replace_once([=[
+/**
+ * @brief Print leaf-list's metadata or opaque nodes attributes.
+]=] [=[
+/* Is only one of the nodes with the parent of this one printed? */
+static ly_bool
+cam_only_root(const struct jsonpr_ctx *pctx, const struct lyd_node *node)
+{
+    return !(pctx->options & LYD_PRINT_SIBLINGS) && (node->parent == pctx->root->parent);
+}
+
+/**
+ * @brief Print leaf-list's metadata or opaque nodes attributes.
+]=])
+replace_once([=[
+    LY_LIST_FOR(node, iter) {
+        PRINT_COMMA;
+        if (iter->schema && ((iter->flags]=] [=[
+    LY_LIST_FOR(node, iter) {
+        if (!matching_node(node, iter)) {
+            break;
+        } else if (cam_only_root(pctx, iter) ? (iter != pctx->root) : !lyd_node_should_print(iter, pctx->options)) {
+            continue;
+        }
+        PRINT_COMMA;
+        if (iter->schema && ((iter->flags]=])
+replace_once([=[
+        LEVEL_PRINTED;
+        if (!matching_node(iter, iter->next)) {
+            break;
+        }
+    }
+]=] [=[
+        LEVEL_PRINTED;
+    }
+]=])
+replace_once([=[
+/**
+ * @brief Print all the types of data node including its metadata.
+]=] [=[
+/* Print the metadata of a leaf-list after its last node. */
+static LY_ERR
+cam_finish_leaflist(struct jsonpr_ctx *pctx, const struct lyd_node *node)
+{
+    if (pctx->first_leaflist && (!matching_node(node->next, pctx->first_leaflist) || cam_only_root(pctx, node))) {
+        LY_CHECK_RET(json_print_meta_attr_leaflist(pctx));
+        pctx->first_leaflist = NULL;
+    }
+    return LY_SUCCESS;
+}
+
+/**
+ * @brief Print all the types of data node including its metadata.
+]=])
+replace_once([=[
+            json_print_array_close(pctx);
+        }
+        return LY_SUCCESS;
+    }
+
+    if (!node->schema) {
+]=] [=[
+            json_print_array_close(pctx);
+            pctx->level_printed = pctx->level;
+        }
+        return cam_finish_leaflist(pctx, node);
+    }
+
+    if (!node->schema) {
+]=])
+replace_once([=[
+    if (pctx->first_leaflist && !matching_node(node->next, pctx->first_leaflist)) {
+        json_print_meta_attr_leaflist(pctx);
+        pctx->first_leaflist = NULL;
+    }
+
+    return LY_SUCCESS;
+]=] [=[
+    return cam_finish_leaflist(pctx, node);
+]=])
+file(WRITE "${json}" "${source}")

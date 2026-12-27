@@ -83,11 +83,18 @@ func TestCompactLYBKeepsGivenData(t *testing.T) {
 	ctx := constraintContext(t, "ietf-netconf-with-defaults", withDefaults, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
  import ietf-yang-metadata {prefix md;}
  md:annotation note {type string;}
+ identity base; identity red {base base;}
  container c {leaf x {type string; default X;} leaf-list n {type uint8; default 2; default 1;} container in {leaf y {type string; default Y;}}}
  anydata a;
  container p {
   presence "given"; leaf-list u {type uint8; ordered-by user; default 1;}
   leaf one {type union {type uint8; type string;} default 1;} leaf-list ones {type union {type uint8; type string;} ordered-by user; default 1;}
+ }
+ container q {
+  presence "given"; leaf other {type union {type uint8; type identityref {base base;} type string;}}
+  typedef ref {type union {type leafref {path "/m:q/m:other"; require-instance false;} type boolean;}}
+  leaf one {type ref; default 1;} leaf-list ones {type ref; ordered-by user; default 1;}
+  leaf color {type ref; default m:red;} leaf-list colors {type ref; ordered-by user; default m:red;}
  }
 }`)
 	const (
@@ -119,6 +126,12 @@ func TestCompactLYBKeepsGivenData(t *testing.T) {
 		{"trimmed last entry", `{"m:p":{"u":[2,1]}}`, true, trim, `{"m:p":{"u":[2]}}`},
 		{"trimmed union", `{"m:p":{"one":1,"ones":[1,2]}}`, true, trim, `{"m:p":{"ones":[2]}}`},
 		{"trimmed union with another member type", `{"m:p":{"one":"1","ones":["1",1]}}`, true, trim, `{"m:p":{"one":"1","ones":["1"]}}`},
+		{"trimmed reference to a union", `{"m:q":{"one":1,"ones":[1,2],"color":"red","colors":["red","blue"]}}`, true, trim, `{"m:q":{"ones":[2],"colors":["blue"]}}`},
+		{"trimmed reference to another member type", `{"m:q":{"one":"1","ones":[2,"1",3,1]}}`, true, trim, `{"m:q":{"one":"1","ones":[2,"1",3]}}`},
+		{"trimmed container in containers", `{"m:c":{"in":{"@":{"m:note":"n"},"y":"Y"}}}`, true, trim, `{"m:c":{"in":{"@":{"m:note":"n"}}}}`},
+		{"trimmed first entry with metadata", `{"m:p":{"u":[1,2],"@u":[null,{"m:note":"two"}]}}`, true, trim, `{"m:p":{"u":[2],"@u":[{"m:note":"two"}]}}`},
+		{"trimmed entries with metadata", `{"m:p":{"u":[2,1,3,4],"@u":[{"m:note":"two"},null,{"m:note":"three"}]}}`, true, trim, `{"m:p":{"u":[2,3,4],"@u":[{"m:note":"two"},{"m:note":"three"},null]}}`},
+		{"trimmed last entry with metadata", `{"m:p":{"u":[2,1],"@u":[{"m:note":"two"}]}}`, true, trim, `{"m:p":{"u":[2],"@u":[{"m:note":"two"}]}}`},
 		{"trimmed", `{"m:c":{"x":"X","n":[3]}}`, true, trim, `{"m:c":{"n":[3]}}`},
 	} {
 		for _, shrink := range []bool{true, false} {
@@ -141,7 +154,7 @@ func TestCompactLYBKeepsGivenData(t *testing.T) {
 				if got := dataWithDefaults(t, again, cambium.FormatJSONIETF); got != tc.want {
 					t.Errorf("got %s, want %s", got, tc.want)
 				}
-				if tc.defaults == trim && !strings.Contains(tc.doc, "m:note") {
+				if tc.defaults == trim {
 					trimmed, err := tree.Serialize(cambium.FormatJSONIETF, cambium.SerializeFlags{Siblings: true, Shrink: true, WithDefaults: trim})
 					if err != nil || string(trimmed) != tc.want {
 						t.Errorf("JSON_IETF: got %s %v, want %s", trimmed, err, tc.want)
@@ -162,5 +175,74 @@ func TestCompactLYBKeepsGivenData(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The text of a string can be the same as that of a default identity.
+func TestTrimKeepsTextOfOtherMemberType(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ identity base; identity red {base base;}
+ typedef name {type union {type identityref {base base;} type string;}}
+ container p {
+  presence "given"; leaf target {type name;}
+  leaf direct {type name; default m:red;}
+  leaf ref {type union {type leafref {path "../target"; require-instance false;} type boolean;} default m:red;}
+ }
+}`)
+	for _, tc := range []struct{ doc, want string }{
+		{`<p xmlns="urn:m" xmlns:m="urn:m"><direct>m:red</direct><ref>m:red</ref></p>`, `{"m:p":{}}`},
+		{`<p xmlns="urn:m" xmlns:m="urn:other"><direct>m:red</direct><ref>m:red</ref></p>`, `{"m:p":{"direct":"m:red","ref":"m:red"}}`},
+	} {
+		tree, err := ctx.Parse(cambium.FormatXML, cambium.ParseMode{Strict: true}, []byte(tc.doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := tree.Serialize(cambium.FormatJSONIETF, cambium.SerializeFlags{Siblings: true, Shrink: true, WithDefaults: cambium.WithDefaultsTrim})
+		tree.Close()
+		if err != nil || string(got) != tc.want {
+			t.Errorf("%s: got %s %v, want %s", tc.doc, got, err, tc.want)
+		}
+	}
+}
+
+// RFC 7952 section 5.1: a container can have annotations, also without any child.
+func TestPrintAnnotatedContainer(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ import ietf-yang-metadata {prefix md;}
+ md:annotation note {type string;}
+ container p {presence "given"; container out {container c {leaf n {type uint8;} leaf d {type string; default D;}}}}
+ leaf-list top {type uint8;}
+}`)
+	for _, defaults := range []cambium.WithDefaults{cambium.WithDefaultsExplicit, cambium.WithDefaultsTrim, cambium.WithDefaultsAll} {
+		for _, parseOnly := range []bool{true, false} {
+			tree, err := ctx.Parse(cambium.FormatJSONIETF, cambium.ParseMode{Strict: true, ParseOnly: parseOnly}, []byte(`{"m:p":{"out":{"c":{"@":{"m:note":"n"}}}}}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, dXML := "", `/>`
+			if defaults == cambium.WithDefaultsAll && !parseOnly {
+				d, dXML = `,"d":"D"`, `><d>D</d></c>`
+			}
+			for format, want := range map[cambium.Format]string{
+				cambium.FormatJSONIETF: `"m:p":{"out":{"c":{"@":{"m:note":"n"}` + d + `}}}}`,
+				cambium.FormatXML:      `<p xmlns="urn:m"><out><c xmlns:m="urn:m" m:note="n"` + dXML + `</out></p>`,
+			} {
+				got, err := tree.Serialize(format, cambium.SerializeFlags{Siblings: true, Shrink: true, WithDefaults: defaults})
+				if err != nil || !strings.HasSuffix(strings.TrimSpace(string(got)), want) {
+					t.Errorf("defaults %v, parse only %v: got %s %v, want %s", defaults, parseOnly, got, err, want)
+				}
+			}
+			tree.Close()
+		}
+	}
+
+	tree, err := ctx.Parse(cambium.FormatJSONIETF, cambium.ParseMode{Strict: true, ParseOnly: true}, []byte(`{"m:top":[1,2],"@m:top":[{"m:note":"one"},{"m:note":"two"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	got, err := tree.Serialize(cambium.FormatJSONIETF, cambium.SerializeFlags{Shrink: true})
+	if want := `{"m:top":[1],"@m:top":[{"m:note":"one"}]}`; err != nil || string(got) != want {
+		t.Errorf("only the first node: got %s %v, want %s", got, err, want)
 	}
 }
