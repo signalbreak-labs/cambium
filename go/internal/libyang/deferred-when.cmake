@@ -3156,8 +3156,10 @@ replace_once([=[
 static void
 cam_set_text(struct lyxp_set *set)
 {
-    set->prefix_data = (set->format == LY_VALUE_SCHEMA_RESOLVED) ? set->prefix_data : NULL;
-    set->format = LY_VALUE_CANON;
+    if (set->format != LY_VALUE_CANON) {
+        set->prefix_data = (set->format == LY_VALUE_SCHEMA_RESOLVED) ? set->prefix_data : NULL;
+        set->format = LY_VALUE_CANON;
+    }
 }
 
 /**
@@ -3174,11 +3176,11 @@ replace_once([=[
     }
 ]=] [=[
     struct lyxp_set *arg = arg_count ? args[0] : set;
-    ly_bool nodes = (arg->type == LYXP_SET_NODE_SET);
+    ly_bool string = (arg->type == LYXP_SET_STRING);
 
     rc = lyxp_set_cast(arg, LYXP_SET_STRING);
     LY_CHECK_RET(rc);
-    if (nodes) {
+    if (!string) {
         cam_set_text(arg);
     }
     if (arg_count) {

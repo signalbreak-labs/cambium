@@ -105,6 +105,13 @@ func TestTextOfIdentity(t *testing.T) {
 		{"../u = concat('own', '')", own, false},
 		{"../l[k = concat('own', '')]", own, false},
 		{"../l[k = concat('p:', 'own')]", own, true},
+		{"../i = normalize-space(string(../i))", own, true},
+		{"../i = normalize-space(concat('p:', 'own'))", own, true},
+		{"../i = normalize-space(concat('m:', 'own'))", own, false},
+		{"../l[k = normalize-space(string(../i))]", own, true},
+		{"../i = string(concat('own', ''))", own, false},
+		{"../i = string(true())", "m:true", false},
+		{"../l[k = string(true())]", "m:true", false},
 		{"derived-from-or-self(../i, ../j)", imported, true},
 		{"derived-from-or-self(../i, ../j)", dnode, true},
 		{"name(../i) = 'p:i'", imported, true},
@@ -113,7 +120,7 @@ func TestTextOfIdentity(t *testing.T) {
 			ctx := constraintContext(t, "types", identityBase, "d", identityOther,
 				"far", strings.NewReplacer("module d ", "module far ", "urn:d", "urn:far").Replace(identityOther),
 				"m", `module m {yang-version 1.1; namespace "urn:m"; prefix p; import types {prefix d;} import d {prefix other;}
- identity own {base d:base;}
+ identity own {base d:base;} identity true {base d:base;}
  container c {
   leaf i {type identityref {base d:base;}} leaf j {type identityref {base d:base;}}
   leaf u {type union {type identityref {base d:base;} type string;}} leaf r {type leafref {path "../i";}}
@@ -137,26 +144,17 @@ func TestTextOfIdentity(t *testing.T) {
 // A name without a prefix is one of the module with the expression, also if another module
 // uses the grouping that has it (RFC 7950, section 5.4).
 func TestDerivedFromInGrouping(t *testing.T) {
-	for _, tc := range []struct {
-		must string
-		want bool
-	}{
-		{"derived-from(i, 'base')", true},
-		{"derived-from-or-self(i, 'red')", true},
-		{"derived-from-or-self(i, name)", true},
-		{"derived-from(i, concat('ba', 'se'))", true},
-		{"derived-from(i, 'red')", false},
-		{"derived-from-or-self(i, 'blue')", false},
-		{"derived-from(i, 'g:base')", true},
-		{"../box[derived-from(i, 'base')]", true},
+	for _, must := range []string{
+		"derived-from(i, 'base')", "derived-from-or-self(i, 'red')", "derived-from-or-self(i, name)", "derived-from(i, concat('ba', 'se'))",
+		"not(derived-from(i, 'red'))", "not(derived-from-or-self(i, 'blue'))", "derived-from(i, 'g:base')", "../box[derived-from(i, 'base')]",
 	} {
 		for name, user := range map[string]string{
 			"other names": "", "same names": "identity base; identity red; identity blue;",
 		} {
 			for _, submodule := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s with %s, submodule %v", tc.must, name, submodule), func(t *testing.T) {
+				t.Run(fmt.Sprintf("%s with %s, submodule %v", must, name, submodule), func(t *testing.T) {
 					body := `identity base; identity red {base base;} identity blue {base base;}
- grouping fields {container box {leaf i {type identityref {base base;}} leaf name {type string;} must "` + tc.must + `";}}`
+ grouping fields {container box {leaf i {type identityref {base base;}} leaf name {type string;} must "` + must + `";}}`
 					files := map[string]string{
 						"grp": `module grp {yang-version 1.1; namespace "urn:g"; prefix g; ` + body + "}",
 						"m":   `module m {yang-version 1.1; namespace "urn:m"; prefix p; import grp {prefix gr;} ` + user + ` uses gr:fields;}`,
@@ -166,12 +164,10 @@ func TestDerivedFromInGrouping(t *testing.T) {
 						files["part"] = `submodule part {yang-version 1.1; belongs-to grp {prefix g;} ` + body + "}"
 					}
 					tree, err := identityContext(t, files, "grp", "m").Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{"m:box":{"i":"grp:red","name":"red"}}`))
-					if err == nil {
-						tree.Close()
+					if err != nil {
+						t.Fatalf("%v %+v", err, diagnosticsOf(err))
 					}
-					if tc.want != (err == nil) {
-						t.Errorf("got %v %+v, want valid %v", err, diagnosticsOf(err), tc.want)
-					}
+					tree.Close()
 				})
 			}
 		}
