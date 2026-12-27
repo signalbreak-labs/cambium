@@ -186,6 +186,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     not exist, `flag = false()` is now true.
   - `string-length()`, `substring()` and `translate()` count characters
     instead of bytes. `normalize-space()` replaces a single tab or line break.
+  - In a `must` or `when`, functions such as `string()` and `starts-with()` get
+    an `identityref` with the prefix from the `import` statement, as RFC 7950
+    section 9.10.3 requires. They got the name of the module, so an expression
+    such as `string(type) = 'module-name:identity'` has to use the prefix now.
+    `type = 'prefix:identity'` works as before, and `Select` still uses module
+    names. `name()` returns the prefix of the own module instead of `(null)`.
   - A `when` that reads the text of a container waits for conditional nodes
     inside it that have text. Before, it could see a default that was about to
     be removed. Two conditional siblings with text that both read the text of

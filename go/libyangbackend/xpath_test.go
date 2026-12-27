@@ -715,6 +715,7 @@ func TestCompareWithPendingText(t *testing.T) {
 		{"not(/m:p > concat(/m:fixed, ''))", true},
 		{"not(normalize-space(/m:fixed) < /m:p)", true},
 		{"not(/m:p > number(/m:fixed))", true},
+		{"not(/m:p > number(/m:copy))", true},
 		{"/m:p != number(/m:fixed)", true},
 		{"not(/m:p > /m:fixed/text())", true},
 		{"not(/m:p > /m:text/@m:either)", true},
@@ -740,7 +741,6 @@ func TestCompareWithPendingText(t *testing.T) {
 		{"not(/m:p > /m:changing[m:k = '7']/m:n)", false},
 		{"not(/m:p > /m:many[m:k = '87']/m:n)", false},
 		{"not(/m:p > /m:keys[m:a = '7'][m:b = /m:fixed]/m:n)", false},
-		{"not(/m:p > number(/m:copy))", false},
 		{"not(/m:p > /m:state/descendant::text())", false},
 	} {
 		t.Run(tc.expr, func(t *testing.T) {
