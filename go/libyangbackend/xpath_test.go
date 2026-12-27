@@ -1160,12 +1160,12 @@ func TestDerefKeyWithOtherPrefixInAnydata(t *testing.T) {
 			doc := `<m:a xmlns:m="urn:m" xmlns:o="urn:o">` + content
 			want := ""
 			for i, uri := range uris[:2] {
-				doc += fmt.Sprintf(`<m:row %s="%s"><m:k>%s</m:k><m:v>%d</m:v></m:row>`, tc.ns, uri, tc.key, i)
+				doc += `<m:row ` + tc.ns + `="` + uri + `"><m:k>` + tc.key + `</m:k><m:v>` + strconv.Itoa(i) + `</m:v></m:row>`
 				if uri == uris[2] {
 					want = strconv.Itoa(i)
 				}
 			}
-			doc += fmt.Sprintf(`<o:p %s="%s">/m:row[m:k="%s"]/m:v</o:p></m:a>`, tc.ns, uris[2], tc.key)
+			doc += `<o:p ` + tc.ns + `="` + uris[2] + `">/m:row[m:k="` + tc.key + `"]/m:v</o:p></m:a>`
 			tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(doc))
 			if err != nil {
 				t.Fatal(err)
