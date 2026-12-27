@@ -8,6 +8,7 @@ package libyangbackend_test
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	b "github.com/signalbreak-labs/cambium/go/libyangbackend"
@@ -484,5 +485,45 @@ func TestValidateModuleRemoveOnlyRoot(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The conditions inside anydata of another module are not evaluated, and nothing waits for them.
+func TestValidateModuleReadsAnydata(t *testing.T) {
+	for _, kind := range []string{"must", "when"} {
+		ctx := constraintContext(t, "payload", `module payload {yang-version 1.1; namespace "urn:payload"; prefix p;
+ anydata a; leaf mode {type string;} leaf x {type string; when "/p:mode = 'on'";}
+}`, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m; import payload {prefix p;}
+ leaf y {type string; `+kind+` "/p:a/p:x = 'in'";}
+}`)
+		for text, valid := range map[string]bool{"in": true, "out": false} {
+			tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(`{"m:y":"ok","payload:a":{"payload:x":"`+text+`"}}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = tree.ValidateModule("m", b.ValidateMode{})
+			tree.Close()
+			if diagnostics := diagnosticsOf(err); valid && err != nil || !valid && (len(diagnostics) != 1 || diagnostics[0].DataPath != "/m:y") {
+				t.Errorf("%s, text %q: got %v %+v", kind, text, err, diagnostics)
+			}
+		}
+	}
+}
+
+// An invalid value is found and reported, also by a step that reads all nodes below.
+func TestValidateReportsInvalidConditionalValue(t *testing.T) {
+	for _, path := range []string{"/m:x", "//m:x", "../*[local-name() = 'x']"} {
+		ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf mode {type string;} leaf x {type uint8; when "/m:mode = 'on'";} leaf y {type string; must "`+path+` = 'bad'";}
+}`)
+		tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Opaque: true, ParseOnly: true}, []byte(`{"m:mode":"on","m:x":"bad","m:y":"ok"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = tree.Validate(b.ValidateMode{MultiError: true})
+		tree.Close()
+		if diagnostics := diagnosticsOf(err); len(diagnostics) != 1 || !strings.Contains(diagnostics[0].Message, `Invalid non-number-encoded uint8 value "bad"`) {
+			t.Errorf("%s: got %v %+v", path, err, diagnostics)
+		}
 	}
 }

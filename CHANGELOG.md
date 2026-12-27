@@ -212,6 +212,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - An expression can read conditional nodes inside `anydata`. Validation does
     not evaluate their conditions, so it failed as unresolved, or the nodes were
     hidden if the same schema node outside `anydata` had the expression.
+    `ValidateModule` gives a result for such an expression, too. With `Opaque`,
+    `//x` finds an invalid value of a conditional node like `/x` does, so
+    validation reports the value and no longer fails as unresolved.
 
 - Native validation now resolves `when` conditions after adding defaults in the
   selected modules and before checking leafrefs. Validation during parsing uses
