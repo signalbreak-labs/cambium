@@ -936,6 +936,53 @@ func TestValidateAnydataText(t *testing.T) {
 	}
 }
 
+// The content of anydata is data of its own (RFC 7950 section 7.10), so an absolute path in
+// it starts there, also that of an instance-identifier that an outer expression follows.
+func TestDerefInAnydata(t *testing.T) {
+	const doc = `{"m:z":"out","m:ref":"out","m:ptr":"/m:z","m:u":"/m:z","m:a":{"m:z":"in","m:ref":"in","m:ptr":"/m:z","m:u":"/m:z","m:a":{"m:z":"deep","m:ref":"deep","m:ptr":"/m:z","m:u":"/m:z"}}}`
+	const module = `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf z {type string;} leaf ref {type leafref {path "/m:z";}} leaf ptr {type instance-identifier;}
+ leaf u {type union {type uint8; type instance-identifier;}} anydata a;
+ leaf gate {type string; must "%s";}
+}`
+	ctx := constraintContext(t, "m", fmt.Sprintf(module, "true()"))
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	for _, leaf := range []string{"ref", "ptr", "u"} {
+		for in, want := range map[string]string{"": "/m:z", "/m:a": "/m:a/z", "/m:a/a": "/m:a/a/z"} {
+			expr := "deref(" + in + "/m:" + leaf + ")"
+			set, err := tree.Select(expr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, node := range set.Iter() {
+				path, err := node.Path()
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, path)
+			}
+			if len(got) != 1 || got[0] != want {
+				t.Errorf("%s: got %v, want %s", expr, got, want)
+			}
+		}
+		for value, valid := range map[string]bool{"in": true, "out": false} {
+			ctx := constraintContext(t, "m", fmt.Sprintf(module, "deref(/m:a/m:"+leaf+") = '"+value+"' and /m:z = 'out'"))
+			tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(strings.TrimSuffix(doc, "}")+`,"m:gate":"go"}`))
+			if (err == nil) != valid {
+				t.Errorf("%s = %s: got %v, want valid %v", leaf, value, err, valid)
+			}
+			if err == nil {
+				tree.Close()
+			}
+		}
+	}
+}
+
 // A node-set argument can hold the document root, an annotation, a text node,
 // or anydata without content. Some of them have no schema node or no value.
 func TestConstraintOnNodeKinds(t *testing.T) {

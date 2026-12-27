@@ -243,6 +243,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     section 5.2 requires: `string(.)` of a container with the leaves `A` and
     `B` is `AB`. It also had indentation, line breaks and the tags of `anydata`
     in it. The text of an empty container is empty.
+  - Absolute paths inside `anydata` start at the top of its content. This holds
+    for the path of a leafref, and for an `instance-identifier` that `deref()`
+    follows. They started at the top of the document.
   - An expression can read conditional nodes inside `anydata`. Validation does
     not evaluate their conditions, so it failed as unresolved, or the nodes were
     hidden if the same schema node outside `anydata` had the expression.

@@ -1421,6 +1421,16 @@ cam_validated_in(const struct lyd_node *node)
     return node->parent;
 }
 
+/* The top-level node above the node in the data that it is in. */
+static const struct lyd_node *
+cam_top_node(const struct lyd_node *node)
+{
+    while (node->parent && !(node->parent->schema && (node->parent->schema->nodetype & LYD_NODE_ANY))) {
+        node = node->parent;
+    }
+    return node;
+}
+
 /* Whether validation still has to evaluate the condition of a node. It never does that
  * inside anydata. */
 static ly_bool
@@ -1634,6 +1644,7 @@ cam_deref(struct lyxp_set *set, const struct lyd_node *node, const struct lysc_t
     const struct lysc_type_leafref *lref = (const struct lysc_type_leafref *)type;
     const struct lysc_type_union *type_u = (const struct lysc_type_union *)type;
     struct ly_set *targets = NULL;
+    const struct lyd_node *root;
     struct lyd_node *target;
     struct lyd_value member, *used;
     char *errmsg = NULL;
@@ -1671,7 +1682,8 @@ cam_deref(struct lyxp_set *set, const struct lyd_node *node, const struct lysc_t
     } else if (type->basetype != LY_TYPE_UNION) {
         if (type->basetype == LY_TYPE_INST) {
             cam_met_pending = 0;
-            rc = ly_path_eval(value->target, set->tree, NULL, &target);
+            root = cam_top_node(node);
+            rc = ly_path_eval(value->target, root->parent ? root : set->tree, NULL, &target);
             LY_CHECK_RET(cam_met_pending && !(options & LYXP_IGNORE_WHEN), LY_EINCOMPLETE);
             rc = rc ? LY_SUCCESS : cam_add_target(set, target, options);
         }
@@ -4914,16 +4926,6 @@ const struct lyd_node *
 lyxp_node_first_doc_root_child(const struct lyd_node *cur_node, const struct lyd_node *tree)
 {
 ]=] [=[
-/* The top-level node above the node in the data that it is in. */
-static const struct lyd_node *
-cam_top_node(const struct lyd_node *node)
-{
-    while (node->parent && !(node->parent->schema && (node->parent->schema->nodetype & LYD_NODE_ANY))) {
-        node = node->parent;
-    }
-    return node;
-}
-
 const struct lyd_node *
 lyxp_node_first_doc_root_child(const struct lyd_node *cur_node, const struct lyd_node *tree)
 {
