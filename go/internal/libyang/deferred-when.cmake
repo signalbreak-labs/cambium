@@ -2464,14 +2464,16 @@ cleanup:
     return rc;
 }
 
-/* Whether the keys of the wanted entry have the same values in the place of the entry. */
+/* Whether the keys of the wanted entry have the same values in the place of the entry.
+ * Validation has settled the values of the entry, but not inside anydata. */
 static LY_ERR
 cam_compare_wanted(const struct lyd_node *wanted, const struct lyd_node *entry, const struct lyd_node *tree,
         ly_bool *equal)
 {
     const struct lyd_node *key1, *key2;
     const struct lyd_value *value;
-    struct lyd_value read;
+    struct lyd_value read, settled;
+    ly_bool settles;
 
     *equal = 1;
     for (key1 = cam_first_key(wanted), key2 = cam_first_key(entry); *equal && key1 && key2;
@@ -2479,9 +2481,18 @@ cam_compare_wanted(const struct lyd_node *wanted, const struct lyd_node *entry, 
         value = &((const struct lyd_node_term *)key2)->value;
         LY_CHECK_RET(cam_read_at(&((const struct lyd_node_term *)key1)->value, key2, tree, &read, equal));
         if (*equal) {
+            settles = 0;
+            if (cam_top_node(key2)->parent && cam_read_at(value, key2, tree, &settled, &settles)) {
+                LYSC_GET_TYPE_PLG(read.realtype->plugin_ref)->free(LYD_CTX(key2), &read);
+                return LY_EMEM;
+            }
+            value = settles ? &settled : value;
             /* the text of values of two types can be the same */
             *equal = !LYSC_GET_TYPE_PLG(value->realtype->plugin_ref)->compare(LYD_CTX(key2), &read, value);
             LYSC_GET_TYPE_PLG(read.realtype->plugin_ref)->free(LYD_CTX(key2), &read);
+            if (settles) {
+                LYSC_GET_TYPE_PLG(settled.realtype->plugin_ref)->free(LYD_CTX(key2), &settled);
+            }
         }
     }
     return LY_SUCCESS;
@@ -2508,8 +2519,7 @@ cam_find_sibling(const struct lyd_node *siblings, const struct lyd_node *wanted,
     if ((rc && (rc != LY_ENOTFOUND)) || !changes || !siblings) {
         return rc;
     }
-    for (tree = siblings; tree->parent; tree = tree->parent) {}
-    tree = lyd_first_sibling(tree);
+    tree = lyd_first_sibling(cam_top_node(siblings));
     if (!rc) {
         LY_CHECK_RET(cam_compare_wanted(wanted, *match, tree, &equal));
         LY_CHECK_RET(equal, LY_SUCCESS);

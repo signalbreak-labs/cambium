@@ -983,6 +983,44 @@ func TestDerefInAnydata(t *testing.T) {
 	}
 }
 
+// Validation does not settle the values inside anydata, so the key of an entry there can
+// still have the type of a leafref that has no target in the content.
+func TestDerefKeyInAnydata(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf z {type enumeration {enum alpha;}} leaf n {type uint8;}
+ list row {key k; leaf k {type union {type leafref {path "/m:z";} type leafref {path "/m:n";} type string;}} leaf v {type string;}}
+ leaf p {type instance-identifier;} anydata a;
+}`)
+	for _, tc := range []struct{ outer, inner, want string }{
+		{`"m:z":"alpha",`, ``, "/m:a/row[k='alpha']/v"},
+		{``, `"m:z":"alpha",`, "/m:a/row[k='alpha']/v"},
+		{`"m:z":"alpha",`, `"m:z":"alpha",`, "/m:a/row[k='alpha']/v"},
+		{``, ``, "/m:a/row[k='alpha']/v"},
+	} {
+		doc := `{` + tc.outer + `"m:row":[{"k":"alpha","v":"out"}],"m:a":{` + tc.inner + `"m:row":[{"k":"beta","v":"no"},{"k":"alpha","v":"in"}],"m:p":"/m:row[k='alpha']/v"}}`
+		tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		set, err := tree.Select("deref(/m:a/m:p)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, node := range set.Iter() {
+			path, err := node.Path()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, path)
+		}
+		if len(got) != 1 || got[0] != tc.want {
+			t.Errorf("%s: got %v, want %s", doc, got, tc.want)
+		}
+		tree.Close()
+	}
+}
+
 // A node-set argument can hold the document root, an annotation, a text node,
 // or anydata without content. Some of them have no schema node or no value.
 func TestConstraintOnNodeKinds(t *testing.T) {
