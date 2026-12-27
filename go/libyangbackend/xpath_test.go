@@ -1097,6 +1097,43 @@ func TestDerefUnsettledKeyInAnydata(t *testing.T) {
 	}
 }
 
+// The same with texts that begin as one identity or path, but are different strings.
+func TestDerefUnsettledNameInAnydata(t *testing.T) {
+	for _, tc := range []struct{ member, k1, k2 string }{
+		{`type leafref {path "/m:n";}`, "a1:red", "a2:red"},
+		{`type instance-identifier;`, "/a1:n", "/a2:n"},
+		{`type instance-identifier;`, "/m:l[m:id='01']", "/m:l[m:id='+1']"},
+	} {
+		ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ identity base; identity red {base base;} leaf n {type identityref {base base;}} list l {key id; leaf id {type uint8;}}
+ leaf-list u {type union {`+tc.member+` type string;} ordered-by user;}
+ list row {key k; ordered-by user; leaf k {type leafref {path "/m:u";}} leaf v {type string;}}
+ leaf p {type instance-identifier {require-instance false;}} anydata a;
+}`)
+		for _, keys := range [][]string{{tc.k1, tc.k2}, {tc.k2, tc.k1}, {tc.k1}} {
+			var rows string
+			for _, k := range keys {
+				rows += `<u>` + k + `</u><row><k>` + k + `</k><v>` + k + `</v></row>`
+			}
+			doc := `<a xmlns="urn:m" xmlns:m="urn:m" xmlns:a1="urn:m" xmlns:a2="urn:m">` + rows + `<p>/m:row[m:k="` + tc.k2 + `"]/m:v</p></a>`
+			tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range keys {
+				set, err := tree.Select(`deref(/m:a/m:p)[. = "` + k + `"]`)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := len(set.Iter()) == 1; got != (k == tc.k2) {
+					t.Errorf("%s: entry %s found: %t", doc, k, got)
+				}
+			}
+			tree.Close()
+		}
+	}
+}
+
 // The content of anyxml belongs to the data around it.
 func TestDerefInAnyxml(t *testing.T) {
 	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;

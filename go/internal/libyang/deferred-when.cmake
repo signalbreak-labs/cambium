@@ -1021,8 +1021,6 @@ LY_ERR cam_settle_at(const struct lyd_value *value, const struct lyd_node *targe
         struct lyd_value *settled, ly_bool *valid);
 LY_ERR cam_read_at(const struct lyd_value *value, const struct lyd_node *target, const struct lyd_node *tree,
         struct lyd_value *read, ly_bool *same);
-LY_ERR cam_same_text(const struct ly_ctx *ctx, const struct lyd_value *value1, const struct lyd_value *value2,
-        ly_bool *same);
 LY_ERR cam_find_sibling(const struct lyd_node *siblings, const struct lyd_node *wanted, struct lyd_node **match);
 LY_ERR cam_union_member(const struct ly_ctx *ctx, const struct lysc_type_union *type, uint32_t index,
         const struct lyd_value_union *value, struct lyd_value *member);
@@ -2479,6 +2477,26 @@ cleanup:
     return rc;
 }
 
+/* Whether two values that are not valid are surely the same: they were read from the same
+ * text, and its prefixes had the same meaning. LYB data has no text. */
+static ly_bool
+cam_same_text(const struct ly_ctx *ctx, const struct lyd_value *value1, const struct lyd_value *value2)
+{
+    const struct lyd_value_union *text1, *text2;
+
+    if (strcmp(lyd_value_get_canonical(ctx, value1), lyd_value_get_canonical(ctx, value2))) {
+        return 0;
+    }
+    if ((value1->realtype->basetype != LY_TYPE_UNION) || (value2->realtype->basetype != LY_TYPE_UNION)) {
+        return 1;
+    }
+    text1 = value1->subvalue;
+    text2 = value2->subvalue;
+    return (text1->format == LY_VALUE_LYB) || (text2->format == LY_VALUE_LYB) ||
+            ((text1->orig_size_bits == text2->orig_size_bits) &&
+            !memcmp(text1->original, text2->original, LYPLG_BITS2BYTES(text1->orig_size_bits)));
+}
+
 /* Whether the keys of the wanted entry have the same values in the place of the entry.
  * Validation has settled the values of the entry, but not inside anydata, where the text
  * can also change with the type. If neither value is valid there, their texts count. */
@@ -2507,7 +2525,7 @@ cam_compare_wanted(const struct lyd_node *wanted, const struct lyd_node *entry, 
             rc = cam_read_at(value1, key2, tree, &read1, &valid1);
         }
         if (!rc && inside && !valid1 && !valid2) {
-            rc = cam_same_text(ctx, value1, value2, equal);
+            *equal = cam_same_text(ctx, value1, value2);
         } else {
             /* the text of values of two types can be the same */
             value2 = valid2 ? &read2 : value2;
@@ -5171,29 +5189,6 @@ cam_written_text(const struct ly_ctx *ctx, const struct lyd_value *value, const 
         return lydict_insert(ctx, lyd_value_get_canonical(ctx, value), 0, text);
     }
     return lydict_insert(ctx, value->subvalue->original, LYPLG_BITS2BYTES(value->subvalue->orig_size_bits), text);
-}
-
-/* Whether two values of a leaf were read from the @p same text. LYB data has none, so it
- * is the canonical one there. */
-LY_ERR
-cam_same_text(const struct ly_ctx *ctx, const struct lyd_value *value1, const struct lyd_value *value2, ly_bool *same)
-{
-    const struct lyd_value *values[] = {value1, value2};
-    const char *texts[] = {NULL, NULL};
-    LY_ERR rc = LY_SUCCESS;
-    int i;
-
-    for (i = 0; !rc && (i < 2); ++i) {
-        if ((values[i]->realtype->basetype == LY_TYPE_UNION) && (values[i]->subvalue->format != LY_VALUE_LYB)) {
-            rc = cam_written_text(ctx, values[i], &texts[i]);
-        } else {
-            rc = lydict_insert(ctx, lyd_value_get_canonical(ctx, values[i]), 0, &texts[i]);
-        }
-    }
-    *same = !rc && (texts[0] == texts[1]); /* both are in the dictionary */
-    lydict_remove(ctx, texts[0]);
-    lydict_remove(ctx, texts[1]);
-    return rc;
 }
 
 static void
