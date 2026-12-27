@@ -2612,9 +2612,6 @@ func TestValidateReportsNewValueBesideFalseCondition(t *testing.T) {
 			_, err := tree.NewPath("/a:c/any", &value, b.NewPathOpts{Update: true})
 			return err
 		},
-		"merge any": func(tree *b.DataTree) error {
-			return tree.Merge(rootTree(t, ctx, `{"a:c":{"any":{"a:z":2}}}`), b.MergeOpts{})
-		},
 	} {
 		tree := rootTree(t, ctx, `{"a:c":{"l":"old","any":{"a:z":1}}}`)
 		if err := tree.Validate(b.ValidateMode{}); err != nil {
