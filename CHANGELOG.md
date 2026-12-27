@@ -151,6 +151,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Their defaults were added, but not in schema order, and the output with
   defaults could not be parsed again.
 
+- Native validation adds a default at the end of a module after the given nodes
+  of this module. If the data also had nodes of an earlier module, a top-level
+  default came first, for example before the entries of a top-level list.
+
+- LYB output with `Shrink` in the native backend keeps given nodes that have the
+  default value, annotated containers and the content of `anydata`. It left them
+  out like defaults that validation adds. Reading the data again could then
+  select the default case of a choice, or fail because a mandatory choice had no
+  data. `WithDefaultsTrim` now also leaves out leaves and leaf-list entries with
+  the default value in LYB without `Shrink`, as in XML and JSON.
+
+- `WithDefaultsTrim` in the native backend keeps a union value of another member
+  type than the default, such as `"1"` in JSON_IETF if the default is the number
+  `1`.
+
+- XML and JSON output of the native backend keeps the annotations of a container
+  that has no other content to print. XML lost them, and so did JSON with
+  `WithDefaultsTrim`. In JSON, the annotations of a leaf-list no longer have places
+  for entries that are left out, which gave them to the wrong entries. The time
+  for deeply nested containers without data no longer doubles with each level.
+
+- LYB output with `WithDefaultsAllTagged` can be read again if the context has
+  `ietf-netconf-with-defaults`. It had tags in a form that ended the process of
+  the reader. Without `Shrink`, LYB records which defaults were added, so it no
+  longer has the tags. Data that an earlier version wrote this way still cannot
+  be read: do not try, and write it again from its source.
+
 - XPath in the native backend now selects the nodes that XPath 1.0 defines in
   more cases. Existing `must` and `when` expressions and `Select` queries can
   give a different result:

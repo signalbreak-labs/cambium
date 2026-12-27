@@ -123,25 +123,37 @@ func (o OpType) raw() libyang.OpType {
 type WithDefaults int
 
 const (
-	// WithDefaultsExplicit prints explicit nodes only (value 0).
+	// WithDefaultsExplicit prints explicit nodes, and the defaults of state data
+	// (RFC 6243 section 3.3). It is the zero value.
 	WithDefaultsExplicit WithDefaults = iota
-	// WithDefaultsTrim suppresses nodes whose value equals the schema default.
+	// WithDefaultsTrim suppresses leaves and leaf-list entries whose value equals
+	// the schema default, also inside anydata. Reading the output can then give
+	// other data, for example the default case of a choice.
 	WithDefaultsTrim
-	// WithDefaultsAll prints every default node, materialized or not.
+	// WithDefaultsAll prints all the default nodes that the tree has. Validation
+	// and AddDefaults add them.
 	WithDefaultsAll
-	// WithDefaultsAllTagged tags defaults with ietf-netconf-with-defaults.
+	// WithDefaultsAllTagged also tags defaults in XML and JSON if the context has
+	// the module ietf-netconf-with-defaults.
 	WithDefaultsAllTagged
 )
 
 // SerializeFlags controls serialization.
 type SerializeFlags struct {
-	// Siblings includes all siblings of the root (LYD_PRINT_WITHSIBLINGS).
+	// Siblings includes all siblings of the root (LYD_PRINT_WITHSIBLINGS). LYB
+	// always has them.
 	Siblings bool
-	// Shrink removes insignificant whitespace (LYD_PRINT_SHRINK).
+	// Shrink removes insignificant whitespace (LYD_PRINT_SHRINK). In LYB, it
+	// leaves out the defaults that validation adds again. An added default with
+	// an annotation stays, for a leaf-list with all its entries, unless
+	// WithDefaultsTrim leaves it out. It is a given node when it is read.
 	Shrink bool
-	// KeepEmptyContainers preserves empty non-presence containers.
+	// KeepEmptyContainers preserves empty non-presence containers. FormatJSONIETF
+	// always does. WithDefaultsTrim leaves out the ones that have no given data.
 	KeepEmptyContainers bool
-	// WithDefaults selects how default-valued nodes are printed.
+	// WithDefaults selects how default-valued nodes are printed. LYB only
+	// honors WithDefaultsTrim. Without it and without Shrink, LYB has all of
+	// them and records which ones were added.
 	WithDefaults WithDefaults
 }
 
