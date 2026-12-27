@@ -611,7 +611,7 @@ give operational errors. The check also scans the candidate for unevaluated
 returns an operational error before changing the tree. This can happen with
 parse-only inputs, or after a failed validation. Use full validation instead.
 Conditions inside `anydata` are not part of this. The check reads such data as it is.
-In data from JSON_IETF, an expression finds a node inside `anydata` only if its name
+In data from JSON_IETF, an expression finds a node directly in `anydata` only if its name
 there has the name of the module, as in `{"m:x": 1}`.
 Use `errors.As` to recover `*cambium.ValidationErrors`
 for data failures. Even with `MultiError`, the engine can stop early.

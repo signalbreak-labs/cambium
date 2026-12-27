@@ -220,8 +220,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     not evaluate their conditions, so it failed as unresolved, or the nodes were
     hidden if the same schema node outside `anydata` had the expression.
     `ValidateModule` gives a result for such an expression, too. In JSON_IETF,
-    the name of such a node still needs the name of its module. With `Opaque`,
-    `//x` finds an invalid value of a conditional node like `/x` does, so
+    the name of a node directly in `anydata` still needs the name of its module.
+    With `Opaque`, `//x` finds an invalid value of a conditional node like `/x` does, so
     validation reports the value and no longer fails as unresolved.
 
 - Native validation now resolves `when` conditions after adding defaults in the
