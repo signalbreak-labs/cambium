@@ -2263,6 +2263,31 @@ func TestValidateKeepsAnnotatedContainer(t *testing.T) {
 	}
 }
 
+// The last given node in an annotated container was removed. Its case ends, so it has no
+// defaults, but the annotation stays.
+func TestValidateRemovesDefaultsOfAnnotatedContainer(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ import ietf-yang-metadata {prefix md;} md:annotation note {type string;}
+ container c {presence "yes"; choice ch {leaf y {type string;} container box {leaf x {type string;} leaf d {type string; default D;}}}}
+}`)
+	tree := rootTree(t, ctx, `{"a:c":{"box":{"@":{"a:note":"m"},"x":"X"}}}`)
+	if err := tree.Validate(b.ValidateMode{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := allJSON(t, tree); got != `{"a:c":{"box":{"@":{"a:note":"m"},"x":"X","d":"D"}}}` {
+		t.Fatalf("got %s", got)
+	}
+	if err := tree.RemovePath("/a:c/box/x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tree.Validate(b.ValidateMode{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := allJSON(t, tree); got != `{"a:c":{"box":{"@":{"a:note":"m"}}}}` {
+		t.Errorf("got %s", got)
+	}
+}
+
 // A given entry replaces the defaults of its leaf-list at once (RFC 7950 section 7.7.2).
 func TestGivenEntryReplacesDefaults(t *testing.T) {
 	for _, order := range []string{"user", "system"} {
@@ -2581,6 +2606,14 @@ func TestValidateReportsNewValueBesideFalseCondition(t *testing.T) {
 			value := "new"
 			_, err := tree.NewPath("/a:c/l", &value, b.NewPathOpts{Update: true})
 			return err
+		},
+		"new any": func(tree *b.DataTree) error {
+			value := `{"a:z":2}`
+			_, err := tree.NewPath("/a:c/any", &value, b.NewPathOpts{Update: true})
+			return err
+		},
+		"merge any": func(tree *b.DataTree) error {
+			return tree.Merge(rootTree(t, ctx, `{"a:c":{"any":{"a:z":2}}}`), b.MergeOpts{})
 		},
 	} {
 		tree := rootTree(t, ctx, `{"a:c":{"l":"old","any":{"a:z":1}}}`)
