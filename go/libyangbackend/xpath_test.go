@@ -1128,8 +1128,8 @@ func TestMustCompareNodes(t *testing.T) {
 		"not(../string = ../same) and not(../@m:n = ../string) and not(../string = ../@m:n)",
 		"../number = ../@m:n and ../@m:n = ../number",
 		"../number = '01' and '01' = ../number and ../decimal = '1' and '1' = ../decimal",
-		"../id = ../name and ../name = ../id",
-		"not(../id = ../prefixed) and not(../prefixed = ../id) and ../id = 'm:red'",
+		"../id = ../prefixed and ../prefixed = ../id and ../id = 'm:red'",
+		"not(../id = ../name) and not(../name = ../id)",
 		"not(../number = string(../string)) and not(string(../string) = ../number) and ../id = string(../id)",
 		// A search for a list key gives the same result.
 		"not(../l[k = current()/../string]) and not(../l[current()/../string = k]) and ../l[k = '01']",
