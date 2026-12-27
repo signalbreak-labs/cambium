@@ -249,7 +249,9 @@ attach as a first-class peer rather than a bolt-on.
   [ADR 0004](../adr/0004-conformance-corpus-authority.md)).
 - **`/VERSIONS`** — the single source of truth for the pinned C engine: the libyang
   and PCRE2 SHAs and the engine-affecting `cmake_flags`. Every build stack must
-  honor the same pins so each links a byte-identical engine.
+  honor the same pins. The Go build also applies the edits described in its
+  [build notes](../../go/internal/libyang/BUILD.md). An engine without them can
+  give different `must` and `when` results.
   `scripts/diff-engine-config.sh` asserts the Go build's flags match `/VERSIONS`.
 - **`/third_party`** — the vendored engine sources (libyang, PCRE2) the data tier
   links statically.

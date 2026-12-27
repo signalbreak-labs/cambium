@@ -22,7 +22,9 @@ can discard earlier diagnostics from a multi-error validation. The build script
 restores the previous options in a private source copy under `.build/_deps/`.
 It checks the two upstream calls before applying the change. Revisit this
 workaround when changing the pin. The vendored snapshot and the standalone
-yanglint oracle keep their original sources.
+yanglint oracle in `.build/yanglint-oracle-install` keep their original
+sources. The yanglint in `.build/libyang-install`, which generates the
+conformance goldens, is built from the private copy.
 
 The same private copy gives the augment/deviation preparation helper its own
 thread-local logging frame. Libyang 5.4.9 can otherwise leave a trailing
@@ -46,9 +48,9 @@ annotation, and reject a value whose annotation has a leafref type, because the
 engine never resolves the target of such a type. They also correct which nodes
 a step selects, how predicates count positions, and the results of number and
 string functions. A checksum on each file stops the build if the source
-changes, so review every edit when moving the pin. The yanglint oracle does not
-have these fixes. It can accept data with a false or unresolved `when` that the
-Go engine rejects, and the reverse.
+changes, so review every edit when moving the pin. The standalone yanglint
+oracle does not have these fixes. It can accept data with a false or
+unresolved `when` that the Go engine rejects, and the reverse.
 
 The upstream build probes for XXHash. If found, the static engine uses
 the implementation in `xxhash.h` for the selected algorithm so the Go
