@@ -95,6 +95,85 @@ func TestTextOfIdentity(t *testing.T) {
 	}
 }
 
+// The other node of a comparison gets the same text of an identity as a function.
+func TestCompareIdentityWithNode(t *testing.T) {
+	const imported, own, dnode, unknown = "types:foo", "m:own", "d:foo", "far:foo"
+	for _, tc := range []struct {
+		value, text string
+		want        bool
+	}{
+		{imported, "alias:foo", true},
+		{imported, "types:foo", false},
+		{imported, "foo", false},
+		{dnode, "types:foo", true},
+		{dnode, "d:foo", false},
+		{own, "p:own", true},
+		{own, "m:own", false},
+		{own, "own", false},
+		{unknown, "far:foo", true},
+	} {
+		for _, when := range []string{
+			"../i = ../s", "../s = ../i", "not(../i != ../s)", "../u = ../s", "../l[k = current()/../s]", "../l[current()/../s = k]",
+			"../l[k = string(current()/../s)]", "../n[. = current()/../s]", "string(../i) = ../s", "../i = string(../s)",
+		} {
+			t.Run(when+" for "+tc.value+" and "+tc.text, func(t *testing.T) {
+				ctx := constraintContext(t, "types", identityBase, "d", identityOther,
+					"far", strings.NewReplacer("module d ", "module far ", "urn:d", "urn:far").Replace(identityOther),
+					"m", `module m {yang-version 1.1; namespace "urn:m"; prefix p; import types {prefix alias;} import d {prefix types;}
+ identity own {base alias:base;}
+ container c {
+  leaf i {type identityref {base alias:base;}} leaf s {type string;}
+  leaf u {type union {type identityref {base alias:base;} type string;}}
+  list l {key k; leaf k {type identityref {base alias:base;}}} leaf-list n {type identityref {base alias:base;}}
+  leaf x {type string; default yes; when "`+when+`";}
+ }}`)
+				doc := strings.NewReplacer("V", tc.value, "S", tc.text).Replace(`{"m:c":{"i":"V","s":"S","u":"V","l":[{"k":"V"}],"n":["V"]}}`)
+				tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
+				if err != nil {
+					t.Fatalf("%v %+v", err, diagnosticsOf(err))
+				}
+				defer tree.Close()
+				if got := len(selectPaths(t, tree, "/m:c/x")) == 1; got != tc.want {
+					t.Errorf("got %v, want %v", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// The prefix of a module can be the name of another one, also of one that the
+// module with the expression does not import.
+func TestIdentityWithPrefixOfOtherModule(t *testing.T) {
+	const typedef = ` typedef id {type identityref {base t:base;}}}`
+	for name, module := range map[string]string{
+		"derived":   strings.TrimSuffix(identityOther, "}") + typedef,
+		"missing":   `module d {yang-version 1.1; namespace "urn:d"; prefix o; import types {prefix t;}` + typedef,
+		"unrelated": `module d {yang-version 1.1; namespace "urn:d"; prefix o; import types {prefix t;} identity foo;` + typedef,
+	} {
+		for when, want := range map[string]bool{
+			"../i = 'types:foo'": false, "../l[k = 'types:foo']": false, "../i != 'types:foo'": true,
+			"../i = ../j": true, "../l[k = ../i]": true, "../l[k = string(../i)]": true,
+		} {
+			t.Run(name+" "+when, func(t *testing.T) {
+				imports := "import d {prefix types;}"
+				if strings.Contains(when, "'") {
+					imports += " import types {prefix alias;}"
+				}
+				ctx := constraintContext(t, "types", identityBase, "d", module, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix p; `+imports+`
+ container c {leaf i {type types:id;} leaf j {type types:id;} list l {key k; leaf k {type types:id;}} leaf x {type string; default yes; when "`+when+`";}}}`)
+				tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{"m:c":{"i":"types:foo","j":"types:foo","l":[{"k":"types:foo"}]}}`))
+				if err != nil {
+					t.Fatalf("%v %+v", err, diagnosticsOf(err))
+				}
+				defer tree.Close()
+				if got := len(selectPaths(t, tree, "/m:c/x")) == 1; got != want {
+					t.Errorf("got %v, want %v", got, want)
+				}
+			})
+		}
+	}
+}
+
 // A submodule has its own prefixes.
 func TestTextOfIdentityInSubmodule(t *testing.T) {
 	dir := t.TempDir()

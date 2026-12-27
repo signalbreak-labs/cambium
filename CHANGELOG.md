@@ -197,6 +197,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     such as `string(type) = 'module-name:identity'` has to use the prefix now.
     `type = 'prefix:identity'` works as before, and `Select` still uses module
     names. `name()` returns the prefix of the own module instead of `(null)`.
+    A comparison of an `identityref` with a node of another type, as in
+    `type = ../label`, also uses the text with the prefix. A prefix in the
+    expression that is the name of another module no longer matches its
+    identities.
   - A `when` that reads the text of a container waits for conditional nodes
     inside it that have text. Before, it could see a default that was about to
     be removed. Two conditional siblings with text that both read the text of

@@ -1921,11 +1921,11 @@ cam_real_type(const struct lysc_node *leaf)
 #define CAM_NO_ENTRY LY_EDENIED
 
 /* What a key is equal to. A literal is converted to the type of the value that
- * it is compared with, the text of a node is compared as it is. That from string()
- * can have a prefix of the schema for the module of an identity. */
+ * it is compared with, the text of a node is compared as it is. In a constraint, that
+ * of an identity has a prefix of the module with the expression. */
 struct cam_key {
     const struct lysc_node *schema;
-    enum {CAM_TEXT, CAM_STRING, CAM_LITERAL, CAM_NUMBER} kind;
+    enum {CAM_TEXT, CAM_PREFIXED, CAM_LITERAL, CAM_NUMBER} kind;
     char **texts;           /* sorted, for a number the only text that is equal to it, if there is one */
     uint32_t count;
     long double number;
@@ -2021,7 +2021,7 @@ cam_get_texts(struct cam_key *key, const struct lyxp_set *nodes)
     key->texts = calloc(nodes->used, sizeof *key->texts);
     LY_CHECK_RET(!key->texts, LY_EMEM);
     for (i = 0; i < nodes->used; ++i) {
-        rc = set_comp_cast(&item, nodes, LYXP_SET_STRING, i);
+        rc = set_comp_cast(&item, nodes, LYXP_SET_STRING, i, 1);
         if (!rc) {
             key->texts[key->count++] = item.val.str;
             item.val.str = NULL;
@@ -2054,11 +2054,11 @@ cam_add_key(struct cam_search *search, const struct lysc_node *schema, struct ly
     switch (value->type) {
     case LYXP_SET_NODE_SET:
         LY_CHECK_RET(!value->used, CAM_NO_ENTRY);
-        new.kind = CAM_TEXT;
+        new.kind = (value->format == LY_VALUE_SCHEMA_RESOLVED) ? CAM_PREFIXED : CAM_TEXT;
         LY_CHECK_GOTO(rc = cam_get_texts(&new, value), cleanup);
         break;
     case LYXP_SET_STRING:
-        new.kind = (value->format != LY_VALUE_CANON) ? CAM_LITERAL : value->prefix_data ? CAM_STRING : CAM_TEXT;
+        new.kind = (value->format != LY_VALUE_CANON) ? CAM_LITERAL : value->prefix_data ? CAM_PREFIXED : CAM_TEXT;
         text = value->val.str;
         value->val.str = NULL;
         break;
@@ -2153,11 +2153,12 @@ static LY_ERR cam_add_key_hashes(struct cam_search *search, uint32_t u, uint32_t
 /* Add the hashes of the entries whose key number @p u has the @p text and the
  * @p type, or one of the types of a union. @p hash includes the keys before it.
  * The LYB form of a union value starts with the number of its type in one byte.
- * @p index has them for the @p depth unions around the type. LY_ENOT is returned
- * if an entry that matches can have another hash. */
+ * @p index has them for the @p depth unions around the type. Only identities are
+ * added if the text is @p prefixed. LY_ENOT is returned if an entry that matches
+ * can have another hash. */
 static LY_ERR
-cam_add_hashes(struct cam_search *search, uint32_t u, uint32_t hash, const char *text, const struct lysc_type *type,
-        const char *index, uint32_t depth)
+cam_add_hashes(struct cam_search *search, uint32_t u, uint32_t hash, const char *text, ly_bool prefixed,
+        const struct lysc_type *type, const char *index, uint32_t depth)
 {
     const struct cam_key *key = &search->keys[u];
     const struct lysc_type_union *type_u;
@@ -2183,17 +2184,17 @@ cam_add_hashes(struct cam_search *search, uint32_t u, uint32_t hash, const char 
         LY_CHECK_RET(depth == CAM_MAX_DEPTH, LY_ENOT);
         LY_ARRAY_FOR(type_u->types, i) {
             indices[depth] = (char)i;
-            LY_CHECK_RET(cam_add_hashes(search, u, hash, text, type_u->types[i], indices, depth + 1));
+            LY_CHECK_RET(cam_add_hashes(search, u, hash, text, prefixed, type_u->types[i], indices, depth + 1));
         }
         return LY_SUCCESS;
     }
 
+    LY_CHECK_RET(prefixed && (type->basetype != LY_TYPE_IDENT), LY_SUCCESS);
+
     /* a literal that is not valid is compared as it is */
     LY_CHECK_RET(++search->tries > CAM_MAX_TRIES, LY_ENOT);
-    if (key->kind == CAM_LITERAL) {
+    if (prefixed || (key->kind == CAM_LITERAL)) {
         format = search->format;
-    } else if ((key->kind == CAM_STRING) && (cam_text_format(LY_VALUE_CANON, search->prefix_data, type, text) != LY_VALUE_CANON)) {
-        format = LY_VALUE_SCHEMA_RESOLVED;
     }
     type_plg = LYSC_GET_TYPE_PLG(type->plugin_ref);
     rc = type_plg->store(key->schema->module->ctx, type, text, strlen(text) * 8, 0,
@@ -2258,7 +2259,11 @@ cam_add_key_hashes(struct cam_search *search, uint32_t u, uint32_t hash)
 
     LY_CHECK_RET(!key->count, LY_ENOT);
     for (i = 0; i < key->count; ++i) {
-        LY_CHECK_RET(cam_add_hashes(search, u, hash, key->texts[i], cam_real_type(key->schema), NULL, 0));
+        if ((key->kind == CAM_PREFIXED) && strchr(key->texts[i], ':')) {
+            LY_CHECK_RET(cam_add_hashes(search, u, hash, key->texts[i], 1, cam_real_type(key->schema), NULL, 0));
+        }
+        /* a module without a prefix has its name in the text */
+        LY_CHECK_RET(cam_add_hashes(search, u, hash, key->texts[i], 0, cam_real_type(key->schema), NULL, 0));
     }
     return LY_SUCCESS;
 }
@@ -2288,39 +2293,49 @@ cam_match_entry(const struct cam_search *search, const struct lysc_node *schema,
         struct ly_set *entries)
 {
     struct lyxp_set_node item = {.type = LYXP_NODE_ELEM};
+    const struct lyxp_set empty = {.type = LYXP_SET_STRING, .ctx = (struct ly_ctx *)LYD_CTX(entry), .format = search->format,
+        .prefix_data = search->prefix_data};
     struct lyxp_set text;
+    const struct cam_key *key;
     const char *value;
+    char *prefixed;
     ly_bool equal;
     uint32_t i;
+    LY_ERR rc;
 
     if (!lyd_compare_schema_equal(entry->schema, schema, 1)) {
         return LY_SUCCESS;
     }
     item.node = (schema->nodetype == LYS_LIST) ? lyd_child(entry) : entry;
     for (i = 0; i < search->count; ++i, item.node = item.node->next) {
-        if (!item.node || !item.node->schema || strcmp(item.node->schema->name, search->keys[i].schema->name)) {
+        key = &search->keys[i];
+        if (!item.node || !item.node->schema || strcmp(item.node->schema->name, key->schema->name)) {
             return LY_SUCCESS;
         }
         value = lyd_get_value(item.node);
         LY_CHECK_RET(!value, LY_EMEM);
-        if (search->keys[i].kind == CAM_NUMBER) {
-            equal = (cast_string_to_number(value) == search->keys[i].number);
-        } else if (search->keys[i].kind != CAM_TEXT) {
-            memset(&text, 0, sizeof text);
-            text.type = LYXP_SET_STRING;
-            text.format = (search->keys[i].kind == CAM_STRING) ? LY_VALUE_CANON : search->format;
-            text.prefix_data = search->prefix_data;
-            text.val.str = strdup(search->keys[i].texts[0]);
-            LY_CHECK_RET(!text.val.str, LY_EMEM);
-            if (set_comp_canonize(&text, &item)) {
-                free(text.val.str);
-                return LY_EMEM;
-            }
-            equal = !strcmp(value, text.val.str);
-            free(text.val.str);
-        } else {
-            equal = bsearch(&value, search->keys[i].texts, search->keys[i].count, sizeof value, cam_compare_texts) != NULL;
+        if (key->kind == CAM_NUMBER) {
+            LY_CHECK_RET(cast_string_to_number(value) != key->number, LY_SUCCESS);
+            continue;
         }
+
+        text = empty;
+        prefixed = NULL;
+        rc = LY_SUCCESS;
+        if (key->kind == CAM_LITERAL) {
+            text.val.str = strdup(key->texts[0]);
+            LY_CHECK_RET(!text.val.str, LY_EMEM);
+            rc = set_comp_canonize(&text, &item);
+        }
+        if (!rc && ((key->kind == CAM_PREFIXED) || ((key->kind == CAM_LITERAL) && (text.format != LY_VALUE_CANON)))) {
+            rc = cam_identity_text(&empty, &((struct lyd_node_term *)item.node)->value, &prefixed);
+            value = prefixed ? prefixed : value;
+        }
+        equal = text.val.str ? !strcmp(value, text.val.str) :
+                bsearch(&value, key->texts, key->count, sizeof value, cam_compare_texts) != NULL;
+        free(prefixed);
+        free(text.val.str);
+        LY_CHECK_RET(rc);
         if (!equal) {
             return LY_SUCCESS;
         }
@@ -2990,17 +3005,6 @@ cam_exact_text(const struct lysc_type *type)
     return !strcmp(id, "ly2 string") || !strcmp(id, "ly2 boolean") || !strcmp(id, "ly2 enumeration");
 }
 
-/* How a text that is compared with a value of the type names modules. The text from
- * string() is only converted for an identity, whose prefix is the one of the schema. */
-static LY_VALUE_FORMAT
-cam_text_format(LY_VALUE_FORMAT format, const void *prefix_data, const struct lysc_type *type, const char *text)
-{
-    if ((format == LY_VALUE_CANON) && prefix_data && (type->basetype == LY_TYPE_IDENT) && strchr(text, ':')) {
-        return LY_VALUE_SCHEMA_RESOLVED;
-    }
-    return format;
-}
-
 /* The canonical form of a text as a value of the type. */
 static LY_ERR
 cam_canonize(const struct ly_ctx *ctx, const struct lysc_type *type, const struct lysc_node *schema, const char *str,
@@ -3040,7 +3044,6 @@ replace_once([=[
 ]=] [=[
     const struct lysc_type *type = NULL;
     const struct lyd_node *node = xp_node->node;
-    LY_VALUE_FORMAT format;
     char *canon;
     LY_ERR r;
 ]=])
@@ -3081,9 +3084,7 @@ replace_once([=[
             LYD_HINT_DATA, NULL, 0, NULL, &canon);
     if (r && (r != LY_EINCOMPLETE)) {
 ]=] [=[
-    format = cam_text_format(set->format, set->prefix_data, type, set->val.str);
-    LY_CHECK_RET(format == LY_VALUE_CANON, LY_SUCCESS);
-    r = cam_canonize(LYD_CTX(node), type, node->schema, set->val.str, format, set->prefix_data, &canon);
+    r = cam_canonize(LYD_CTX(node), type, node->schema, set->val.str, set->format, set->prefix_data, &canon);
     LY_CHECK_RET(r == LY_EMEM, r);
     if (r) {
 ]=])
@@ -3095,9 +3096,16 @@ replace_once([=[
     return LY_SUCCESS;
 ]=] [=[
     set->val.str = canon;
+    set->format = LY_VALUE_CANON;
+    set->prefix_data = NULL;
 
     return LY_SUCCESS;
 ]=])
+# An identity only has the name of its module if the text that it is compared with has
+# such names, also after the conversion.
+replace_once("set_comp_cast(&tmp1, set1, LYXP_SET_NUMBER, idx1)" "set_comp_cast(&tmp1, set1, LYXP_SET_NUMBER, idx1, prefixes)")
+replace_once("set_comp_cast(&tmp1, set1, LYXP_SET_BOOLEAN, idx1)" "set_comp_cast(&tmp1, set1, LYXP_SET_BOOLEAN, idx1, prefixes)")
+replace_once("set_comp_cast(&tmp1, set1, LYXP_SET_STRING, idx1)" "set_comp_cast(&tmp1, set1, LYXP_SET_STRING, idx1, prefixes)")
 # Conversion changed the other operand for all the nodes that follow. Only text
 # in the expression needs it, the text of another node is compared as it is.
 replace_once([=[
@@ -3107,9 +3115,19 @@ replace_once([=[
     assert(set1->type == LYXP_SET_NODE_SET);
 ]=] [=[
     struct lyxp_set tmp1 = {0}, tmp2 = {0};
+    ly_bool prefixes;
     LY_ERR rc = LY_SUCCESS;
 
     assert(set1->type == LYXP_SET_NODE_SET);
+
+    /* canonize a copy of set2 */
+    if ((set2->type == LYXP_SET_STRING) && (set2->format != LY_VALUE_CANON)) {
+        set_fill_set(&tmp2, set2);
+        LY_CHECK_ERR_GOTO(!tmp2.val.str, LOGMEM(set1->ctx); rc = LY_EMEM, cleanup);
+        LY_CHECK_GOTO(rc = set_comp_canonize(&tmp2, &set1->val.nodes[idx1]), cleanup);
+        set2 = &tmp2;
+    }
+    prefixes = (set2->type != LYXP_SET_STRING) || (set2->format != LY_VALUE_CANON) || set2->prefix_data;
 ]=])
 replace_once([=[
     /* canonize set2 */
@@ -3117,15 +3135,7 @@ replace_once([=[
 ]=] [=[
     if (set2->type == LYXP_SET_NODE_SET) {
         tmp1.format = LY_VALUE_CANON;
-        tmp1.prefix_data = NULL;
-    }
-
-    /* canonize a copy of set2 */
-    if ((set2->type == LYXP_SET_STRING) && ((set2->format != LY_VALUE_CANON) || set2->prefix_data)) {
-        set_fill_set(&tmp2, set2);
-        LY_CHECK_ERR_GOTO(!tmp2.val.str, LOGMEM(set1->ctx); rc = LY_EMEM, cleanup);
-        LY_CHECK_GOTO(rc = set_comp_canonize(&tmp2, &set1->val.nodes[idx1]), cleanup);
-        set2 = &tmp2;
+        tmp1.prefix_data = (set1->format == LY_VALUE_SCHEMA_RESOLVED) ? set1->prefix_data : NULL;
     }
 ]=])
 replace_once([=[
@@ -4311,13 +4321,12 @@ replace_once([=[
         }
         if (!*str) {
 ]=])
-# A comparison converts the text of the expression to the names of modules instead.
 replace_once([=[
     /* cast target set appropriately */
     return lyxp_set_cast(trg, type);
 ]=] [=[
     /* cast target set appropriately */
-    trg->format = LY_VALUE_JSON;
+    trg->format = prefixes ? src->format : LY_VALUE_JSON;
     rc = lyxp_set_cast(trg, type);
     trg->format = src->format;
     return rc;
@@ -4326,7 +4335,7 @@ replace_once([=[
 set_comp_cast(struct lyxp_set *trg, const struct lyxp_set *src, enum lyxp_set_type type, uint32_t src_idx)
 {
 ]=] [=[
-set_comp_cast(struct lyxp_set *trg, const struct lyxp_set *src, enum lyxp_set_type type, uint32_t src_idx)
+set_comp_cast(struct lyxp_set *trg, const struct lyxp_set *src, enum lyxp_set_type type, uint32_t src_idx, ly_bool prefixes)
 {
     LY_ERR rc;
 
@@ -4640,7 +4649,7 @@ cam_only_nan(const struct lyxp_set *set)
     LY_ERR rc;
 
     for (i = 0; i < set->used; ++i) {
-        rc = set_comp_cast(&item, set, LYXP_SET_NUMBER, i);
+        rc = set_comp_cast(&item, set, LYXP_SET_NUMBER, i, 0);
         nan = !rc && isnan(item.val.num);
         lyxp_set_free_content(&item);
         LY_CHECK_RET(!nan, 0);
@@ -6021,7 +6030,7 @@ replace_once([=[
  * @brief Compile information from the when statement
 ]=] [=[
 /* Add the prefixes of the module and of its imports, if the expression can use the text
- * of a node. */
+ * of a node, in a function or a comparison. */
 static LY_ERR
 cam_add_prefixes(const struct ly_ctx *ctx, const struct lysp_module *pmod, const char *expr, struct lysc_prefix **prefixes)
 {
@@ -6030,7 +6039,7 @@ cam_add_prefixes(const struct ly_ctx *ctx, const struct lysp_module *pmod, const
     struct lysc_prefix *item;
     LY_ARRAY_COUNT_TYPE u = 0, v;
 
-    LY_CHECK_RET(!strchr(expr, '('), LY_SUCCESS);
+    LY_CHECK_RET(!strpbrk(expr, "(="), LY_SUCCESS);
     while (1) {
         for (v = 0; (v < LY_ARRAY_COUNT(*prefixes)) && (((*prefixes)[v].mod != mod) || !(*prefixes)[v].prefix); ++v) {}
         if (mod && (v == LY_ARRAY_COUNT(*prefixes))) {
