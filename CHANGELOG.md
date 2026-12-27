@@ -382,7 +382,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     path as another one and in the reply of an RPC, and it reported a conflict
     for state data without keys in another order.
   - `Path` returns the canonical path. After `Get` or `TryGet`, it returned the
-    argument, such as `/m:item[k='+01']` for `/m:item[k='1']`.
+    argument, such as `/m:item[k='+01']` for `/m:item[k='1']`. It still does if
+    a key has both kinds of quotes, because no path can contain this key.
   - `Value` of a union returns the type of the member that accepted the value,
     such as `ValueUint8` for the number `1` and `ValueStr` for the string `"1"`.
     It returned `ValueStr` for all of them. `ValueStr()` still returns the text.

@@ -6,6 +6,7 @@
 package libyangbackend_test
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"slices"
@@ -408,9 +409,11 @@ func TestPathsInOutput(t *testing.T) {
 func TestPathsInBothSides(t *testing.T) {
 	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
  leaf other {type string;}
+ container cfg {leaf note {type string;} leaf x {type string;}}
  rpc r {
   input {
    leaf in {type string;}
+   anydata body;
    container args {leaf x {type string;}}
    container box {leaf note {type string;} leaf x {type string;}}
    list item {key k; leaf k {type uint8;}}
@@ -419,6 +422,7 @@ func TestPathsInBothSides(t *testing.T) {
   }
   output {
    leaf out {type string;}
+   anydata body;
    list only {key k; leaf k {type string;}}
    container res {leaf x {type string;}}
    container box {leaf x {type uint8;}}
@@ -449,6 +453,10 @@ func TestPathsInBothSides(t *testing.T) {
 	unknown := rootTree(t, ctx, `{"a:other":"o"}`)
 	both := parse(b.OpTypeReply, `{"a:r":{"box":{"x":5}}}`)
 	if err := both.AddDefaults(b.ImplicitOpts{}); err != nil { // adds the box of the input
+		t.Fatal(err)
+	}
+	bodies, body := parse(b.OpTypeRPC, `{"a:r":{"body":{"a:cfg":{"note":"n"}}}}`), `{"a:cfg":{"x":"5"}}`
+	if _, err := bodies.NewPath("/a:r/body", &body, b.NewPathOpts{Output: true}); err != nil {
 		t.Fatal(err)
 	}
 	action := parse(b.OpTypeRPC, `{"a:l":[{"id":"a/r[]","r":{"item":[{"k":1}]}}]}`)
@@ -493,6 +501,7 @@ func TestPathsInBothSides(t *testing.T) {
 		{"reply, invalid key", reply, "/a:r/num[k='bad']", "", "bad", "bad"},
 		{"no operation, key of the input", unknown, "/a:r/num[k='bad']", "", "path not found", `{}`},
 		{"no operation, key of the output", unknown, "/a:r/item[k='bad']", "", "path not found", `{}`},
+		{"no operation, container of the output", unknown, "/a:r/entry/k", "", "path not found", `{}`},
 		{"no operation, invalid key", unknown, "/a:r/entry[k='bad']", "", "bad", "bad"},
 		{"reply, container", reply, "/a:r/entry/k", "e", "", `{"a:r":{"entry":{"k":"e"}}}`},
 		{"both", both, "/a:r/box/x", "5", "", `{"a:r":{"box":{"x":5}}}`},
@@ -501,6 +510,7 @@ func TestPathsInBothSides(t *testing.T) {
 		{"both filled, input", filled, "/a:r/box/note", "5", "", `{"a:r":{"box":{"note":"5"}}}`},
 		{"both filled, output", filled, "/a:r/box/x", "5", "", `{"a:r":{"box":{"x":5}}}`},
 		{"other side filled", mostly, "/a:r/box/x", "5", "", `{"a:r":{"box":{"x":5}}}`},
+		{"both filled, in anydata", bodies, "/a:r/body/a:cfg/x", "5", "", "must not descend into anydata"},
 		{"action", action, "/a:l[id='a/r[]']/r/item[k='1']/k", "1", "", `{"a:l":[{"id":"a/r[]","r":{"item":[{"k":1}]}}]}`},
 		{"action, invalid key", action, "/a:l[id='a/r[]']/r/item[k='bad']", "", "bad", "bad"},
 	} {
@@ -515,6 +525,13 @@ func TestPathsInBothSides(t *testing.T) {
 				}
 			}
 			part, err := tc.tree.Slice([]string{tc.path})
+			all, allErr := tc.tree.Slice([]string{"/", tc.path})
+			if fmt.Sprint(allErr) != fmt.Sprint(err) {
+				t.Errorf("Slice with /: got %v, want %v", allErr, err)
+			}
+			if allErr == nil {
+				defer all.Close()
+			}
 			if err != nil {
 				if !strings.Contains(err.Error(), tc.slice) {
 					t.Errorf("Slice: got %v, want %s", err, tc.slice)
@@ -591,6 +608,37 @@ func TestPathOfHandleIsCanonical(t *testing.T) {
 		node, _ = tree.TryGet(path)
 		if got, err := node.Path(); err != nil || got != want {
 			t.Errorf("TryGet %s: got %s, %v, want %s", path, got, err, want)
+		}
+	}
+}
+
+// The quoted strings in a path have no escapes (RFC 7950 section 14), so there is
+// no canonical path if a key has both kinds of quotes.
+func TestPathOfHandleWithQuotes(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {namespace "urn:a"; prefix a;
+ container s {config false;
+  list row {key k; leaf k {type string;} container in {leaf v {type string;}}}
+  leaf-list tag {type string;}
+ }}`)
+	tree := rootTree(t, ctx, `{"a:s":{"row":[{"k":"x'y"},{"k":"x\"y"},{"k":"x'\"y","in":{"v":"v"}}],"tag":["x'\"y"]}}`)
+	for path, want := range map[string]string{
+		"/a:s/a:row[1]/a:k":      `/a:s/row[k="x'y"]/k`,
+		"/a:s/a:row[2]/a:k":      `/a:s/row[k='x"y']/k`,
+		"/a:s/a:row[3]/a:in/a:v": "/a:s/a:row[3]/a:in/a:v",
+		"/a:s/a:row[3]":          "/a:s/a:row[3]",
+		"/a:s/a:tag[1]":          "/a:s/tag[1]",
+	} {
+		node, err := tree.Get(path)
+		if err != nil {
+			t.Errorf("%s: %v", path, err)
+			continue
+		}
+		got, err := node.Path()
+		if err != nil || got != want {
+			t.Errorf("%s: got %s, %v, want %s", path, got, err, want)
+		}
+		if !tree.Exists(got) {
+			t.Errorf("%s does not find the node", got)
 		}
 	}
 }

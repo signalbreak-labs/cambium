@@ -81,55 +81,58 @@ static LY_ERR cam_slice_copy(const struct lyd_node *siblings, const struct ly_ht
     return LY_SUCCESS;
 }
 
+// The operation that the node is in, also if it is inside anydata there.
+static const struct lyd_node *cam_operation(const struct lyd_node *node) {
+    while (node && !(node->schema && (node->schema->nodetype & (LYS_RPC | LYS_ACTION)))) node = lyd_parent(node);
+    return node;
+}
+
 // Paths do not tell the input of an operation from its output. A request has only
 // the input nodes and a reply only the output nodes (RFC 7950 section 6.4.1), so
 // a path without a node must be valid for the side that the data have. Without
-// data of the operation, it can belong to both.
-static ly_bool cam_path_output(const struct ly_ctx *ctx, const struct lyd_node *tree, const char *path) {
-    uint32_t quiet = 0, *options = ly_temp_log_options(&quiet);
-    const struct lyd_node *side = NULL;
-    struct lyd_node *match = NULL;
+// data of the operation, it can belong to both, so it is enough if the output
+// accepts what the input does not.
+static ly_bool cam_path_output(const struct lyd_node *tree, const char *path, ly_bool only_output) {
+    const struct lyd_node *operation = NULL, *side = NULL;
     char *prefix = strdup(path), quote = 0;
-    for (char *c = prefix; tree && c && *c; ++c) {
+    for (char *c = prefix; tree && c && *c && !operation; ++c) {
         if (quote) {
             if (*c == quote) quote = 0;
         } else if (*c == '\'' || *c == '"') {
             quote = *c;
         } else if (*c == '/' && c != prefix) {
+            struct lyd_node *match = NULL;
             *c = '\0';
             LY_ERR rc = lyd_find_path(tree, prefix, 0, &match);
             *c = '/';
-            if (rc) match = NULL;
-            if (rc || (match->schema->nodetype & (LYS_RPC | LYS_ACTION))) break;
+            if (rc) break;
+            operation = cam_operation(match);
         }
     }
     free(prefix);
-    if (match && (match->schema->nodetype & (LYS_RPC | LYS_ACTION))) {
-        // implicit nodes can be of the other side
-        for (const struct lyd_node *child = lyd_child(match); child; child = child->next) {
-            if (child->schema && (!side || !(child->flags & LYD_DEFAULT))) side = child;
-            if (side && !(side->flags & LYD_DEFAULT)) break;
-        }
+    // implicit nodes can be of the other side
+    for (const struct lyd_node *child = lyd_child(operation); child; child = child->next) {
+        if (child->schema && (!side || !(child->flags & LYD_DEFAULT))) side = child;
+        if (side && !(side->flags & LYD_DEFAULT)) break;
     }
-    ly_bool output = side ? !!(side->schema->flags & LYS_IS_OUTPUT) :
-            !lys_find_path(ctx, NULL, path, 0) && lys_find_path(ctx, NULL, path, 1);
-    ly_temp_log_options(options);
-    return output;
+    return side ? !!(side->schema->flags & LYS_IS_OUTPUT) : only_output;
 }
 
 // Finds a node of the input first, then of the output. Only the last lookup
 // reports errors, because a failed attempt is no error.
 static LY_ERR cam_find_path(const struct lyd_node *tree, const char *path, struct lyd_node **match) {
     uint32_t quiet = 0, *options = ly_temp_log_options(&quiet);
-    LY_ERR rc = lyd_find_path(tree, path, 0, match);
-    ly_bool done = !rc || (rc == LY_ENOTFOUND) || ((rc == LY_EINCOMPLETE) &&
-            !((*match)->schema->nodetype & (LYS_RPC | LYS_ACTION)) && !((*match)->schema->flags & LYS_IS_INPUT));
+    LY_ERR input = lyd_find_path(tree, path, 0, match), output = input;
+    ly_bool side = 0, done = !input || (input == LY_ENOTFOUND) || ((input == LY_EINCOMPLETE) && !cam_operation(*match));
     if (!done) {
-        rc = lyd_find_path(tree, path, 1, match);
-        done = !rc;
+        output = lyd_find_path(tree, path, 1, match);
+        done = !output;
+    }
+    if (!done) {
+        side = cam_path_output(tree, path, (input != LY_EINCOMPLETE) && ((output == LY_EINCOMPLETE) || (output == LY_ENOTFOUND)));
     }
     ly_temp_log_options(options);
-    return done ? rc : lyd_find_path(tree, path, cam_path_output(LYD_CTX(tree), tree, path), match);
+    return done ? output : lyd_find_path(tree, path, side, match);
 }
 
 struct cam_slice_steps {
@@ -176,24 +179,25 @@ static LY_ERR cam_slice_find_side(const struct ly_ctx *ctx, const struct lyd_nod
 static LY_ERR cam_slice_find(const struct ly_ctx *ctx, const struct lyd_node *anchor,
         const char *path, struct cam_slice_steps steps, struct lyd_node **match, const char **problem) {
     const char *ignored;
-    ly_bool operation = 0;
+    ly_bool operation = 0, side = 0;
     uint32_t quiet = 0, *options = ly_temp_log_options(&quiet);
-    LY_ERR rc = cam_slice_find_side(ctx, anchor, path, steps, 0, match, &operation, &ignored);
-    ly_bool done = !rc && (*match || !operation);
+    LY_ERR input = cam_slice_find_side(ctx, anchor, path, steps, 0, match, &operation, &ignored);
+    ly_bool done = !input && (*match || !operation);
     if (!done) {
-        rc = cam_slice_find_side(ctx, anchor, path, steps, 1, match, &operation, &ignored);
-        done = !rc && *match;
+        LY_ERR output = cam_slice_find_side(ctx, anchor, path, steps, 1, match, &operation, &ignored);
+        done = !output && *match;
+        if (!done) side = cam_path_output(anchor, path, input && !output);
     }
     ly_temp_log_options(options);
     if (done) return LY_SUCCESS;
-    return cam_slice_find_side(ctx, anchor, path, steps, cam_path_output(ctx, anchor, path), match, &operation, problem);
+    return cam_slice_find_side(ctx, anchor, path, steps, side, match, &operation, problem);
 }
 
 static LY_ERR cam_slice(const struct ly_ctx *ctx, const struct lyd_node *tree,
         const char *paths, const struct cam_slice_steps *steps, size_t count, ly_bool all,
         size_t *index, const char **problem, struct lyd_node **out) {
     const struct lyd_node *first = lyd_first_sibling(tree);
-    const struct lyd_node *anchor = all ? NULL : first;
+    const struct lyd_node *anchor = first;
     while (anchor && !anchor->schema) anchor = anchor->next;
     struct ly_ht *marks = lyht_new(8, sizeof(struct cam_slice_mark), cam_slice_same, NULL, 1);
     if (!marks) return LY_EMEM;
