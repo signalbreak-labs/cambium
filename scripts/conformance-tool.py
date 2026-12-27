@@ -56,7 +56,6 @@ def cmd_add(args):
 
 
 def cmd_gen(args):
-    assert_yanglint_matches_pin(ROOT)
     for name in args.names:
         print(f"Regenerating goldens for {name}...")
         gen_goldens(name)

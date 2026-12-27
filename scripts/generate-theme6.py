@@ -4,7 +4,10 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from conformance_lib import CONFORMANCE, add_fixture
+from conformance_lib import CONFORMANCE, ROOT, add_fixture, assert_yanglint_matches_pin
+
+# This script writes files of its own beside the goldens.
+assert_yanglint_matches_pin(ROOT)
 
 THEME = "constraints-conditionals"
 
