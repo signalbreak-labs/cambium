@@ -113,11 +113,8 @@ func (ev *evaluator) resolveText(text string, kind nameKind) (*operandText, erro
 		return t, nil
 	}
 	// A name without a prefix belongs to the module that the expression is written in.
-	if mod, ok := ev.module.ResolvePrefix(prefix); ok {
+	if mod, ok := ev.prefixes.ResolvePrefix(prefix); ok {
 		t.text = mod.Name() + ":" + local
-	} else if ev.hasSubmodules() {
-		// The prefix can be that of the belongs-to statement of a submodule, or unknown.
-		t.text, t.other = ofNode+text, &operandText{text: ev.module.Name() + ":" + local}
 	}
 	return t, nil
 }
@@ -159,9 +156,9 @@ type mixedScope struct{ ev *evaluator }
 func (s mixedScope) namespace(prefix string) (string, bool) {
 	name, marked := strings.CutSuffix(prefix, ofNode)
 	if !marked {
-		return schemaScope{module: s.ev.module}.namespace(prefix)
+		return schemaScope{s.ev.prefixes}.namespace(prefix)
 	}
-	for _, m := range s.ev.schema.knownTo(s.ev.module) {
+	for _, m := range s.ev.schema.knownTo(s.ev.prefixes.Module()) {
 		if m.Name() == name {
 			return m.Namespace(), true
 		}
@@ -169,25 +166,10 @@ func (s mixedScope) namespace(prefix string) (string, bool) {
 	return "", false
 }
 
-// hasSubmodules reports whether the expression may be written in a submodule,
-// whose belongs-to prefix cambium.Module does not resolve.
-func (ev *evaluator) hasSubmodules() bool { return len(ev.module.Includes()) > 0 }
-
-// submoduleScope takes a prefix that does not resolve in the module for the
-// belongs-to prefix of a submodule.
-type submoduleScope struct{ module cambium.Module }
-
-func (s submoduleScope) namespace(prefix string) (string, bool) {
-	if m, ok := s.module.ResolvePrefix(prefix); ok {
-		return m.Namespace(), true
-	}
-	return s.module.Namespace(), true
-}
-
-// writtenPath is the text of an instance-identifier in an expression of a module.
+// writtenPath is the text of an instance-identifier in an expression.
 type writtenPath struct {
-	module cambium.Module
-	text   string
+	prefixes cambium.PrefixScope
+	text     string
 }
 
 // resolvePath finds the node that an instance-identifier in an expression names. The
@@ -195,20 +177,13 @@ type writtenPath struct {
 // Any other text is returned as it is, also a path in which a name has no prefix
 // (RFC 7950 §9.13.2).
 func (ev *evaluator) resolvePath(text string) (*operandText, error) {
-	key := writtenPath{module: ev.module, text: text}
+	key := writtenPath{prefixes: ev.prefixes, text: text}
 	if t, ok := ev.paths[key]; ok {
 		return t, nil
 	}
-	t, err := ev.readPath(text, schemaScope{module: ev.module})
+	t, err := ev.readPath(text, schemaScope{ev.prefixes})
 	if err != nil {
 		return nil, err
-	}
-	if ev.hasSubmodules() {
-		other, err := ev.readPath(text, submoduleScope{module: ev.module})
-		if err != nil {
-			return nil, err
-		}
-		t.other = other
 	}
 	if t.path == nil || !t.path.openKeys {
 		ev.paths[key] = t
@@ -218,7 +193,7 @@ func (ev *evaluator) resolvePath(text string) (*operandText, error) {
 
 func (ev *evaluator) readPath(text string, scope valueScope) (*operandText, error) {
 	t := &operandText{text: strings.ReplaceAll(text, ofNode, "")}
-	p, _, err := ev.schema.names(ev.module, scope).path(text)
+	p, _, err := ev.schema.names(ev.prefixes.Module(), scope).path(text)
 	if err != nil || p == nil || p.nodes == nil {
 		return t, err
 	}
@@ -259,28 +234,25 @@ func (ev *evaluator) textOperand(v xval) *operand {
 // hasKnownPrefix reports whether the name in a literal can be resolved.
 func (ev *evaluator) hasKnownPrefix(name string) bool {
 	prefix, _, ok := cutQualifier(name)
-	_, known := ev.module.ResolvePrefix(prefix)
-	return ok && known || ev.hasSubmodules()
+	_, known := ev.prefixes.ResolvePrefix(prefix)
+	return ok && known
 }
 
-// writtenIdentity is an identity in an expression of a module.
+// writtenIdentity is an identity in an expression.
 type writtenIdentity struct {
-	module cambium.Module
-	id     cambium.Identity
+	prefixes cambium.PrefixScope
+	id       cambium.Identity
 }
 
 // prefixedName returns the text that an identity has in the expression.
-func (ev *evaluator) prefixedName(n *xnode) (string, error) {
-	if ev.hasSubmodules() {
-		return "", errUnknown // the prefixes are not known
-	}
-	key := writtenIdentity{module: ev.module, id: n.details().identity}
+func (ev *evaluator) prefixedName(n *xnode) string {
+	key := writtenIdentity{prefixes: ev.prefixes, id: n.details().identity}
 	text, ok := ev.names[key]
 	if !ok {
 		text = ev.prefixOf(key.id.Module()) + ":" + key.id.Name()
 		ev.names[key] = text
 	}
-	return text, nil
+	return text
 }
 
 // compareForms compares two operands of which one is a string that has the text of an
@@ -291,11 +263,7 @@ func (ev *evaluator) compareForms(l, r *operand) (bool, error) {
 		texts[i] = o.operandText
 		switch o.kind {
 		case identityName:
-			text, err := ev.prefixedName(o.leaf)
-			if err != nil {
-				return false, err
-			}
-			texts[i] = operandText{text: text}
+			texts[i] = operandText{text: ev.prefixedName(o.leaf)}
 		case pathName:
 			t, known := ev.forms([]textPart{{s: o.leaf.value, leaf: o.leaf}})
 			if !known {
@@ -312,12 +280,10 @@ func (ev *evaluator) compareForms(l, r *operand) (bool, error) {
 }
 
 // forms returns a string that has the text of an instance-identifier in it. The names in
-// that are prefixes in RFC 7950 (§9.13.2), but names of modules in libyang. known is false if a function has cut such a text, as
-// it depends on the names where that would be, or if one of the modules is not known.
+// that are prefixes in RFC 7950 (§9.13.2), but names of modules in libyang. known is false
+// if a function has cut such a text, as it depends on the names where that would be, or if
+// one of the modules is not known.
 func (ev *evaluator) forms(parts []textPart) (t operandText, known bool) {
-	if ev.hasSubmodules() {
-		return t, false // the prefixes are not known
-	}
 	var modules, prefixes strings.Builder
 	for _, p := range parts {
 		module, prefix := p.s, p.s
@@ -337,13 +303,8 @@ func (ev *evaluator) forms(parts []textPart) (t operandText, known bool) {
 // prefixOf returns the prefix that the expression has for a module, or the name of the
 // module if it has none, which the RFC does not provide for.
 func (ev *evaluator) prefixOf(m cambium.Module) string {
-	if m == ev.module {
-		return m.Prefix()
-	}
-	for _, imp := range ev.module.Imports() {
-		if dep, ok := ev.module.ResolvePrefix(imp.Prefix); ok && dep == m {
-			return imp.Prefix
-		}
+	if prefix, ok := ev.prefixes.PrefixOf(m); ok {
+		return prefix
 	}
 	return m.Name()
 }

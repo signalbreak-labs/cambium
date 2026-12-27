@@ -79,11 +79,15 @@ type valueScope interface {
 	namespace(prefix string) (string, bool)
 }
 
-// schemaScope resolves prefixes as YANG does inside module m.
-type schemaScope struct{ module cambium.Module }
+// schemaScope resolves prefixes as YANG does in the statements of a module or submodule.
+type schemaScope struct {
+	prefixes interface {
+		ResolvePrefix(string) (cambium.Module, bool)
+	}
+}
 
 func (s schemaScope) namespace(prefix string) (string, bool) {
-	if m, ok := s.module.ResolvePrefix(prefix); ok {
+	if m, ok := s.prefixes.ResolvePrefix(prefix); ok {
 		return m.Namespace(), true
 	}
 	return "", false
@@ -94,12 +98,12 @@ func (s schemaScope) namespace(prefix string) (string, bool) {
 type defaultScope struct{ module cambium.Module }
 
 func (s defaultScope) namespace(prefix string) (string, bool) {
-	if ns, ok := schemaScope(s).namespace(prefix); ok {
+	if ns, ok := (schemaScope{s.module}).namespace(prefix); ok {
 		return ns, true
 	}
 	for _, imp := range s.module.Imports() {
 		if imp.Name == prefix {
-			return schemaScope(s).namespace(imp.Prefix)
+			return schemaScope{s.module}.namespace(imp.Prefix)
 		}
 	}
 	return "", false

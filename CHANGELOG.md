@@ -47,6 +47,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `Validate()` keeps its existing behavior. Apply defaults first if the lookup
   needs them. `ResolvedLeafRef.ResolvePathPrefix` resolves explicit prefixes in
   the declaring module or submodule.
+- `MustConstraint.PrefixScope` and `WhenConstraint.PrefixScope` return the prefixes
+  that an expression of the pure-Go schema can use. They are those of the module
+  or submodule in which it is written.
 - [`ContextBuilder.BuildForSchemaPaths`](docs/guides/schema-memory.md)
   can skip unrelated sibling augments when building a pure-Go context
   for specific ordered projections from a known-valid model set (#73).
@@ -70,10 +73,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - A position in a predicate counts the nodes found from one context node, and
     the string value of several nodes is that of the first in document order.
   - Literals in a comparison with an `identityref` or `instance-identifier` use
-    the prefixes of the module that has the expression, also for a union. A
-    name without a prefix belongs to that module. The text of an `identityref`
-    has such a prefix, too (RFC 7950 section 9.10.3), and everything other than a
-    literal is compared with it, as in the native backend. A comparison with an
+    the prefixes of the module or submodule that has the expression, also for a
+    union. A name without a prefix belongs to that module. The text of an
+    `identityref` has such a prefix, too (RFC 7950 section 9.10.3), and everything
+    other than a literal, or `string()` of one, is compared with it, as in the
+    native backend. A comparison with an
     `instance-identifier` is skipped if a function has put together a text in
     which a name can have two meanings.
   - Numbers become strings without an exponent, and text such as `1e3` or `+1`
@@ -87,8 +91,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - The conditions of defaults see the other defaults and the values that they change.
     `ApplyDefaults` decides again about the defaults of an earlier call, so a second
     call changes nothing. Defaults whose conditions cannot be decided, because they
-    depend on each other in a circle, are left out. Two defaults of a leaf-list that
-    become the same value are added once.
+    depend on each other in a circle, are left out. Two defaults of a configuration
+    leaf-list that become the same value are added once.
   - A `must` or `when` on configuration data does not see state data.
   - The keys of a list come before its other nodes in document order.
   - A value in a union belongs to the first type that accepts it as it is
@@ -104,7 +108,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     of the entry which the path selects.
   - An identity or `instance-identifier` in a union is written in a form that is read as
     the same type again, if it has one: with or without the module name, with another
-    prefix in XML, or as it was written.
+    prefix in XML, or as it was written. This form does not change the order of an
+    `ordered-by system` leaf-list or list.
   - An `instance-identifier` must have the qualifiers that the encoding demands
     (RFC 7951 section 6.11, RFC 7950 section 9.13.2) and name a node that the schema
     can have, with all keys of a list. `Validate` reports any other value, such as

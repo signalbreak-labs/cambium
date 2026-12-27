@@ -100,7 +100,11 @@ func (v *dataView) hasInstance(n *xnode, value leafValue, t *leafType) (existenc
 		return found, err
 	}
 	if t.leafRef.err == nil {
-		found, err := v.refersTo(n, t.leafRef, value, t.target)
+		target := t.target
+		if value.details().textOnly {
+			target = 0
+		}
+		found, err := v.refersTo(n, t.leafRef, value, target)
 		if !errors.Is(err, errLeafRefPath) {
 			return found, err
 		}

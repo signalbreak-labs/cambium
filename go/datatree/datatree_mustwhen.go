@@ -29,7 +29,7 @@ func walkMustWhen(view *dataView, n *xnode, out *[]string) error {
 				dummy = dummyConstraintNode(n)
 				contextNode = dummy
 			}
-			ev := constraintEvaluator(view, contextNode, w.holder, w.SourceModule(), w.excluded)
+			ev := constraintEvaluator(view, contextNode, w.holder, w.PrefixScope(), w.excluded)
 			ev.dummy = dummy
 			c := ectx{node: contextNode, pos: 1, size: 1}
 			disposition, err := constraintDisposition(ev, w.Expression(), c)
@@ -45,7 +45,7 @@ func walkMustWhen(view *dataView, n *xnode, out *[]string) error {
 		}
 		c := ectx{node: n, pos: 1, size: 1}
 		for _, m := range n.schema.Musts() {
-			ev := constraintEvaluator(view, n, n.schema, m.SourceModule(), nil)
+			ev := constraintEvaluator(view, n, n.schema, m.PrefixScope(), nil)
 			disposition, err := constraintDisposition(ev, m.Expression(), c)
 			if err != nil {
 				return fmt.Errorf("%s: must %q: %w", xnodePath(n), m.Expression(), err)
@@ -124,7 +124,7 @@ func conditions(sn cambium.SchemaNodeRef) []condition {
 // Two statements with the same text need not: each one hides other nodes, and only one
 // may see state data.
 func (c condition) same(d condition) bool {
-	return c.Expression() == d.Expression() && c.SourceModule() == d.SourceModule() && c.depth == d.depth &&
+	return c.Expression() == d.Expression() && c.PrefixScope() == d.PrefixScope() && c.depth == d.depth &&
 		c.holder.RepresentsConfigurationData() == d.holder.RepresentsConfigurationData() && slices.Equal(c.excluded, d.excluded)
 }
 
@@ -143,13 +143,9 @@ func dummyConstraintNode(n *xnode) *xnode {
 }
 
 // constraintEvaluator returns the evaluator for a constraint on a node with the
-// schema sn, which tells whether the constraint sees state data. source is the
-// module that the constraint is written in.
-func constraintEvaluator(view *dataView, contextNode *xnode, sn cambium.SchemaNodeRef, source cambium.Module, excluded []cambium.SchemaNodeRef) *evaluator {
-	if source.Name() == "" {
-		source = sn.Module()
-	}
-	ev := &evaluator{dataView: view, module: source, unprefixed: source, excluded: excludedMap(excluded), configOnly: sn.RepresentsConfigurationData(), current: contextNode}
+// schema sn, which tells whether the constraint sees state data.
+func constraintEvaluator(view *dataView, contextNode *xnode, sn cambium.SchemaNodeRef, prefixes cambium.PrefixScope, excluded []cambium.SchemaNodeRef) *evaluator {
+	ev := &evaluator{dataView: view, prefixes: prefixes, unprefixed: prefixes.Module(), excluded: excludedMap(excluded), configOnly: sn.RepresentsConfigurationData(), current: contextNode}
 	if contextNode.hasSchema {
 		ev.unprefixed = contextNode.schema.Module()
 	}

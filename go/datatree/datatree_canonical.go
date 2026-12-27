@@ -32,8 +32,12 @@ type leafType struct {
 
 	// A value of these types needs an instance in the tree.
 	leafRef   *leafRef
-	target    int  // place of the member that the value has there, if that one needs an instance
 	needsNode bool // an instance-identifier
+
+	// For a member of a union that a leafref refers to: its place there, and whether it needs
+	// an instance there too, so that a value only belongs to it if it does so there.
+	target       int
+	targetNeeded bool
 
 	loose bool // different texts can be the same value (see looseKey)
 
@@ -79,8 +83,9 @@ func newLeafType(ti cambium.TypeInfo, m cambium.Module) leafType {
 }
 
 // leafRefType returns the type of a leafref ti in module m: that of the leaf that it
-// refers to, but a value needs an instance there. If that is a union, a value belongs to
-// a member that needs an instance itself only if it does so in the other leaf.
+// refers to, but a value needs an instance there. If that is a union, the first member that
+// accepts a value gives the text that the other leaf has to have, as in libyang. The value
+// belongs to the member that it has there, which can be another one with the same text.
 func leafRefType(ti cambium.TypeInfo, lr cambium.ResolvedLeafRef, m cambium.Module) leafType {
 	t := leafType{TypeInfo: ti}
 	if rt, ok := lr.Realtype(); ok && rt != nil {
@@ -88,16 +93,31 @@ func leafRefType(ti cambium.TypeInfo, lr cambium.ResolvedLeafRef, m cambium.Modu
 			t = newLeafType(*rt, target.Module())
 		}
 	}
-	t.leafRef, t.target, t.needsNode = newLeafRef(lr, m), 0, false
-	for i := range t.members {
+	t.leafRef, t.needsNode = newLeafRef(lr, m), false
+	next := len(t.members)
+	for i := len(t.members) - 1; i >= 0; i-- {
 		member := &t.members[i]
-		member.target = 0
-		if t.leafRef != nil && member.needsInstance() {
-			member.target = i + 1
+		if member.needsInstance() {
+			member.next = i + 1
+		} else {
+			member.next = next
 		}
+		if member.needsInstance() || member.hasForms() {
+			next = i
+		}
+		member.target, member.targetNeeded = i+1, member.needsInstance()
 		member.leafRef, member.needsNode = t.leafRef, false
 	}
 	return t
+}
+
+// hasForms reports whether two texts can be the same value of the type.
+func (t *leafType) hasForms() bool {
+	switch t.Resolved().(type) {
+	case cambium.ResolvedInt, cambium.ResolvedDecimal64, cambium.ResolvedBits, cambium.ResolvedIdentityRef, cambium.ResolvedInstanceIdentifier:
+		return true
+	}
+	return false
 }
 
 // unionMembers returns the member types of a union with nested unions expanded in
@@ -233,8 +253,15 @@ func (r *valueReader) read(t *leafType, check bool) (v leafValue, valid bool, er
 	}
 	last := leafValue{token: r.token(t.TypeInfo)} // as it is written
 	var readings []leafValue
+	var ref *leafRef    // of the members now, if they are those of the union that it refers to
+	first := 0          // index of the first reading with one of them
+	var refText *string // that the other leaf has to have, once a member has given it
 	for i := 0; i < len(t.members); {
 		m := &t.members[i]
+		if m.leafRef != ref || m.target == 0 {
+			readings = withTextOnly(readings, first)
+			ref, first, refText = m.leafRef, len(readings), nil
+		}
 		v, valid, err := r.readAs(m, true)
 		if err != nil {
 			return leafValue{}, false, err
@@ -253,9 +280,20 @@ func (r *valueReader) read(t *leafType, check bool) (v leafValue, valid bool, er
 			last = v
 			break
 		}
+		if m.target != 0 {
+			text := v.text()
+			if refText != nil && text != *refText {
+				i++
+				continue
+			}
+			if !m.targetNeeded {
+				refText = &text
+			}
+		}
 		readings = append(readings, v)
 		i = m.next
 	}
+	readings = withTextOnly(readings, first)
 	if readings == nil && !last.hasOpenKeys() {
 		return last, false, nil
 	}
@@ -263,6 +301,24 @@ func (r *valueReader) read(t *leafType, check bool) (v leafValue, valid bool, er
 		readings = append(readings, last)
 	}
 	return firstReading(readings), true, nil
+}
+
+// withTextOnly returns the readings with some more for those of a leafref to a union, which
+// start at first: if the other leaf has the value with none of these member types, the first
+// one counts for which it has the same text, as in libyang.
+func withTextOnly(readings []leafValue, first int) []leafValue {
+	of := readings[first:]
+	for _, r := range of {
+		if m := r.details().member; m.target != 0 && !m.targetNeeded {
+			if len(of) == 1 {
+				readings = readings[:first]
+			}
+			about := *r.details()
+			about.textOnly = true
+			readings = append(readings, leafValue{token: r.token, about: &about})
+		}
+	}
+	return readings
 }
 
 // firstReading returns the first reading of a value that the tree decides, with all of

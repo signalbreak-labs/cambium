@@ -391,6 +391,49 @@ func TestSettleLongChain(t *testing.T) {
 	}
 }
 
+// The meaning of a value does not depend on the place of the leaf in the module, and it is
+// the same after the output is read again.
+func TestMeaningIsStable(t *testing.T) {
+	const ids = "identity base; identity up {base base;} "
+	const isIdentity = ` must "derived-from(., 'm:base')";`
+	const s = "leaf s {type string {pattern up;}} "
+	const list = "list l {key k; leaf k {type union {type leafref {path /m:s;} type identityref {base base;}}}} "
+	const ref = "leaf r {type union {type instance-identifier; type boolean;}} "
+	const noEntry = `{"m:s":"up","m:l":[{"k":"up"}],"m:r":"/m:l[k='m:up']"}`
+	for name, tc := range map[string]struct{ body, doc, out, want string }{
+		"key of another type, list first":      {ids + s + list + ref, noEntry, "", "matches no union member type"},
+		"key of another type, reference first": {ids + s + ref + list, noEntry, `{"m:s":"up","m:r":"/m:l[k='m:up']","m:l":[{"k":"up"}]}`, "matches no union member type"},
+		"key of each type": {
+			ids + s + list + `leaf r {type instance-identifier;}`,
+			`{"m:s":"up","m:l":[{"k":"m:up"},{"k":"up"}],"m:r":"/m:l[k='m:up']"}`, "", "",
+		},
+		"identity that the target of a leafref has": {
+			ids + `leaf t {type union {type string {pattern 'm:up';} type identityref {base base;}}} leaf r {type leafref {path /m:t;}` + isIdentity + `}`,
+			`{"m:t":"up","m:r":"m:up"}`, `{"m:t":"up","m:r":"up"}`, "",
+		},
+		"string that the target of a leafref has": {
+			ids + `leaf t {type union {type string {pattern 'm:up';} type identityref {base base;}}} leaf r {type leafref {path /m:t;} must "not(derived-from(., 'm:base'))";}`,
+			`{"m:t":"m:up","m:r":"m:up"}`, "", "",
+		},
+		"list that the own value selects": {
+			ids + `list l {key k; leaf k {type string;} leaf s {type string;}} leaf v {type union {type leafref {path "/m:l[m:k=current()/../m:v]/m:s";} type identityref {base base;}}` + isIdentity + `}`,
+			`{"m:l":[{"k":"up","s":"up"}],"m:v":"m:up"}`, "", "",
+		},
+		"order of a leaf-list": {
+			ids + s + `identity zzz {base base;} leaf-list v {type union {type leafref {path /m:s;} type identityref {base base;}}} leaf z {type string; must "../v[1] = 'm:up'";}`,
+			`{"m:v":["m:up","zzz"],"m:z":"x"}`, "", "",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := tc.out
+			if out == "" {
+				out = tc.doc
+			}
+			checkStable(t, unionModule(t, tc.body), datatree.FormatJSONIETF, tc.doc, out, tc.want)
+		})
+	}
+}
+
 // RFC 7951 section 6.8 allows two forms for an identity of the own module, and XML any
 // prefix. The output has one that is read as the same value. The conditions tell the
 // member: only a path is equal to one with additional white space.
@@ -440,6 +483,15 @@ func TestOutputKeepsMember(t *testing.T) {
 		"identity in the key that is not its first meaning": {
 			`leaf s {type string;} list l {key k; leaf k {type union {type string {pattern 'm:.*';} type leafref {path /m:s;} type identityref {base base;}}}} leaf v {type instance-identifier;}`,
 			datatree.FormatJSONIETF, `{"m:l":[{"k":"up"}],"m:v":"/m:l[k='up']"}`, "", `<v xmlns="urn:m" xmlns:m1="urn:m">/m1:l[m1:k='m1:up']</v>`,
+		},
+		"identities in two keys with different forms": {
+			`list l {key "a b"; leaf a {type union {type string {pattern up;} type identityref {base base;}}} leaf b {type union {type string {pattern 'm:up';} type identityref {base base;}}}} leaf v {type instance-identifier;}`,
+			datatree.FormatXML, `<l xmlns="urn:m" xmlns:q="urn:m"><a>q:up</a><b>q:up</b></l><v xmlns="urn:m" xmlns:q="urn:m">/q:l[q:a='q:up'][q:b='q:up']</v>`,
+			`{"m:l":[{"a":"m:up","b":"up"}],"m:v":"/m:l[a='m:up'][b='up']"}`, `<v xmlns="urn:m" xmlns:m1="urn:m">/m1:l[m1:a='m1:up'][m1:b='m1:up']</v>`,
+		},
+		"two prefixes that another member has": {
+			`leaf v {type union {type string {pattern 'up|m:up|m1:up';} type identityref {base base;}}` + isIdentity + `}`,
+			datatree.FormatXML, `<v xmlns="urn:m" xmlns:p="urn:m">p:up</v>`, "-", `<v xmlns="urn:m" xmlns:p="urn:m">p:up</v>`,
 		},
 		"path to a module that is not known": {
 			`leaf v {type instance-identifier {require-instance false;}}`,

@@ -164,7 +164,7 @@ func choiceActive(view *dataView, parent *xnode, choice cambium.SchemaNodeRef) (
 		if contextNode == nil {
 			return false, nil
 		}
-		ev := constraintEvaluator(view, contextNode, w.holder, w.SourceModule(), w.excluded)
+		ev := constraintEvaluator(view, contextNode, w.holder, w.PrefixScope(), w.excluded)
 		disposition, err := constraintDisposition(ev, w.Expression(), ectx{node: contextNode, pos: 1, size: 1})
 		if err != nil {
 			return false, fmt.Errorf("%s: when %q: %w", xnodePath(dummyMissingNode(parent, choice)), w.Expression(), err)

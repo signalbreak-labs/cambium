@@ -6,6 +6,7 @@ package datatree
 import (
 	"iter"
 	"slices"
+	"strings"
 
 	"github.com/signalbreak-labs/cambium/go/cambium"
 )
@@ -16,8 +17,10 @@ type nodeSet struct {
 	nodes  []*xnode
 	places []leafPlace // of the leaves that the nodes are looked up by
 
-	// Lookup caches: for each place whether the type is loose, the nodes by the texts of
-	// the leaves (see withTexts), and what is known about nodes that have the same ones.
+	// Lookup caches: the texts that leaves can have, for each place whether the type is
+	// loose, the nodes by the texts of the leaves there (see withTexts), and what is known
+	// about nodes that have the same ones.
+	texts   *textSet
 	loose   []bool
 	index   map[string]map[string][]*xnode
 	answers map[string]*answer
@@ -59,32 +62,68 @@ func (n *xnode) leafNamed(name nodeKey) *xnode {
 	return nil
 }
 
-// withTexts returns the nodes that have, or can have, one of the texts at each place.
-// There can be others: a place without a list of texts is left out, and also one with
-// so many that it would take as many lookups.
-func (v *dataView) withTexts(s *nodeSet, texts [][]string) []*xnode {
+// textSet has texts to look up. All of them can be other forms of the ones that the nodes
+// have if loose is set, or the type of these is loose (see looseKey).
+type textSet struct {
+	texts []string
+	loose bool
+}
+
+// add adds what the texts of the values can be.
+func (t *textSet) add(values iter.Seq[leafValue]) {
+	for value := range values {
+		t.texts = append(t.texts, value.text())
+		t.loose = t.loose || value.hasOpenKeys()
+	}
+}
+
+// textSet returns the set of the text of v.
+func (v leafValue) textSet() *textSet {
+	var t textSet
+	t.add(slices.Values([]leafValue{v}))
+	return &t
+}
+
+// withTexts returns the nodes that have, or can have, one of the texts at each place, in
+// document order. There can be others: a place without a list of texts is left out, and
+// also one with so many that to look up each of them is more work than to look at the
+// nodes that have the texts at the other places.
+func (v *dataView) withTexts(s *nodeSet, texts []*textSet) []*xnode {
 	if s.loose == nil {
 		for _, place := range s.places {
 			s.loose = append(s.loose, v.isLoose(s.nodes, place))
 		}
 	}
+	nodes, all := s.lookup(texts, fewNodes)
+	if !all && len(nodes) > fewNodes {
+		nodes, _ = s.lookup(texts, len(nodes))
+	}
+	return nodes
+}
+
+// lookup does the same with up to limit lookups. all reports whether no place with a list of
+// texts is left out.
+func (s *nodeSet) lookup(texts []*textSet, limit int) (nodes []*xnode, all bool) {
 	used := make([]byte, len(texts))
 	keys := []string{""}
+	all = true
 	for i, ts := range texts {
-		if ts == nil || len(ts)*len(keys) > fewNodes {
-			used[i] = '-'
+		if ts == nil || len(ts.texts)*len(keys) > limit {
+			used[i], all = placeUnused, all && ts == nil
 			continue
 		}
-		used[i] = '+'
-		var next []string
+		used[i] = placeExact
+		if ts.loose || s.loose[i] {
+			used[i] = placeLoose
+		}
+		next := make([]string, 0, len(ts.texts)*len(keys))
 		for _, key := range keys {
-			for _, text := range ts {
-				if key := indexKey(key, text, s.loose[i]); !slices.Contains(next, key) {
-					next = append(next, key)
-				}
+			for _, text := range ts.texts {
+				next = append(next, indexKey(key, text, used[i] == placeLoose))
 			}
 		}
-		keys = next
+		slices.Sort(next)
+		keys = slices.Compact(next)
 	}
 	index := s.index[string(used)]
 	if index == nil {
@@ -100,19 +139,19 @@ func (v *dataView) withTexts(s *nodeSet, texts [][]string) []*xnode {
 		s.index[string(used)] = index
 	}
 	if len(keys) == 1 {
-		return index[keys[0]]
+		return index[keys[0]], all
 	}
-	var out []*xnode
 	for _, key := range keys {
-		out = append(out, index[key]...)
+		nodes = append(nodes, index[key]...)
 	}
-	return out
+	sortNodes(nodes)
+	return slices.Compact(nodes), all // an open leaf can have two of the texts
 }
 
 // anyWith reports whether one of the nodes passes the check, which needs one of the texts
 // at each place (see withTexts). about returns a text that tells apart all checks for one
 // nodeSet.
-func (v *dataView) anyWith(s *nodeSet, texts [][]string, about func() string, check func(*xnode) (existence, error)) (existence, error) {
+func (v *dataView) anyWith(s *nodeSet, texts []*textSet, about func() string, check func(*xnode) (existence, error)) (existence, error) {
 	nodes := v.withTexts(s, texts)
 	if len(nodes) <= fewNodes {
 		return v.anyOf(nodes, check)
@@ -136,12 +175,19 @@ func (v *dataView) anyWith(s *nodeSet, texts [][]string, about func() string, ch
 	return a.found, nil
 }
 
+// How an index uses a place.
+const (
+	placeUnused = '-'
+	placeExact  = '='
+	placeLoose  = '~' // see looseKey
+)
+
 // indexKeys returns the keys of n in an index that has the used places. There are more
 // than one if the text of an open value is not known yet.
 func (s *nodeSet) indexKeys(n *xnode, used []byte) []string {
 	keys := []string{""}
 	for i, place := range s.places {
-		if used[i] != '+' {
+		if used[i] == placeUnused {
 			continue
 		}
 		l := place.of(n)
@@ -150,14 +196,14 @@ func (s *nodeSet) indexKeys(n *xnode, used []byte) []string {
 		}
 		if l.open == nil { // the usual case
 			for j := range keys {
-				keys[j] = indexKey(keys[j], l.text(), s.loose[i])
+				keys[j] = indexKey(keys[j], l.text(), used[i] == placeLoose)
 			}
 			continue
 		}
 		var next []string
 		for _, key := range keys {
 			for value := range l.possible {
-				if key := indexKey(key, value.text(), s.loose[i]); !slices.Contains(next, key) {
+				if key := indexKey(key, value.text(), used[i] == placeLoose); !slices.Contains(next, key) {
 					next = append(next, key)
 				}
 			}
@@ -179,18 +225,25 @@ func (v *dataView) isLoose(nodes []*xnode, place leafPlace) bool {
 }
 
 func indexKey(before, text string, loose bool) string {
-	if loose {
+	// Two different texts are only one value if both are paths, not if they look like the
+	// name of an identity or a number.
+	if loose && strings.HasPrefix(text, "/") {
 		text = looseKey(text)
 	}
 	return before + text + "\x00"
 }
 
-// appendTexts appends the texts of the values that are not there yet.
-func appendTexts(texts []string, values iter.Seq[leafValue]) []string {
-	for value := range values {
-		if text := value.text(); !slices.Contains(texts, text) {
-			texts = append(texts, text)
+// leafTexts returns the texts that the leaves can have.
+func (s *nodeSet) leafTexts() *textSet {
+	if s.texts == nil {
+		s.texts = &textSet{}
+		for _, l := range s.nodes {
+			if !l.absent {
+				s.texts.add(l.possible)
+			}
 		}
+		slices.Sort(s.texts.texts)
+		s.texts.texts = slices.Compact(s.texts.texts)
 	}
-	return texts
+	return s.texts
 }

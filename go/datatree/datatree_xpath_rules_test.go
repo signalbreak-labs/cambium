@@ -1571,8 +1571,8 @@ func TestXPathSubmodulePrefixIsAModuleName(t *testing.T) {
 	checkXPath(t, load, datatree.FormatJSONIETF, `{"main:id":"mm:one","main:ii":"/mm:a","main:z":"z"}`, []xpathCase{
 		{"../id = 'mm:one'", "false"},
 		{"../id != 'mm:one'", "true"},
-		{"../ii = '/mm:a'", "skipped"},
-		{"../ii != '/mm:a'", "skipped"},
+		{"../ii = '/mm:a'", "false"},
+		{"../ii != '/mm:a'", "true"},
 		{"../id = 'f:one'", "true"},
 		{"../ii = '/f:a'", "true"},
 		{"../id = 'mm:two'", "false"},
@@ -1584,25 +1584,25 @@ const submoduleData = `{"far:l":[{"t":"main:one","v":"1"}],"main:c":{"own":"one"
 	`"ii":"/main:c/own","entry":"/far:l[t='main:one']/v","z":"z"}}`
 
 // In a submodule, the prefix of belongs-to names the module (RFC 7950 section
-// 7.2.2). The schema does not tell that prefix, so a literal with it gives no
-// verdict where its meaning matters.
+// 7.2.2). The text of an identity has it, too.
 func TestXPathSubmodulePrefixInLiteral(t *testing.T) {
 	load := func(t *testing.T, must string) []cambium.Module { return loadSubmodule(t, must, "true()") }
 	checkXPath(t, load, datatree.FormatJSONIETF, submoduleData, []xpathCase{
-		{"../own = 'mm:one'", "skipped"},
-		{"../own != 'mm:one'", "skipped"},
-		{"'mm:one' = ../own", "skipped"},
-		{"../ii = '/mm:c/mm:own'", "skipped"},
-		{"../ii != '/mm:c/mm:own'", "skipped"},
-		{"../entry = \"/f:l[f:t='mm:one']/f:v\"", "skipped"},
-		{"(../own | ../other) = 'mm:one'", "skipped"},
-		// These do not depend on it.
+		{"../own = 'mm:one'", "true"},
+		{"../own != 'mm:one'", "false"},
+		{"'mm:one' = ../own", "true"},
+		{"../ii = '/mm:c/mm:own'", "true"},
+		{"../ii != '/mm:c/mm:own'", "false"},
+		{"../entry = \"/f:l[f:t='mm:one']/f:v\"", "true"},
+		{"(../own | ../other) = 'mm:one'", "true"},
+		{"string(../own) = 'mm:one'", "true"},
+		{"string(../own) = 'mn:one'", "false"},
 		{"../own = 'mm:two'", "false"},
 		{"../own != 'mm:two'", "true"},
 		{"../other = 'mm:one'", "false"},
 		{"../own = 'main:one'", "true"},
-		{"string(../other) = 'f:one'", "skipped"},
-		{"concat(../other, 'x') = 'x'", "skipped"},
+		{"string(../other) = 'f:one'", "true"},
+		{"concat(../other, 'x') = 'x'", "false"},
 		{"../other = 'f:one' and ../other = ../other", "true"},
 		{"../own = 'f:one'", "false"},
 		{"../other = 'f:one'", "true"},
@@ -1627,6 +1627,28 @@ func TestApplyDefaultsSubmodulePrefixInLiteral(t *testing.T) {
 		if got, _ := serializeTree(t, tree); strings.Contains(got, `"d":"on"`) != added {
 			t.Errorf("%s: want default added=%v, got %s", when, added, got)
 		}
+	}
+}
+
+// RFC 7950 section 6.4.1: an expression has the prefixes of the module or submodule in
+// which it is written. Here, each file uses the prefix x for another module.
+func TestXPathPrefixesOfEachFile(t *testing.T) {
+	far := func(name string) string {
+		return fmt.Sprintf(`module %s {yang-version 1.1; namespace "urn:%[1]s"; prefix %[1]s; identity base; identity up {base base;}}`, name)
+	}
+	for name, tc := range map[string]struct{ inMain, inPart string }{
+		"main module": {`must "derived-from(., 'x:base') and string(.) = 'x:up'";`, ""},
+		"submodule":   {"", `must "not(derived-from(../v, 'x:base')) and string(../v) = 'a:up'";`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mods := loadModuleFiles(t, map[string]string{
+				"a": far("a"), "b": far("b"),
+				"main": `module main {yang-version 1.1; namespace "urn:main"; prefix m; import a {prefix x;} include part; leaf v {type identityref {base x:base;} ` + tc.inMain + `}}`,
+				"part": `submodule part {yang-version 1.1; belongs-to main {prefix m;} import b {prefix x;} import a {prefix a;} leaf z {type string; ` + tc.inPart + `}}`,
+			}, "a", "b", "main")
+			const doc = `{"main:z":"z","main:v":"a:up"}`
+			checkStable(t, mods, datatree.FormatJSONIETF, doc, doc, "")
+		})
 	}
 }
 

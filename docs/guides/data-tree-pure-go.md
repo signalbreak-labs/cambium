@@ -265,8 +265,8 @@ Within the supported subset, validation applies the following RFC 7950 rules.
   neither the tree nor an import has. Like libyang, and unlike §9.13, a configuration
   leaf may refer to state data. Its `must` and `when` still do not see that data.
 - **Names in comparisons** (§6.4.1, §9.10.3) — in `../if:type = 'ianaift:lag'`, the
-  prefix in the string is one of the module that the expression is written in,
-  not of the document. The same holds for a comparison with an
+  prefix in the string is one of the module or submodule that the expression is written
+  in, not of the document. The same holds for a comparison with an
   instance-identifier, and for both types inside a union. The name of an import is no
   prefix.
 - **The text of an identityref** (§9.10.3) — it has the prefix that the module of the
@@ -274,6 +274,8 @@ Within the supported subset, validation applies the following RFC 7950 rules.
   compared with this text: a leaf of type `string` with the text `ianaift:lag` is equal to that
   identity, and so is `concat('ianaift:', ../name)` if the name is `lag`. A literal
   need not have a prefix for an identity of the own module, but such a string does.
+  `string()` with only a literal in it is a literal, too. The text node of the leaf, as in
+  `../if:type/node()`, is no identity: it is compared by its characters with a literal as well.
   The native backend gives the same results. If the expression does not import the module of
   the identity, the name of the module is in place of the prefix.
 - **The text of an instance-identifier** — the RFC does not say what it is in an expression. A
@@ -342,8 +344,10 @@ The canonical text does not always tell the member type. With a string of the pa
 is the string when it is read again. libyang does the same. In XML, neither do `true` and
 `7`, which can be a boolean, a number, or a string. Only an identity or an
 instance-identifier can have another form with the same meaning: with or without the
-module name, with another prefix, or as it was written. If the usual one would be read
-as another member type, the output has the first of these that is not.
+module name, also for each key of a path, with another prefix in XML, such as `m1` to `m9`
+for `m`, or as it was written. If the usual one would be read as another member type, or
+would change the order of an `ordered-by system` list or leaf-list, the output has the first
+of these that does not.
 
 The canonical order of an `ordered-by system` list uses the first member type that
 accepts the text, whether or not the tree has the node, like libyang.
@@ -394,12 +398,9 @@ several modules. It does **not** yet handle:
   `/m:l[m:k=current()/../m:next]` looks at each entry of the list. If each entry has such
   a condition, the time of `Validate` and `ApplyDefaults` grows with the square of the
   number of entries. References by `leafref` and `instance-identifier` do have an index.
-- The prefixes of a submodule. A prefix in an expression is looked up among the
-  imports of the main module and then of all its submodules. The prefix that a
-  submodule declares in `belongs-to` is not known, so an expression that depends on
-  it is skipped, also if it reads the text of an identityref. If a submodule and its main module use one prefix for two different
-  modules, an expression in the submodule gets the module of the main one, which can
-  give a **wrong result**.
+- The prefixes of a submodule in a `default` value of an identityref. They are looked up in
+  the main module, so a prefix that both use for two different modules can give the identity
+  of the wrong one. An expression has the prefixes of the submodule.
 
 In addition, leaf values are currently held as raw JSON tokens with XML conversion
 layered on top; the planned neutral value-representation refactor will change the

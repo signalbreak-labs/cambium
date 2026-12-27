@@ -270,7 +270,7 @@ func (ev *evaluator) identityOf(name xval) (cambium.Identity, bool, error) {
 		return cambium.Identity{}, false, errUnknown
 	}
 	prefix, local, ok := cutQualifier(name.s)
-	mod, known := ev.module.ResolvePrefix(prefix)
+	mod, known := ev.prefixes.ResolvePrefix(prefix)
 	if !ok || !known {
 		return cambium.Identity{}, false, fmt.Errorf("unknown prefix in identity %q", name.s)
 	}

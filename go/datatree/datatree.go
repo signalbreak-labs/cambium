@@ -108,6 +108,10 @@ type valueDetails struct {
 	// form can also be valid for a member that comes earlier.
 	member *leafType
 
+	// textOnly tells that a leafref to a union needs a leaf with the same text, whatever the
+	// member type there is (see withTextOnly).
+	textOnly bool
+
 	identity cambium.Identity // that the value names, or the zero Identity
 	path     *instancePath    // of an instance-identifier, or nil
 

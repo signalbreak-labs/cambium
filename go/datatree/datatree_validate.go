@@ -289,7 +289,7 @@ func conditionsHold(view *dataView, parent *xnode, sn cambium.SchemaNodeRef) (ex
 		if contextNode == nil {
 			return missing, nil
 		}
-		ev := constraintEvaluator(view, contextNode, w.holder, w.SourceModule(), w.excluded)
+		ev := constraintEvaluator(view, contextNode, w.holder, w.PrefixScope(), w.excluded)
 		if w.depth == 0 {
 			ev.dummy = dummy
 		}

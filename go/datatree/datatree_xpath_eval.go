@@ -190,6 +190,11 @@ type dataView struct {
 
 	spelt []spelling // the values that spell looks at
 
+	// To read the values again that spell writes: their forms, and the leaves that have them,
+	// by the values in the tree. That one stays as it is.
+	forms  map[*leafValue]*form
+	leaves map[*leafValue]*xnode
+
 	// The state of settle.
 	filling  bool        // the tree has all defaults, also those that may not be in use
 	open     []*xnode    // the leaves with a value that is a question
@@ -202,21 +207,26 @@ type dataView struct {
 // view returns the view of a tree in which everything is settled. filling tells that
 // ApplyDefaults has added all defaults, and still has to decide which ones are in use.
 func (t *Tree) view(filling bool) (*dataView, error) {
-	v := &dataView{root: &xnode{}, schema: t.schema, paths: make(map[writtenPath]*operandText), names: make(map[writtenIdentity]string), sets: make(map[setStart]*nodeSet), filling: filling}
-	v.root.kids = v.build(t.schema.level(cambium.SchemaNodeRef{}), t.roots, v.root)
-	v.root.setOrder(orderGap)
-	if err := v.settle(); err != nil {
+	v := newDataView(t.schema)
+	v.filling = filling
+	if err := v.fill(t.roots); err != nil {
 		return nil, err
 	}
-	for _, s := range v.spelt {
-		if s.leaf.absent {
-			continue
-		}
-		if err := v.spell(s.leaf, s.stored); err != nil {
-			return nil, err
-		}
+	if err := v.spell(t.roots); err != nil {
+		return nil, err
 	}
 	return v, nil
+}
+
+func newDataView(schema *schemaSet) *dataView {
+	return &dataView{root: &xnode{}, schema: schema, paths: make(map[writtenPath]*operandText), names: make(map[writtenIdentity]string), sets: make(map[setStart]*nodeSet)}
+}
+
+// fill adds the nodes of a tree to an empty view, and settles everything.
+func (v *dataView) fill(roots []*node) error {
+	v.root.kids = v.build(v.schema.level(cambium.SchemaNodeRef{}), roots, v.root)
+	v.root.setOrder(orderGap)
+	return v.settle()
 }
 
 // build returns the children of parent for a level, parallel to the schema, so
@@ -236,11 +246,13 @@ func (v *dataView) build(level *schemaLevel, data []*node, parent *xnode) []*xno
 		switch {
 		case sn.IsLeaf(), sn.IsLeafList():
 			first := len(out)
-			if sn.IsLeaf() {
+			if sn.IsLeaf() && !v.isDropped(dn.value) {
 				out = append(out, v.newLeaf(sn, &dn.value, parent, i))
 			}
 			for j := range dn.values {
-				out = append(out, v.newLeaf(sn, &dn.values[j], parent, i))
+				if !v.isDropped(dn.values[j]) {
+					out = append(out, v.newLeaf(sn, &dn.values[j], parent, i))
+				}
 			}
 			if v.filling && dn.added {
 				v.addDefaults(sn, dn, out[first:])
@@ -264,8 +276,15 @@ func (v *dataView) build(level *schemaLevel, data []*node, parent *xnode) []*xno
 	return out
 }
 
+// isDropped reports whether a value is a default that ApplyDefaults will drop (see
+// closeDefault).
+func (v *dataView) isDropped(value leafValue) bool { return v.forms != nil && value.token == nil }
+
 func (v *dataView) newLeaf(sn cambium.SchemaNodeRef, value *leafValue, parent *xnode, at int) *xnode {
 	n := &xnode{name: sn.Name(), ns: sn.Namespace(), leaf: true, schema: sn, hasSchema: true, parent: parent, at: at}
+	if v.forms != nil {
+		value = v.again(n, value)
+	}
 	n.setValue(*value)
 	about := value.details()
 	if about.readings != nil {
@@ -480,7 +499,7 @@ func parseXPathNumber(s string) float64 {
 
 type evaluator struct {
 	*dataView
-	module     cambium.Module
+	prefixes   cambium.PrefixScope
 	unprefixed cambium.Module // module of a name without a prefix
 	excluded   map[cambium.SchemaNodeRef]bool
 	configOnly bool // the expression does not see state data (RFC 7950 §6.4.1)
@@ -498,7 +517,7 @@ func (ev *evaluator) resolveName(qname string) (ns, local string, err error) {
 	if i := strings.Index(qname, ":"); i >= 0 {
 		prefix := qname[:i]
 		local = qname[i+1:]
-		mod, ok := ev.module.ResolvePrefix(prefix)
+		mod, ok := ev.prefixes.ResolvePrefix(prefix)
 		if !ok {
 			return "", "", fmt.Errorf("unknown prefix %q", prefix)
 		}
@@ -582,7 +601,7 @@ func (ev *evaluator) mayHold(n *xnode, test string) bool {
 	mod := ev.unprefixed
 	if qualified {
 		var ok bool
-		if mod, ok = ev.module.ResolvePrefix(prefix); !ok {
+		if mod, ok = ev.prefixes.ResolvePrefix(prefix); !ok {
 			return true
 		}
 	}
@@ -659,8 +678,7 @@ func (ev *evaluator) appendText(parts []textPart, n *xnode) ([]textPart, error) 
 	case n.open != nil:
 		return nil, ev.unknownUntil(&n.open.question)
 	case n.isIdentity():
-		text, err := ev.prefixedName(n)
-		return append(parts, textPart{s: text, leaf: n}), err
+		return append(parts, textPart{s: ev.prefixedName(n), leaf: n}), nil
 	case n.leaf:
 		return append(parts, textPart{s: n.value, leaf: n}), nil
 	case n.hasContent():
@@ -851,6 +869,7 @@ type operand struct {
 	leaf    *xnode // that the operand is, or nil
 	literal bool   // the text is a literal of the expression, in which a name can be resolved
 	ofNodes bool   // it is from nodes only
+	isText  bool   // it is the text node of leaf
 	isNum   bool   // not a text
 	num     float64
 	hasNum  bool // num is the number that the text means
@@ -896,13 +915,14 @@ func (s *operands) at(i int) *operand {
 		return s.ready[i]
 	}
 	n := s.value.ns[i]
-	if n.isText {
+	isText := n.isText
+	if isText {
 		n = n.parent
 	}
 	if n.open != nil {
-		return &operand{leaf: n} // see compareOpen
+		return &operand{leaf: n, isText: isText} // see compareOpen
 	}
-	if n.leaf {
+	if n.leaf && (!isText || !n.isIdentity()) {
 		return n.asOperand()
 	}
 	// The string-value of any other node depends on the evaluator.
@@ -924,8 +944,7 @@ func (s *operands) textFor(o, other *operand) (*operandText, error) {
 	kind := other.kind
 	switch {
 	case o.kind == identityName && kind == noNames && !other.literal:
-		text, err := s.ev.prefixedName(o.leaf)
-		return &operandText{text: text}, err
+		return &operandText{text: s.ev.prefixedName(o.leaf)}, nil
 	case kind == noNames || o.ofNodes || kind == identityName && !o.literal:
 		return &o.operandText, nil
 	}
@@ -988,8 +1007,8 @@ func (s *operands) compare(op string, l *operand, right *operands, r *operand) (
 func (s *operands) compareOpen(op string, l *operand, right *operands, r *operand) (bool, error) {
 	var results [2]bool // whether there is a false one, and a true one
 	start := len(s.ev.waits)
-	for _, x := range l.possible() {
-		for _, y := range r.possible() {
+	for _, x := range s.ev.possible(l) {
+		for _, y := range s.ev.possible(r) {
 			result, err := s.compare(op, x, right, y)
 			switch {
 			case errors.Is(err, errUnknown):
@@ -1018,15 +1037,23 @@ func (s *operands) compareOpen(op string, l *operand, right *operands, r *operan
 func (o *operand) isOpen() bool { return o.leaf != nil && o.leaf.open != nil }
 
 // possible returns the operands that o can still be.
-func (o *operand) possible() []*operand {
+func (ev *evaluator) possible(o *operand) []*operand {
 	if !o.isOpen() {
 		return []*operand{o}
 	}
-	var out []*operand
+	var values []*xnode
 	for value := range o.leaf.possible {
 		n := &xnode{schema: o.leaf.schema, hasSchema: true, leaf: true}
 		n.setValue(value)
-		out = append(out, n.asOperand())
+		if o.isText {
+			n = &xnode{leaf: true, isText: true, parent: n}
+		}
+		values = append(values, n)
+	}
+	nodes := ev.operands(xval{kind: kNodeset, ns: values})
+	out := make([]*operand, len(values))
+	for i := range values {
+		out[i] = nodes.at(i)
 	}
 	return out
 }
@@ -1094,10 +1121,7 @@ func (ev *evaluator) evalPath(loc *xLocation, c ectx) (xval, error) {
 		cur.ns[0] = ev.root
 	}
 	for i, step := range loc.steps {
-		// Only a child step tells whether it needs the content of anydata, and a
-		// text node has no children, so "//name" does not need to select them.
-		texts := i+1 == len(loc.steps) || loc.steps[i+1].axis != "child"
-		next, err := ev.evalStep(step, cur, texts)
+		next, err := ev.evalStep(step, cur, loc.steps[i+1:])
 		if err != nil {
 			return xval{}, err
 		}
@@ -1106,10 +1130,28 @@ func (ev *evaluator) evalPath(loc *xLocation, c ectx) (xval, error) {
 	return cur, nil
 }
 
+// leavesMatter reports whether the steps can select something from a leaf, or from a text
+// node if there are no others.
+func leavesMatter(steps []*xStep) (leaves, texts bool) {
+	if len(steps) == 0 {
+		return true, true
+	}
+	switch step := steps[0]; {
+	case step.axis != "child":
+		return true, true
+	case step.test != "node()":
+		return false, false // the usual case, as in "//name"
+	}
+	_, texts = leavesMatter(steps[1:])
+	return texts, false
+}
+
 // evalStep returns the nodes that a step selects from the nodes in cur, in
-// document order. cur has no node twice. texts tells whether text nodes matter
-// to the caller.
-func (ev *evaluator) evalStep(step *xStep, cur xval, texts bool) (xval, error) {
+// document order. cur has no node twice. rest has the steps that follow: a leaf that is
+// nothing to them is left out, as it may not be known whether the tree has it.
+func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error) {
+	leaves, texts := leavesMatter(rest)
+	texts = texts || len(step.preds) > 0 // they have a position too
 	out := xval{kind: kNodeset, more: cur.more}
 	if cur.more != 0 && step.axis == "parent" {
 		out.more = ev.root.place() // it is not known which nodes these are
@@ -1119,16 +1161,25 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, texts bool) (xval, error) {
 	if len(cur.ns) > 1 && (step.axis == "parent" || step.axis == "descendant-or-self") {
 		seen = make(map[*xnode]bool)
 	}
-	more := int64(0) // like out.more, for one node in cur
+	// For one node in cur: more is like out.more, and all is the same with the leaves too
+	// that are nothing to the rest, as those have a position.
+	var more, all int64
+	mayBe := func(n *xnode, q *question) {
+		ev.wait(q)
+		if leaves {
+			more = earlier(more, n.place())
+		}
+		all = earlier(all, n.place())
+	}
 	add := func(n *xnode) error {
 		if n == nil {
 			return nil
 		}
 		ok, err := ev.matchTest(n, step.test)
 		switch {
+		case ok && n.leaf && !leaves && len(step.preds) == 0:
 		case ok && n.inUse != nil:
-			ev.wait(&n.inUse.question)
-			more = earlier(more, n.place())
+			mayBe(n, &n.inUse.question)
 		case ok:
 			cand = append(cand, n)
 		}
@@ -1144,12 +1195,11 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, texts bool) (xval, error) {
 		if waits == nil {
 			return add(n.ownText())
 		}
-		ev.wait(waits)
-		more = earlier(more, n.place())
+		mayBe(n, waits)
 		return nil
 	}
 	for _, ctxn := range cur.ns {
-		cand, more = cand[:0], 0
+		cand, more, all = cand[:0], 0, 0
 		switch step.axis {
 		case "self":
 			if err := add(ctxn); err != nil {
@@ -1168,7 +1218,7 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, texts bool) (xval, error) {
 					return xval{}, err
 				}
 			}
-			if step.test == "node()" {
+			if step.test == "node()" && texts {
 				if err := addText(ctxn); err != nil {
 					return xval{}, err
 				}
@@ -1204,13 +1254,13 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, texts bool) (xval, error) {
 			return xval{}, fmt.Errorf("unsupported axis %q", step.axis)
 		}
 		// A position counts the nodes of one context node (XPath 1.0 §2.4).
-		kept, more, err := ev.applyPredicates(cand, more, step.preds)
+		kept, more, err := ev.applyPredicates(cand, more, earlier(more, all), step.preds, leaves)
 		if err != nil {
 			return xval{}, err
 		}
 		out.more = earlier(out.more, more)
 		for _, n := range kept {
-			if seen[n] {
+			if seen[n] || n.leaf && !leaves {
 				continue
 			}
 			if seen != nil {
@@ -1227,23 +1277,28 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, texts bool) (xval, error) {
 
 // applyPredicates returns the nodes for which the predicates hold. more is the place of
 // the first other node that there can be: one that is not known, or one for which it is
-// not known whether a predicate holds. It leaves the positions before it as they are.
-func (ev *evaluator) applyPredicates(nodes []*xnode, more int64, preds []xExpr) ([]*xnode, int64, error) {
+// not known whether a predicate holds. It leaves the positions before it as they are. If
+// leaves are nothing to the caller, more is without them, but they still have a position,
+// for which all is the first place.
+func (ev *evaluator) applyPredicates(nodes []*xnode, more, all int64, preds []xExpr, leaves bool) ([]*xnode, int64, error) {
 	for _, pred := range preds {
 		var kept []*xnode
-		unknown := more
+		unknown, first := more, all
 		for i, n := range nodes {
 			c := ectx{node: n, pos: i + 1, size: len(nodes)}
-			if more != 0 {
+			if first != 0 {
 				c.size = 0
-				if more < n.place() {
+				if first < n.place() {
 					c.pos = 0
 				}
 			}
 			keep, err := ev.holds(pred, c)
 			switch {
 			case errors.Is(err, errUnknown):
-				unknown = earlier(unknown, n.place())
+				all = earlier(all, n.place())
+				if leaves || !n.leaf {
+					unknown = earlier(unknown, n.place())
+				}
 			case err != nil:
 				return nil, 0, err
 			case keep:
@@ -1251,7 +1306,7 @@ func (ev *evaluator) applyPredicates(nodes []*xnode, more int64, preds []xExpr) 
 			}
 		}
 		if _, position := pred.(*xNumber); position && len(kept) > 0 {
-			unknown = 0 // no other node has this position
+			unknown, all = 0, 0 // no other node has this position
 		}
 		nodes, more = kept, unknown
 	}

@@ -96,11 +96,12 @@ func (v *dataView) candidates(parent *xnode, step iidNode) []*xnode {
 		}
 		v.sets[key] = set
 	}
-	texts := make([][]string, len(set.places))
+	texts := make([]*textSet, len(set.places))
 	for i, place := range set.places {
 		for _, pred := range step.preds {
 			if pred.leafName() == place.name {
-				texts[i] = appendTexts(nil, slices.Values(pred.value.allReadings()))
+				texts[i] = &textSet{}
+				texts[i].add(slices.Values(pred.value.allReadings()))
 			}
 		}
 	}
@@ -131,14 +132,16 @@ func (v *dataView) selects(preds []iidValuePred, n *xnode) (existence, error) {
 // means what it would mean in l. If no member type accepts it there, it is no key.
 func (v *dataView) hasKeyValue(l *xnode, value leafValue) (existence, error) {
 	readings := value.allReadings()
-	if l.open != nil && l.canBeAll(readings) {
-		return exists, nil // whatever the tree decides, it does so for both
-	}
 	open := value.details().readings != nil
 	if open {
+		start := len(v.waits)
 		var err error
 		if readings, err = v.read(l, readings); err != nil {
 			return missing, err
+		}
+		if l.open != nil && sameReadings(l.open.readings, readings) {
+			v.waits = v.waits[:start]
+			return exists, nil // whatever the tree decides, it does so for both
 		}
 	}
 	return forAll(readings, func(r leafValue) (existence, error) {
@@ -155,14 +158,10 @@ func (v leafValue) isAccepted() bool {
 	return about.member != nil || about.path != nil
 }
 
-// canBeAll reports whether the tree has to select one of the readings for the open leaf l
-// too, and one of them is valid in any case.
-func (n *xnode) canBeAll(readings []leafValue) bool {
-	all := n.details().readings
-	if len(readings) > len(all) || !readings[len(readings)-1].isAccepted() {
-		return false
-	}
-	return slices.EqualFunc(all[len(all)-len(readings):], readings, func(a, b leafValue) bool {
+// sameReadings reports whether the tree has to select the same one of the readings a and b
+// for one leaf, and one of them is valid in any case.
+func sameReadings(a, b []leafValue) bool {
+	return b[len(b)-1].isAccepted() && slices.EqualFunc(a, b, func(a, b leafValue) bool {
 		return a.details().path == nil && a.details().member == b.details().member && a.text() == b.text()
 	})
 }

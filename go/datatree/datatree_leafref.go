@@ -254,24 +254,16 @@ func (v *dataView) refersTo(n *xnode, ref *leafRef, value leafValue, target int)
 	if len(targets.nodes) <= fewNodes {
 		return v.anyOf(targets.nodes, check)
 	}
-	texts := make([][]string, len(ref.places))
+	texts := make([]*textSet, len(ref.places))
 	for i, leaves := range allowed {
-		if len(leaves.nodes) > fewNodes {
-			continue // to look each of them up is too much work
-		}
-		texts[i] = []string{}
-		for _, l := range leaves.nodes {
-			if !l.absent {
-				texts[i] = appendTexts(texts[i], l.possible)
-			}
-		}
+		texts[i] = leaves.leafTexts()
 	}
-	texts[len(allowed)] = []string{value.text()}
+	texts[len(allowed)] = value.textSet()
 	about := func() string {
 		key := fmt.Sprintf("%d %s", target, value.answerKey())
 		for i, leaves := range allowed {
-			if len(texts[i]) == 1 && !slices.ContainsFunc(leaves.nodes, (*xnode).needsMoreThanText) {
-				key += "\x00=" + texts[i][0]
+			if len(texts[i].texts) == 1 && !slices.ContainsFunc(leaves.nodes, (*xnode).needsMoreThanText) {
+				key += "\x00=" + texts[i].texts[0]
 			} else {
 				key += fmt.Sprintf("\x00%p", leaves)
 			}
@@ -299,7 +291,7 @@ func (v *dataView) hasSameText(leaves *nodeSet, l *xnode) (existence, error) {
 		if len(leaves.nodes) <= fewNodes {
 			return v.anyOf(leaves.nodes, check)
 		}
-		return v.anyWith(leaves, [][]string{{value.text()}}, value.answerKey, check)
+		return v.anyWith(leaves, []*textSet{value.textSet()}, value.answerKey, check)
 	})
 }
 
