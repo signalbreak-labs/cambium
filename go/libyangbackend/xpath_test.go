@@ -936,6 +936,483 @@ func TestValidateAnydataText(t *testing.T) {
 	}
 }
 
+// The content of anydata is data of its own (RFC 7950 section 7.10), so an absolute path in
+// it starts there, also that of an instance-identifier that an outer expression follows.
+func TestDerefInAnydata(t *testing.T) {
+	const doc = `{"m:z":"out","m:ref":"out","m:ptr":"/m:z","m:u":"/m:z","m:a":{"m:z":"in","m:ref":"in","m:ptr":"/m:z","m:u":"/m:z","m:a":{"m:z":"deep","m:ref":"deep","m:ptr":"/m:z","m:u":"/m:z"}}}`
+	const module = `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf z {type string;} leaf ref {type leafref {path "/m:z";}} leaf ptr {type instance-identifier;}
+ leaf u {type union {type uint8; type instance-identifier;}} anydata a;
+ leaf gate {type string; must "%s";}
+}`
+	ctx := constraintContext(t, "m", fmt.Sprintf(module, "true()"))
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	for _, leaf := range []string{"ref", "ptr", "u"} {
+		for in, want := range map[string]string{"": "/m:z", "/m:a": "/m:a/z", "/m:a/a": "/m:a/a/z"} {
+			expr := "deref(" + in + "/m:" + leaf + ")"
+			set, err := tree.Select(expr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, node := range set.Iter() {
+				path, err := node.Path()
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, path)
+			}
+			if len(got) != 1 || got[0] != want {
+				t.Errorf("%s: got %v, want %s", expr, got, want)
+			}
+		}
+		for value, valid := range map[string]bool{"in": true, "out": false} {
+			ctx := constraintContext(t, "m", fmt.Sprintf(module, "deref(/m:a/m:"+leaf+") = '"+value+"' and /m:z = 'out'"))
+			tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(strings.TrimSuffix(doc, "}")+`,"m:gate":"go"}`))
+			if (err == nil) != valid {
+				t.Errorf("%s = %s: got %v, want valid %v", leaf, value, err, valid)
+			}
+			if err == nil {
+				tree.Close()
+			}
+		}
+	}
+}
+
+// Validation does not settle the values inside anydata, so the key of an entry there can
+// still have the type of a leafref that has no target in the content.
+func TestDerefKeyInAnydata(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf z {type enumeration {enum alpha;}} leaf n {type uint8;}
+ list row {key k; leaf k {type union {type leafref {path "/m:z";} type leafref {path "/m:n";} type string;}} leaf v {type string;}}
+ leaf p {type instance-identifier;} anydata a;
+}`)
+	for _, tc := range []struct{ outer, inner, want string }{
+		{`"m:z":"alpha",`, ``, "/m:a/row[k='alpha']/v"},
+		{``, `"m:z":"alpha",`, "/m:a/row[k='alpha']/v"},
+		{`"m:z":"alpha",`, `"m:z":"alpha",`, "/m:a/row[k='alpha']/v"},
+		{``, ``, "/m:a/row[k='alpha']/v"},
+	} {
+		doc := `{` + tc.outer + `"m:row":[{"k":"alpha","v":"out"}],"m:a":{` + tc.inner + `"m:row":[{"k":"beta","v":"no"},{"k":"alpha","v":"in"}],"m:p":"/m:row[k='alpha']/v"}}`
+		tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		set, err := tree.Select("deref(/m:a/m:p)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, node := range set.Iter() {
+			path, err := node.Path()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, path)
+		}
+		if len(got) != 1 || got[0] != tc.want {
+			t.Errorf("%s: got %v, want %s", doc, got, tc.want)
+		}
+		tree.Close()
+	}
+}
+
+// The text of a key inside anydata can be another one as soon as its type is known, and a
+// key can have no type at all there, as nothing checks its leafref.
+func TestDerefKeyWithOtherTextInAnydata(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf n {type string;} leaf u {type union {type leafref {path "/m:n";} type uint8;}}
+ list row {key "k j"; leaf k {type union {type leafref {path "/m:n";} type uint8;}} leaf j {type string;} leaf v {type string;}}
+ list ref {key k; leaf k {type leafref {path "/m:u";}} leaf v {type string;}}
+ leaf-list tag {type leafref {path "/m:u";}}
+ leaf p {type instance-identifier;} anydata a;
+ leaf gate {type string; must "count(deref(/m:a/m:p)) = 1";}
+}`)
+	for _, tc := range []struct{ path, want string }{
+		{"/m:row[m:k='1'][m:j='x']/m:v", "/m:a/row[k='+1'][j='x']/v"},
+		{"/m:ref[m:k='1']/m:v", "/m:a/ref[k='1']/v"},
+		{"/m:tag[.='1']", "/m:a/tag[.='1']"},
+	} {
+		doc := `<u xmlns="urn:m">1</u><row xmlns="urn:m"><k>1</k><j>x</j></row><ref xmlns="urn:m"><k>1</k></ref><tag xmlns="urn:m">1</tag>` +
+			`<a xmlns="urn:m" xmlns:m="urn:m"><u>+1</u><row><k>+1</k><j>y</j><v/></row><row><k>+2</k><j>x</j><v/></row><row><k>+1</k><j>x</j><v/></row>` +
+			`<ref><k>2</k><v/></ref><ref><k>1</k><v/></ref><tag>2</tag><tag>1</tag><p>` + tc.path + `</p></a><gate xmlns="urn:m">go</gate>`
+		tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(doc))
+		if err != nil {
+			t.Errorf("%s: %v", tc.path, err)
+			continue
+		}
+		set, err := tree.Select("deref(/m:a/m:p)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, node := range set.Iter() {
+			if path, err := node.Path(); err != nil || path != tc.want {
+				t.Errorf("%s: got %s, %v, want %s", tc.path, path, err, tc.want)
+			}
+		}
+		tree.Close()
+	}
+}
+
+// Two keys inside anydata that have no type there are the same if they have the same text,
+// and not if they only begin as the same number.
+func TestDerefUnsettledKeyInAnydata(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf n {type int64;} leaf s {type string;}
+ leaf-list u {type union {type leafref {path "/m:n";} type string;} ordered-by user;}
+ list row {key k; ordered-by user; leaf k {type leafref {path "/m:u";}} leaf v {type string;}}
+ list alt {key k; ordered-by user; leaf k {type union {type leafref {path "/m:n";} type leafref {path "/m:s";}}} leaf v {type string;}}
+ leaf x {type union {type leafref {path "/m:n";} type string;}}
+ list far {key k; ordered-by user; leaf k {type union {type leafref {path "/m:x";} type int64;}} leaf v {type string;}}
+ leaf w {type union {type string {pattern "1";} type int64;}}
+ list fixed {key k; ordered-by user; leaf k {type union {type leafref {path "/m:w";} type string;}} leaf v {type string;}}
+ leaf p {type instance-identifier {require-instance false;}} anydata a;
+}`)
+	for _, tc := range []struct{ inner, path, want string }{
+		{`"m:u":["+1","01"]`, "/m:row[k='01']/v", "2"},
+		{`"m:u":["+1","01"]`, "/m:row[k='+1']/v", "1"},
+		{`"m:u":["+1","01"]`, "/m:row[k='001']/v", ""},
+		{`"m:u":["+1"]`, "/m:row[k='01']/v", "2"},
+		{`"m:n":"5"`, "/m:alt[k='01']/v", "2"},
+		{`"m:n":"5"`, "/m:alt[k='001']/v", ""},
+		{`"m:s":"+1"`, "/m:alt[k='+1']/v", "1"},
+		{`"m:s":"+1"`, "/m:alt[k='1']/v", ""},
+		{`"m:n":"5","m:x":"01"`, "/m:far[k='01']/v", "2"},
+		{`"m:x":"01"`, "/m:far[k='+1']/v", "1"},
+		{`"m:x":"01"`, "/m:far[k='001']/v", ""},
+		{`"m:w":"1"`, "/m:fixed[k='01']/v", "2"},
+		{`"m:w":"1"`, "/m:fixed[k='001']/v", ""},
+		{`"m:w":"1"`, "/m:fixed[k='1']/v", ""},
+	} {
+		const rows = `[{"k":"+1","v":"1"},{"k":"01","v":"2"}]`
+		doc := `{"m:a":{` + tc.inner + `,"m:row":` + rows + `,"m:alt":` + rows + `,"m:far":` + rows + `,"m:fixed":` + rows + `,"m:p":"` + tc.path + `"}}`
+		tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range []string{"1", "2"} {
+			set, err := tree.Select("deref(/m:a/m:p)[. = '" + v + "']")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := len(set.Iter()) == 1; got != (v == tc.want) {
+				t.Errorf("%s: entry %s found: %t, want the entry %q", doc, v, got, tc.want)
+			}
+		}
+		tree.Close()
+	}
+}
+
+// The same with texts that begin as one identity or path, but are different strings.
+func TestDerefUnsettledNameInAnydata(t *testing.T) {
+	for _, tc := range []struct{ member, k1, k2 string }{
+		{`type leafref {path "/m:n";}`, "a1:red", "a2:red"},
+		{`type instance-identifier;`, "/a1:n", "/a2:n"},
+		{`type instance-identifier;`, "/m:l[m:id='01']", "/m:l[m:id='+1']"},
+	} {
+		ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ identity base; identity red {base base;} leaf n {type identityref {base base;}} list l {key id; leaf id {type uint8;}}
+ leaf-list u {type union {`+tc.member+` type string;} ordered-by user;}
+ list row {key k; ordered-by user; leaf k {type leafref {path "/m:u";}} leaf v {type string;}}
+ leaf p {type instance-identifier {require-instance false;}} anydata a;
+}`)
+		for _, keys := range [][]string{{tc.k1, tc.k2}, {tc.k2, tc.k1}, {tc.k1}} {
+			var rows string
+			for _, k := range keys {
+				rows += `<u>` + k + `</u><row><k>` + k + `</k><v>` + k + `</v></row>`
+			}
+			doc := `<a xmlns="urn:m" xmlns:m="urn:m" xmlns:a1="urn:m" xmlns:a2="urn:m">` + rows + `<p>/m:row[m:k="` + tc.k2 + `"]/m:v</p></a>`
+			tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range keys {
+				set, err := tree.Select(`deref(/m:a/m:p)[. = "` + k + `"]`)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := len(set.Iter()) == 1; got != (k == tc.k2) {
+					t.Errorf("%s: entry %s found: %t", doc, k, got)
+				}
+			}
+			tree.Close()
+		}
+	}
+}
+
+// The same text is another name if its prefix or the default namespace is another one.
+func TestDerefKeyWithOtherPrefixInAnydata(t *testing.T) {
+	for _, tc := range []struct{ member, key, ns string }{
+		{"identityref {base m:base;}", "x:red", "xmlns:x"},
+		{"identityref {base m:base;}", "red", "xmlns"},
+		{"instance-identifier;", "/x:n", "xmlns:x"},
+		{"instance-identifier;", "/x:num[x:k='1']", "xmlns:x"},
+	} {
+		ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ identity base; identity red {base base;} leaf n {type string;} list num {key k; leaf k {type uint8;}} leaf s {type string;}
+ list row {key k; ordered-by user; leaf k {type union {type leafref {path "/m:s";} type `+tc.member+`}} leaf v {type string;}}
+ anydata a;
+}`, "o", `module o {yang-version 1.1; namespace "urn:o"; prefix o; import m {prefix m;}
+ identity red {base m:base;} leaf n {type string;} list num {key k; leaf k {type uint8;}}
+ leaf p {type instance-identifier {require-instance false;}}
+}`)
+		for _, uris := range [][3]string{{"urn:m", "urn:o", "urn:o"}, {"urn:o", "urn:m", "urn:o"}, {"urn:m", "urn:o", "urn:m"}, {"urn:m", "urn:m", "urn:o"}} {
+			const content = `<m:n>a</m:n><o:n>b</o:n><m:num><m:k>1</m:k></m:num><o:num><o:k>1</o:k></o:num>`
+			doc := `<m:a xmlns:m="urn:m" xmlns:o="urn:o">` + content
+			want := ""
+			for i, uri := range uris[:2] {
+				doc += `<m:row ` + tc.ns + `="` + uri + `"><m:k>` + tc.key + `</m:k><m:v>` + strconv.Itoa(i) + `</m:v></m:row>`
+				if uri == uris[2] {
+					want = strconv.Itoa(i)
+				}
+			}
+			doc += `<o:p ` + tc.ns + `="` + uris[2] + `">/m:row[m:k="` + tc.key + `"]/m:v</o:p></m:a>`
+			tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, v := range []string{"0", "1"} {
+				set, err := tree.Select("deref(/m:a/o:p)[. = '" + v + "']")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := len(set.Iter()) == 1; got != (v == want) {
+					t.Errorf("%s: entry %s found: %t, want the entry %q", doc, v, got, want)
+				}
+			}
+			tree.Close()
+		}
+	}
+}
+
+// The same text is another value if its type in JSON is another one, or if a leafref of the key
+// leads to another node.
+func TestDerefKeyWithOtherTypeInAnydata(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf b {type boolean;} leaf n {type int64;}
+ list flag {key k; ordered-by user; leaf k {type union {type leafref {path "/m:b";} type string;}} leaf v {type string;}}
+ list ref {key id; leaf id {type string;} leaf s {type string;}}
+ list row {key k; ordered-by user;
+  leaf k {type union {type leafref {path "/m:ref[m:id = current()/../m:o]/m:s";} type int64;}}
+  leaf o {type union {type leafref {path "/m:n";} type string;}} leaf v {type string;}}
+ leaf p {type instance-identifier {require-instance false;}} anydata a;
+}`)
+	const (
+		flags = `"m:b":true,"m:flag":[{"k":"true","v":"1"},{"k":true,"v":"2"}],`
+		text  = `"m:b":true,"m:flag":[{"k":"true","v":"1"}],`
+		other = `"m:flag":[{"k":"x","v":"1"},{"k":"true","v":"2"}],`
+		row   = `"m:ref":[{"id":"01","s":"01"}],"m:row":[{"k":"01","o":"01","v":"1"}],`
+	)
+	for _, tc := range []struct{ content, path, want string }{
+		{flags, "/m:flag[k='true']/v", "2"},
+		{text, "/m:flag[k='true']/v", ""},
+		{other, "/m:flag[k='true']/v", "2"},
+		{row, "/m:row[k='01']/v", "1"},
+		{row, "/m:row[k='1']/v", ""},
+	} {
+		doc := `{"m:a":{` + tc.content + `"m:p":"` + tc.path + `"}}`
+		tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range []string{"1", "2"} {
+			set, err := tree.Select("deref(/m:a/m:p)[. = '" + v + "']")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := len(set.Iter()) == 1; got != (v == tc.want) {
+				t.Errorf("%s: entry %s found: %t, want the entry %q", doc, v, got, tc.want)
+			}
+		}
+		tree.Close()
+	}
+}
+
+// The same with paths as keys, which are valid, but have such a string as a key themselves.
+// If it can be a name, the path does not tell how it was written, so no entry is found.
+func TestDerefPathAsKeyInAnydata(t *testing.T) {
+	for _, typ := range []string{"instance-identifier;", "instance-identifier {require-instance false;}",
+		"union {type instance-identifier {require-instance false;} type string;}"} {
+		ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ identity base; identity red {base base;} leaf n {type identityref {base base;}} leaf u {type uint8;}
+ list name {key k; ordered-by user; leaf k {type union {type leafref {path "/m:n";} type string;}}}
+ list fixed {key k; ordered-by user; leaf k {type union {type identityref {base base;} type string;}}}
+ list late {key k; ordered-by user; leaf k {type union {type string {pattern "m:red";} type identityref {base base;} type string;}}}
+ list num {key k; ordered-by user; leaf k {type union {type leafref {path "/m:u";} type string;}}}
+ list plain {key k; ordered-by user; leaf k {type identityref {base base;}}}
+ list ix {key i; ordered-by user; leaf i {type `+typ+`} leaf v {type string;}}
+ leaf p {type instance-identifier {require-instance false;}} anydata a;
+}`)
+		for _, tc := range []struct{ list, k1, k2, key, want string }{
+			{"name", "a1:red", "m:red", "a1:red", ""},
+			{"name", "a1:red", "m:red", "m:red", ""},
+			{"name", "a1:red", "m:red", "a2:red", ""},
+			{"name", "a1:red", "", "m:red", ""},
+			{"fixed", "a1:red", "x:red", "x:red", ""},
+			{"fixed", "a1:red", "", "m:red", ""},
+			{"late", "m:red", "a1:red", "a1:red", ""},
+			{"late", "m:red", "", "a1:red", ""},
+			{"num", "01", "+1", "01", "1"},
+			{"num", "01", "+1", "+1", "2"},
+			{"num", "01", "+1", "001", ""},
+			{"num", "01", "", "+1", ""},
+			{"num", "blue", "red", "red", "2"},
+			{"plain", "a1:red", "", "m:red", "1"},
+		} {
+			doc := `<a xmlns="urn:m" xmlns:m="urn:m" xmlns:a1="urn:m" xmlns:a2="urn:m">`
+			for i, k := range []string{tc.k1, tc.k2} {
+				if k != "" {
+					doc += fmt.Sprintf(`<%[1]s><k>%[2]s</k></%[1]s><ix><i>/m:%[1]s[m:k='%[2]s']</i><v>%[3]d</v></ix>`, tc.list, k, i+1)
+				}
+			}
+			doc += fmt.Sprintf(`<p>/m:ix[m:i="/m:%s[m:k='%s']"]/m:v</p></a>`, tc.list, tc.key)
+			tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, v := range []string{"1", "2"} {
+				set, err := tree.Select("deref(/m:a/m:p)[. = '" + v + "']")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := len(set.Iter()) == 1; got != (v == tc.want) {
+					t.Errorf("%s %s: entry %s found: %t, want the entry %q", typ, doc, v, got, tc.want)
+				}
+			}
+			tree.Close()
+		}
+	}
+}
+
+// To know the key of an entry, the entry that this key leads to has to be found, which can be
+// the same one. No entry is found by such a path, because it has a key that could be a path.
+func TestDerefKeysInCircleInAnydata(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf n {type uint8;}
+ list row {key k; ordered-by user; leaf k {type union {type leafref {path "/m:n";} type instance-identifier; type string;}} leaf v {type string;}}
+ leaf p {type instance-identifier {require-instance false;}} anydata a;
+}`)
+	const doc = `<a xmlns="urn:m" xmlns:m="urn:m"><row><k>/m:row[m:k='1']</k><v>1</v></row><row><k>/m:row[m:k='x']</k><v>2</v></row><row><k>x</k><v>3</v></row>` +
+		`<p>/m:row[m:k="%s"]/m:v</p></a>`
+	for key, want := range map[string]string{"x": "3", "y": "", "/m:row[m:k='2']": "", "/m:row[m:k='y']": "", "/m:row[m:k='x']": ""} {
+		tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, fmt.Appendf(nil, doc, key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		set, err := tree.Select("deref(/m:a/m:p)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := len(set.Iter()); got > 1 || got == 1 && want == "" {
+			t.Errorf("%s: got %d nodes, want the entry %q", key, got, want)
+		}
+		if set, err = tree.Select("deref(/m:a/m:p)[. = '" + want + "']"); err != nil || want != "" && len(set.Iter()) != 1 {
+			t.Errorf("%s: entry %s not found, %v", key, want, err)
+		}
+		tree.Close()
+	}
+}
+
+// A key keeps its type if that is a member of a union in a union, also outside of anydata.
+func TestDerefKeyWithInnerUnion(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf source {type union {type string {pattern "1";} type int64;}}
+ typedef key {type union {type leafref {path "/m:source"; require-instance false;} type boolean;}}
+ list row {key k; ordered-by user; leaf k {type key;} leaf v {type string;}} leaf-list tag {type key; ordered-by user;}
+ leaf p {type instance-identifier {require-instance false;}} leaf q {type instance-identifier {require-instance false;}} anydata a;
+}`)
+	for _, tc := range []struct{ keys, key, want string }{
+		{"1", "+1", ""}, {"1", "1", "1"}, {"+1", "1", ""}, {"+1", "+1", "1"}, {"+1", "01", "1"}, {"1 +1", "01", "2"}, {"+1 1", "1", "2"},
+	} {
+		content := ""
+		for i, k := range strings.Fields(tc.keys) {
+			content += fmt.Sprintf(`<row xmlns="urn:m"><k>%[1]s</k><v>%[2]d</v></row><tag xmlns="urn:m">%[1]s</tag>`, k, i+1)
+		}
+		content += fmt.Sprintf(`<p xmlns="urn:m" xmlns:m="urn:m">/m:row[m:k='%[1]s']/m:v</p><q xmlns="urn:m" xmlns:m="urn:m">/m:tag[.='%[1]s']</q>`, tc.key)
+		for root, doc := range map[string]string{"": content, "/m:a": `<a xmlns="urn:m">` + content + `</a>`} {
+			tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, v := range []string{"1", "2"} {
+				for _, expr := range []string{"deref(" + root + "/m:p)[. = '" + v + "']", root + "/m:tag[" + v + "][count(. | deref(" + root + "/m:q)) = 1][deref(" + root + "/m:q)]"} {
+					set, err := tree.Select(expr)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := len(set.Iter()) == 1; got != (v == tc.want) {
+						t.Errorf("%s in %s: found %t, want the entry %q", expr, doc, got, tc.want)
+					}
+				}
+			}
+			tree.Close()
+		}
+	}
+}
+
+// A selected node in anydata can be read, even if deref() does not find its entry.
+func TestReadUnsettledKeyInAnydata(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ identity base; identity red {base base;} leaf b {type boolean;}
+ list flag {key k; ordered-by user; leaf k {type union {type leafref {path "/m:b";} type string;}} leaf v {type string;}}
+ list name {key k; ordered-by user; leaf k {type union {type identityref {base base;} type string;}}}
+ list ix {key i; ordered-by user; leaf i {type instance-identifier {require-instance false;}} leaf v {type string;}} anydata a;
+}`)
+	const doc = `{"m:a":{"m:b":true,"m:flag":[{"k":true,"v":"flag"}],"m:name":[{"k":"red"}],"m:ix":[{"i":"/m:name[k='red']","v":"ix"}]}}`
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	for _, list := range []string{"flag", "ix"} {
+		set, err := tree.Select("/m:a/m:" + list + "/m:v")
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes := set.Iter()
+		if len(nodes) != 1 {
+			t.Fatalf("%s: got %d nodes", list, len(nodes))
+		}
+		if got, _, err := nodes[0].ValueStr(); err != nil || got != list {
+			t.Errorf("%s: got %q, %v", list, got, err)
+		}
+	}
+}
+
+// The content of anyxml belongs to the data around it.
+func TestDerefInAnyxml(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf z {type string;} leaf p {type instance-identifier;} anyxml x; anydata a;
+}`)
+	const doc = `{"m:z":"out","m:x":{"m:z":"no","m:p":"/m:z"},"m:a":{"m:z":"in","m:x":{"m:z":"no","m:p":"/m:z"}}}`
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	for expr, want := range map[string]string{"deref(/m:x/m:p)": "/m:z", "deref(/m:a/m:x/m:p)": "/m:a/z"} {
+		set, err := tree.Select(expr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, node := range set.Iter() {
+			path, err := node.Path()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, path)
+		}
+		if len(got) != 1 || got[0] != want {
+			t.Errorf("%s: got %v, want %s", expr, got, want)
+		}
+	}
+}
+
 // A node-set argument can hold the document root, an annotation, a text node,
 // or anydata without content. Some of them have no schema node or no value.
 func TestConstraintOnNodeKinds(t *testing.T) {
