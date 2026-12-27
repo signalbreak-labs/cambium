@@ -5,9 +5,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from conformance_lib import (
+    ROOT, assert_yanglint_matches_pin,
     add_fixture, add_enabled, add_case, write_goldens, case_exists, run_rust_runner, run_go_runner,
     CONFORMANCE, YANGLINT,
 )
+
+# This script writes files of its own before the goldens.
+assert_yanglint_matches_pin(ROOT)
 
 FIXTURES = [
     (

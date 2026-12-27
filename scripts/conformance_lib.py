@@ -198,6 +198,7 @@ def write_goldens(name: str, wd_mode: Optional[str] = None,
         wd_mode = case.get("serialize-defaults")
     if op_type is None:
         op_type = case.get("op-type")
+    assert_yanglint_matches_pin(ROOT)
     module_dir = CONFORMANCE / case["module"]
     input_path = CONFORMANCE / case["input"]
     golden_dir = CONFORMANCE / "golden" / name
@@ -216,6 +217,8 @@ def add_fixture(name: str, theme: str, module: str, module_name: str, input: str
     if skip_existing and case_exists(name):
         print(f"Skipping existing {name}")
         return
+    # write_goldens checks this too, but the fixture is written before.
+    assert_yanglint_matches_pin(ROOT)
     fixture_dir = CONFORMANCE / "fixtures" / name
     module_dir = fixture_dir / "module"
     module_dir.mkdir(parents=True, exist_ok=True)

@@ -5,13 +5,18 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from conformance_lib import (
+    ROOT,
     CONFORMANCE,
     add_case,
     add_enabled,
     add_fixture,
+    assert_yanglint_matches_pin,
     case_exists,
     write_goldens,
 )
+
+# This script writes files of its own before the goldens.
+assert_yanglint_matches_pin(ROOT)
 
 THEME = "identity"
 
