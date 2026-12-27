@@ -3149,6 +3149,23 @@ cleanup:
     return rc;
 ]=])
 replace_once([=[
+/**
+ * @brief Execute the XPath string(object?) function. Returns LYXP_SET_STRING
+]=] [=[
+/* The string is the text of data, in which a name has the prefix that it has in the expression. */
+static void
+cam_set_text(struct lyxp_set *set)
+{
+    if (set->format != LY_VALUE_CANON) {
+        set->prefix_data = (set->format == LY_VALUE_SCHEMA_RESOLVED) ? set->prefix_data : NULL;
+        set->format = LY_VALUE_CANON;
+    }
+}
+
+/**
+ * @brief Execute the XPath string(object?) function. Returns LYXP_SET_STRING
+]=])
+replace_once([=[
     if (arg_count) {
         rc = lyxp_set_cast(args[0], LYXP_SET_STRING);
         LY_CHECK_RET(rc);
@@ -3159,13 +3176,12 @@ replace_once([=[
     }
 ]=] [=[
     struct lyxp_set *arg = arg_count ? args[0] : set;
-    ly_bool nodes = (arg->type == LYXP_SET_NODE_SET);
+    ly_bool string = (arg->type == LYXP_SET_STRING);
 
     rc = lyxp_set_cast(arg, LYXP_SET_STRING);
     LY_CHECK_RET(rc);
-    if (nodes) {
-        arg->prefix_data = (arg->format == LY_VALUE_SCHEMA_RESOLVED) ? arg->prefix_data : NULL;
-        arg->format = LY_VALUE_CANON;
+    if (!string) {
+        cam_set_text(arg);
     }
     if (arg_count) {
         set_fill_set(set, arg);
@@ -4339,6 +4355,46 @@ set_comp_cast(struct lyxp_set *trg, const struct lyxp_set *src, enum lyxp_set_ty
 {
     LY_ERR rc;
 
+]=])
+# A name without a prefix was read as one of the module that the node belongs to. This is
+# not the module with the expression if a grouping of another module has it.
+replace_once([=[
+        /* unprefixed JSON identity */
+        assert(set->format == LY_VALUE_JSON);
+        *mod = set->cur_mod;
+    }
+
+    return LY_SUCCESS;
+]=] [=[
+        /* unprefixed JSON identity */
+        assert(set->format == LY_VALUE_JSON);
+        *mod = set->cur_mod;
+    } else if (!prefixed && (set->format == LY_VALUE_SCHEMA_RESOLVED)) {
+        own = lys_find_module(set->ctx, NULL, NULL, 0, set->format, set->prefix_data);
+        *mod = own ? own : *mod;
+    }
+
+    return LY_SUCCESS;
+]=])
+replace_once([=[
+    LY_CHECK_RET(moveto_resolve_module(qname, qname_len, set, set->cur_node ? set->cur_node->schema : NULL, mod));
+    if (!*mod) {
+]=] [=[
+    ly_bool prefixed = ly_strnchr(*qname, ':', *qname_len) != NULL;
+    const struct lys_module *own;
+
+    LY_CHECK_RET(moveto_resolve_module(qname, qname_len, set, set->cur_node ? set->cur_node->schema : NULL, mod));
+    if (!*mod) {
+]=])
+# The result of a function is text like that of a node. Only a literal in the expression
+# can name an identity without its prefix, and string() of one is the same literal.
+replace_once([=[
+        rc = xpath_func(args, arg_count, set, options);
+]=] [=[
+        rc = xpath_func(args, arg_count, set, options);
+        if (!rc && (set->type == LYXP_SET_STRING) && (xpath_func != &xpath_string)) {
+            cam_set_text(set);
+        }
 ]=])
 # The own module has no prefix for names without one, which name() printed as "(null)".
 replace_once("ly_get_prefix(mod, set->format, set->prefix_data), name);" "cam_module_prefix(set, mod), name);")
