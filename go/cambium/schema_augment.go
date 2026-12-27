@@ -413,12 +413,12 @@ func (w WhenConstraint) withExcludedSubtrees(roots []*schemaNodeData) WhenConstr
 }
 
 func (m MustConstraint) withSourceModule(source *moduleData) MustConstraint {
-	m.sourceModule = source
+	m.scope = source.prefixScope(m.stmt)
 	return m
 }
 
 func (w WhenConstraint) withSourceModule(source *moduleData) WhenConstraint {
-	w.sourceModule = source
+	w.scope = source.prefixScope(w.stmt)
 	return w
 }
 

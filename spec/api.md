@@ -878,6 +878,14 @@ Backend/data-tier fixtures where both sides have a comparable backend.
     `ErrorMessage()`, `ErrorAppTag()`, `Description()`, and `Reference()`.
   - `WhenConstraint` exposes `Expression() string`, plus optional
     `Description()` and `Reference()`.
+  - `MustConstraint.PrefixScope()` and `WhenConstraint.PrefixScope()` return the
+    prefixes that the expression can use: those of the module or submodule in
+    which it is written, also for a grouping of another module, a refine, an
+    augment, or a deviation. `PrefixScope.Module()` returns the module,
+    `ResolvePrefix(prefix)` the module bound to a prefix, and `PrefixOf(module)`
+    the prefix bound to a module. The last two have a success flag. An empty
+    prefix and the name of the module itself resolve to the module. Two scopes
+    are equal if they are of one module or submodule.
   - `SchemaNodeRef.Musts()` returns the compiled must restrictions in declaration
     order. `must` metadata children (`error-message`, `error-app-tag`,
     `description`, `reference`) cannot be duplicated on one `must`, including

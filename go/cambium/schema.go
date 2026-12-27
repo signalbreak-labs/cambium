@@ -939,7 +939,8 @@ func (f Feature) Status() Status {
 // MustConstraint is a parsed must expression plus optional metadata.
 type MustConstraint struct {
 	cond, errorMessage, errorAppTag, description, reference string
-	sourceModule                                            *moduleData
+	stmt                                                    *yangparse.Statement
+	scope                                                   PrefixScope
 }
 
 // Expression returns the must XPath expression.
@@ -958,18 +959,17 @@ func (m MustConstraint) Description() (string, bool) { return optional(m.descrip
 func (m MustConstraint) Reference() (string, bool) { return optional(m.reference) }
 
 // SourceModule returns the module the expression's prefixes resolve against.
-func (m MustConstraint) SourceModule() Module {
-	if m.sourceModule == nil {
-		return Module{}
-	}
-	return Module{mod: m.sourceModule}
-}
+func (m MustConstraint) SourceModule() Module { return m.scope.Module() }
+
+// PrefixScope returns the prefixes that the expression can use.
+func (m MustConstraint) PrefixScope() PrefixScope { return m.scope }
 
 // WhenConstraint is a parsed when expression plus optional metadata.
 type WhenConstraint struct {
 	cond, description, reference string
 	contextAncestorDepth         int
-	sourceModule                 *moduleData
+	stmt                         *yangparse.Statement
+	scope                        PrefixScope
 	excludedSubtrees             []*schemaNodeData
 }
 
@@ -984,12 +984,10 @@ func (w WhenConstraint) Expression() string { return w.cond }
 func (w WhenConstraint) ContextAncestorDepth() int { return w.contextAncestorDepth }
 
 // SourceModule returns the module the expression's prefixes resolve against.
-func (w WhenConstraint) SourceModule() Module {
-	if w.sourceModule == nil {
-		return Module{}
-	}
-	return Module{mod: w.sourceModule}
-}
+func (w WhenConstraint) SourceModule() Module { return w.scope.Module() }
+
+// PrefixScope returns the prefixes that the expression can use.
+func (w WhenConstraint) PrefixScope() PrefixScope { return w.scope }
 
 // ExcludedSubtreeRoots returns the subtree roots exempt from this when condition.
 func (w WhenConstraint) ExcludedSubtreeRoots() []SchemaNodeRef {
@@ -3634,14 +3632,14 @@ func (m *moduleData) applyRefImplementedPolicy() {
 			source = m
 		}
 		for _, must := range n.mustConstraints() {
-			constraintSource := must.sourceModule
+			constraintSource := must.scope.module
 			if constraintSource == nil {
 				constraintSource = source
 			}
 			constraintSource.markImplementedPrefixes(must.Expression())
 		}
 		for _, when := range n.whenConstraints() {
-			constraintSource := when.sourceModule
+			constraintSource := when.scope.module
 			if constraintSource == nil {
 				constraintSource = source
 			}
@@ -3779,6 +3777,11 @@ func (m *moduleData) resolveSourceQNameModuleFrom(qname string, from *yangparse.
 	if root == nil {
 		root = m.stmt
 	}
+	return m.resolvePrefixIn(root, pfx)
+}
+
+// resolvePrefixIn resolves a prefix in the file of the module or submodule root.
+func (m *moduleData) resolvePrefixIn(root *yangparse.Statement, pfx string) *moduleData {
 	if pfx == m.sourceRootPrefix(root) {
 		return m
 	}
@@ -4274,6 +4277,59 @@ func (m Module) ResolvePrefix(prefix string) (Module, bool) {
 		return Module{}, false
 	}
 	return Module{mod: mod}, true
+}
+
+// PrefixScope has the prefixes that an XPath expression can use: those that the module or
+// submodule declares in which the expression is written (RFC 7950 section 6.4.1). The
+// submodules of a module need not have the same ones. Two scopes are equal if they are of
+// one module or submodule.
+type PrefixScope struct {
+	module *moduleData
+	root   *yangparse.Statement // of the module or submodule
+}
+
+func (m *moduleData) prefixScope(st *yangparse.Statement) PrefixScope {
+	if m == nil {
+		return PrefixScope{}
+	}
+	root := m.sourceRootForStatement(st)
+	if root == nil {
+		root = m.stmt
+	}
+	return PrefixScope{module: m, root: root}
+}
+
+// Module returns the module of the expression, which for a submodule is the one that it
+// belongs to.
+func (s PrefixScope) Module() Module { return Module{mod: s.module} }
+
+// ResolvePrefix returns the module bound to prefix, and whether it resolved. An empty
+// prefix or the name of the module itself resolves to Module.
+func (s PrefixScope) ResolvePrefix(prefix string) (Module, bool) {
+	if s.module == nil {
+		return Module{}, false
+	}
+	if prefix == "" || prefix == s.module.name {
+		return s.Module(), true
+	}
+	mod := s.module.resolvePrefixIn(s.root, prefix)
+	return Module{mod: mod}, mod != nil
+}
+
+// PrefixOf returns the first prefix that is bound to m, and whether there is one.
+func (s PrefixScope) PrefixOf(m Module) (string, bool) {
+	if s.module == nil || m.mod == nil {
+		return "", false
+	}
+	if m.mod == s.module {
+		return s.module.sourceRootPrefix(s.root), true
+	}
+	for _, imp := range direct(s.root, "import") {
+		if prefix := childArg(imp, "prefix"); s.module.resolvePrefixIn(s.root, prefix) == m.mod {
+			return prefix, true
+		}
+	}
+	return "", false
 }
 
 // DeviatedBy returns the names of modules that deviate this module.
@@ -7027,6 +7083,7 @@ func mustFromValidated(st *yangparse.Statement) (MustConstraint, error) {
 		return MustConstraint{}, err
 	}
 	return MustConstraint{
+		stmt:         st,
 		cond:         st.Argument,
 		errorMessage: errorMessage,
 		errorAppTag:  errorAppTag,
@@ -7050,7 +7107,7 @@ func whenFromValidated(st *yangparse.Statement) (WhenConstraint, error) {
 	if err != nil {
 		return WhenConstraint{}, err
 	}
-	return WhenConstraint{cond: st.Argument, description: description, reference: reference}, nil
+	return WhenConstraint{stmt: st, cond: st.Argument, description: description, reference: reference}, nil
 }
 
 var xpathKnownAxes = map[string]struct{}{
