@@ -6133,6 +6133,35 @@ replace_once([=[
 ]=])
 file(WRITE "${schema}" "${source}")
 
+# A JSON name without a prefix belongs to the module of its parent (RFC 7951, section 4).
+# Inside anydata, such a node had no schema, although the JSON printer leaves the prefix
+# out. An expression did not find it, unlike the same node from XML.
+set(parser "${directory}/parser_json.c")
+file(SHA256 "${parser}" digest)
+if(NOT digest STREQUAL "68b62753d0abcacf7bc3f3ecb8e3f3c72798e3e6a9b456bc47999a0da034c148")
+    message(FATAL_ERROR "Review the libyang JSON anydata name workaround for this version")
+endif()
+file(READ "${parser}" source)
+replace_once([=[
+    if (!prefix_len) {
+        prefix = NULL;
+    }
+    r = lys_find_child_node(]=] [=[
+    if (!prefix_len) {
+        prefix = NULL;
+        if (!sparent && parent && (lydctx->int_opts & LYD_INTOPT_ANY)) {
+            LY_CHECK_RET(lydjson_get_node_prefix(parent, NULL, 0, &prefix, &prefix_len));
+        }
+    }
+    r = lys_find_child_node(]=])
+# Annotations of a leaf-list start with null if the first entry has none. This was an error
+# if the entries came later, and always inside anydata, where they were not found.
+replace_once("LY_LIST_FOR(parent ? lyd_child(parent) : *first_p, attr_node) {"
+             "LY_LIST_FOR(parent ? lyd_child_any(parent) : *first_p, attr_node) {")
+replace_once("if ((*status_p == LYJSON_ARRAY) && (*status_inner_p == LYJSON_NULL)) {"
+             "if ((*status_p == LYJSON_ARRAY) && (*status_inner_p == LYJSON_NULL) && (name[0] != '@')) {")
+file(WRITE "${parser}" "${source}")
+
 # LYB finds a top-level node among those of the module that is written with it.
 set(printer "${directory}/printer_lyb.c")
 file(SHA256 "${printer}" digest)

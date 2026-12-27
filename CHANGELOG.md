@@ -216,6 +216,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     `//x` finds an invalid value of a conditional node like `/x` does, so
     validation reports the value and no longer fails as unresolved.
 
+- The native backend finds the module of a JSON name without a prefix inside
+  `anydata`. It is that of the parent (RFC 7951 section 4), and JSON output leaves
+  the prefix out. After reading such output, `must`, `when` and `Select` did not find
+  the nodes, and their annotations lost the prefix. The annotations of a leaf-list
+  can also start with `null` if they come before the values.
+
 - Native validation now resolves `when` conditions after adding defaults in the
   selected modules and before checking leafrefs. Validation during parsing uses
   the same rules as `DataTree.Validate`, including for LYB. Native XPath

@@ -924,13 +924,24 @@ func TestValidateAnydataText(t *testing.T) {
  container p {leaf x {type string; when "/m:mode = 'on'";}}
  leaf y {type string; when %q;}
 }`, tc.expr))
-			tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true},
-				[]byte(`<any xmlns="urn:m"><p><x>`+tc.text+`</x></p></any><y xmlns="urn:m">y</y>`))
-			if tree != nil {
-				tree.Close()
+			doc := `<any xmlns="urn:m"><p><x>` + tc.text + `</x></p></any><y xmlns="urn:m">y</y>`
+			given, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true, ParseOnly: true}, []byte(doc))
+			if err != nil {
+				t.Fatal(err)
 			}
-			if (tc.err == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.err)) {
-				t.Errorf("want error %q, got %v", tc.err, err)
+			defer given.Close()
+			for _, format := range []b.Format{b.FormatXML, b.FormatJSONIETF, b.FormatLYB} {
+				text, err := given.Serialize(format, b.SerializeFlags{Siblings: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				tree, err := ctx.Parse(format, b.ParseMode{Strict: true}, text)
+				if tree != nil {
+					tree.Close()
+				}
+				if (tc.err == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.err)) {
+					t.Errorf("format %v: want error %q, got %v", format, tc.err, err)
+				}
 			}
 		})
 	}
@@ -2248,6 +2259,52 @@ func TestTextOfNodesBelow(t *testing.T) {
 			t.Run(node+" of "+doc, func(t *testing.T) {
 				checkSelect(t, tree, fmt.Sprintf("/m:c[string(%s) = '%s']", node, want), []string{"/m:c"})
 			})
+		}
+	}
+}
+
+// RFC 7951 section 4: a name without a prefix belongs to the module of its parent, which
+// can be anydata. Then JSON gives the same nodes as XML.
+func TestNamesInsideAnydata(t *testing.T) {
+	ctx := constraintContext(t, "o", `module o {yang-version 1.1; namespace "urn:o"; prefix o; leaf x {type uint8;}}`,
+		"m", `module m {yang-version 1.1; namespace "urn:m"; prefix m; import ietf-yang-metadata {prefix md;}
+ md:annotation note {type string;}
+ anydata any; leaf x {type uint8;} leaf-list n {type uint8;} list l {key k; leaf k {type string;}}
+ container c {anydata in; leaf x {type string;}}
+}`)
+	for _, tc := range []struct {
+		doc, json string
+		nodes     map[string]string
+	}{
+		{`{"m:any":{"x":1,"n":[2,3],"l":[{"k":"a"}],"c":{"in":{"x":4},"x":"s"}}}`, "", map[string]string{
+			"/m:any/m:x[. = 1]": "/m:any/x", "/m:any/m:n[2][. = 3]": "/m:any/n[.='3']", "/m:any/m:l[m:k = 'a']": "/m:any/l[k='a']",
+			"/m:any/m:c/m:x": "/m:any/c/x", "/m:any/m:c/m:in/m:x": "/m:any/c/in/x"}},
+		{`{"m:any":{"m:x":1,"m:c":{"m:x":"s"}}}`, `{"m:any":{"x":1,"c":{"x":"s"}}}`, map[string]string{"/m:any/m:x": "/m:any/x", "/m:any/m:c/m:x": "/m:any/c/x"}},
+		{`{"m:any":{"x":1,"@x":{"m:note":"n"},"n":[2,3],"@n":[null,{"m:note":"three"}]}}`, "", map[string]string{
+			"/m:any/m:x[@m:note = 'n']": "/m:any/x", "/m:any/m:n[@m:note = 'three']": "/m:any/n[.='3']"}},
+		{`{"m:any":{"@n":[null,{"m:note":"three"}],"n":[2,3]}}`, `{"m:any":{"n":[2,3],"@n":[null,{"m:note":"three"}]}}`, map[string]string{"/m:any/m:n[@m:note = 'three']": "/m:any/n[.='3']"}},
+		{`{"@m:n":[null,{"m:note":"three"}],"m:n":[2,3]}`, `{"m:n":[2,3],"@m:n":[null,{"m:note":"three"}]}`, map[string]string{"/m:n[@m:note = 'three']": "/m:n[.='3']"}},
+		// names and values that the module does not have stay as they are
+		{`{"m:any":{"o:x":1,"other":{"y":[1,"2"]},"x":"text","unknown:x":1}}`, "", map[string]string{"/m:any/o:x": "/m:any/o:x", "/m:any/m:x[. = 1]": ""}},
+	} {
+		tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(tc.doc))
+		if err != nil {
+			t.Fatalf("%s: %v %+v", tc.doc, err, diagnosticsOf(err))
+		}
+		t.Cleanup(tree.Close)
+		want := tc.json
+		if want == "" {
+			want = tc.doc
+		}
+		if got, err := tree.Serialize(b.FormatJSONIETF, b.SerializeFlags{Siblings: true, Shrink: true}); err != nil || !strings.Contains(string(got), want[1:len(want)-1]) {
+			t.Errorf("got %s %v, want %s", got, err, want)
+		}
+		for path, node := range tc.nodes {
+			var nodes []string
+			if node != "" {
+				nodes = []string{node}
+			}
+			t.Run(path, func(t *testing.T) { checkSelect(t, tree, path, nodes) })
 		}
 	}
 }
