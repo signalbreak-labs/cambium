@@ -1407,6 +1407,10 @@ cam_is_hidden(const struct lyd_node *node)
 /* Whether the evaluation of a type has met a node whose condition is not decided. */
 static THREAD_LOCAL ly_bool cam_met_pending;
 
+/* Whether deref() follows the path of a value now. Others look for a node that they know,
+ * by the text that its keys have now, so they do not need to know their type. */
+static THREAD_LOCAL ly_bool cam_follows_path;
+
 /* The node that has the data in which a node is validated: anydata, or one with mounted
  * data. NULL is the document. */
 static const struct lyd_node *
@@ -1686,7 +1690,9 @@ cam_deref(struct lyxp_set *set, const struct lyd_node *node, const struct lysc_t
         if (type->basetype == LY_TYPE_INST) {
             cam_met_pending = 0;
             root = cam_top_in_anydata(node);
+            cam_follows_path = 1;
             rc = ly_path_eval(value->target, root->parent ? root : set->tree, NULL, &target);
+            cam_follows_path = 0;
             LY_CHECK_RET(cam_met_pending && !(options & LYXP_IGNORE_WHEN), LY_EINCOMPLETE);
             rc = rc ? LY_SUCCESS : cam_add_target(set, target, options);
         }
@@ -2611,9 +2617,8 @@ cam_compare_unsettled(const struct lyd_value *wanted, const struct lyd_node *key
 /* Whether the keys of the wanted entry have the same values in the place of the entry. */
 static LY_ERR
 cam_compare_wanted(const struct lyd_node *wanted, const struct lyd_node *entry, const struct lyd_node *tree,
-        ly_bool *equal)
+        ly_bool inside, ly_bool *equal)
 {
-    const ly_bool inside = cam_top_in_anydata(entry)->parent ? 1 : 0;
     const struct lyd_node *key1, *key2;
     const struct lyd_value *value;
     struct lyd_value read;
@@ -2653,7 +2658,7 @@ cam_find_sibling(const struct lyd_node *siblings, const struct lyd_node *wanted,
     LY_ERR rc = LY_SUCCESS;
 
     rc = lyd_find_sibling_first(siblings, wanted, match);
-    inside = siblings && cam_top_in_anydata(siblings)->parent;
+    inside = cam_follows_path && siblings && cam_top_in_anydata(siblings)->parent;
     for (key = cam_first_key(wanted); key; key = cam_next_key(key)) {
         /* the keys in a path can change there even if the path itself cannot */
         type = ((const struct lysc_node_leaf *)key->schema)->type;
@@ -2662,9 +2667,15 @@ cam_find_sibling(const struct lyd_node *siblings, const struct lyd_node *wanted,
     if ((rc && (rc != LY_ENOTFOUND)) || !changes || !siblings) {
         return rc;
     }
-    tree = lyd_first_sibling(cam_top_in_anydata(siblings));
+    tree = siblings;
+    if (inside) {
+        tree = cam_top_in_anydata(tree);
+    } else {
+        for ( ; tree->parent; tree = tree->parent) {}
+    }
+    tree = lyd_first_sibling(tree);
     if (!rc) {
-        LY_CHECK_RET(cam_compare_wanted(wanted, *match, tree, &equal));
+        LY_CHECK_RET(cam_compare_wanted(wanted, *match, tree, inside, &equal));
         LY_CHECK_RET(equal, LY_SUCCESS);
     }
 
@@ -2679,14 +2690,14 @@ cam_find_sibling(const struct lyd_node *siblings, const struct lyd_node *wanted,
     }
     rc = LY_SUCCESS;
     for (i = 0; !equal && (i < entries.count); ++i) {
-        LY_CHECK_GOTO(rc = cam_compare_wanted(wanted, entries.dnodes[i], tree, &equal), cleanup);
+        LY_CHECK_GOTO(rc = cam_compare_wanted(wanted, entries.dnodes[i], tree, inside, &equal), cleanup);
         *match = equal ? entries.dnodes[i] : NULL;
     }
     if (!equal && inside) {
         /* the search knows only the text that the keys have now */
         LY_LIST_FOR(lyd_first_sibling(siblings), node) {
             if (node->schema == wanted->schema) {
-                LY_CHECK_GOTO(rc = cam_compare_wanted(wanted, node, tree, &equal), cleanup);
+                LY_CHECK_GOTO(rc = cam_compare_wanted(wanted, node, tree, inside, &equal), cleanup);
                 if (equal) {
                     *match = node;
                     break;

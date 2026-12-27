@@ -1354,6 +1354,35 @@ func TestDerefKeyWithInnerUnion(t *testing.T) {
 	}
 }
 
+// A selected node in anydata can be read, even if deref() does not find its entry.
+func TestReadUnsettledKeyInAnydata(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ identity base; identity red {base base;} leaf b {type boolean;}
+ list flag {key k; ordered-by user; leaf k {type union {type leafref {path "/m:b";} type string;}} leaf v {type string;}}
+ list name {key k; ordered-by user; leaf k {type union {type identityref {base base;} type string;}}}
+ list ix {key i; ordered-by user; leaf i {type instance-identifier {require-instance false;}} leaf v {type string;}} anydata a;
+}`)
+	const doc = `{"m:a":{"m:b":true,"m:flag":[{"k":true,"v":"flag"}],"m:name":[{"k":"red"}],"m:ix":[{"i":"/m:name[k='red']","v":"ix"}]}}`
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	for _, list := range []string{"flag", "ix"} {
+		set, err := tree.Select("/m:a/m:" + list + "/m:v")
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes := set.Iter()
+		if len(nodes) != 1 {
+			t.Fatalf("%s: got %d nodes", list, len(nodes))
+		}
+		if got, _, err := nodes[0].ValueStr(); err != nil || got != list {
+			t.Errorf("%s: got %q, %v", list, got, err)
+		}
+	}
+}
+
 // The content of anyxml belongs to the data around it.
 func TestDerefInAnyxml(t *testing.T) {
 	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
