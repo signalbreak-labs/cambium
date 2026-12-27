@@ -1450,6 +1450,11 @@ Backend/data-tier fixtures where both sides have a comparable backend.
   container with an annotation stays, but it selects no case (section 7.5.1), and it has no defaults if its
   case or condition does not permit them. An opaque node counts as the node that it names. With the option
   to skip state data, `add_defaults` adds no defaults of state data, and those that the tree has stay.
+  A node has no defaults if its condition or that of an ancestor is false (sections 7.6.1 and 7.7.2).
+  A given entry replaces the defaults of its leaf-list at once. Opaque nodes come after all other siblings.
+  Data of another tree (`merge`, list inserts, `Slice`, `unlink_path`) and changed values are new data for
+  validation. So a false condition of such a node is an error (section 8.3.1), and only a node that was
+  valid in this tree before is removed (section 8.2).
   The native Go backend's `DataTree.Slice(paths)` copies the union of exact
   instance subtrees and their ancestor chains, including ancestor keys, into
   an independent tree. Preserve source order, metadata and selected subtree

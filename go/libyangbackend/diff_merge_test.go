@@ -820,12 +820,20 @@ func TestMergeAgain(t *testing.T) {
 	}
 }
 
-// NewPath adds a given entry before the implicit ones until the next validation.
+// DiffApply without defaults adds a given entry beside the implicit ones.
 func givenEntry(t *testing.T, ctx *b.Context) *b.DataTree {
 	t.Helper()
-	tree := sameTextTree(t, ctx, `{"m:c":{"n":1}}`)
-	if _, err := tree.NewPath("/m:d/s[.='z']", nil, b.NewPathOpts{}); err != nil {
+	const doc = `{"m:c":{"n":1},"m:d":{"u":["q"]}}`
+	tree := sameTextTree(t, ctx, doc)
+	diff, err := tree.Diff(sameTextTree(t, ctx, `{"m:c":{"n":1},"m:d":{"u":["q"],"s":["z"]}}`), b.DiffOpts{})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if err := tree.DiffApply(diff); err != nil {
+		t.Fatal(err)
+	}
+	if got := entryTexts(t, tree, "/m:d/s"); got != "x* y* z" {
+		t.Fatalf("got entries %q", got)
 	}
 	return tree
 }
@@ -875,10 +883,10 @@ func TestMergeImplicitEntries(t *testing.T) {
 		{"in place of the first node", slice, func(t *testing.T) *b.DataTree {
 			return parseWith(t, ctx, b.ParseMode{Strict: true, ParseOnly: true}, `{"m:top":["z","x"]}`)
 		}, "z x", "", `{"m:top":["z","x"]}`},
-		{"given and implicit entries", parsed(`{}`), given, "x* y*", "x* y* z", `{"m:c":{"n":1},"m:d":{"s":["z"]}}`},
-		{"given and implicit entries into given ones", parsed(`{"m:d":{"s":["a"]}}`), given, "x* y*", "a z", `{"m:c":{"n":1},"m:d":{"s":["a","z"]}}`},
+		{"given and implicit entries", parsed(`{}`), given, "x* y*", "x* y* z", `{"m:c":{"n":1},"m:d":{"u":["q"],"s":["z"]}}`},
+		{"given and implicit entries into given ones", parsed(`{"m:d":{"s":["a"]}}`), given, "x* y*", "a z", `{"m:c":{"n":1},"m:d":{"u":["q"],"s":["a","z"]}}`},
 		{"implicit entries into given ones", parsed(`{"m:d":{"s":["a"]}}`), parsed(`{"m:c":{"n":1}}`), "x* y*", "a", `{"m:c":{"n":1},"m:d":{"s":["a"]}}`},
-		{"implicit entries into given and implicit ones", given, parsed(`{}`), "x* y*", "x* y* z", `{"m:c":{"n":1},"m:d":{"s":["z"]}}`},
+		{"implicit entries into given and implicit ones", given, parsed(`{}`), "x* y*", "x* y* z", `{"m:c":{"n":1},"m:d":{"u":["q"],"s":["z"]}}`},
 		{"one implicit entry", parsed(`{}`), slice, "x* y*", "x* y*", `{}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
