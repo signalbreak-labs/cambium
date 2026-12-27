@@ -532,6 +532,403 @@ func TestValidatePositionWhen(t *testing.T) {
 	}
 }
 
+// Expected strings follow the rules of XPath 1.0 for numbers and strings.
+func TestXPathValues(t *testing.T) {
+	for _, tc := range []struct{ expr, want string }{
+		{"string(0.25)", "0.25"},
+		{"string(-0.05)", "-0.05"},
+		{"string(1.5)", "1.5"},
+		{"string(0.1 + 0.2)", "0.30000000000000004"},
+		{"0.1 + 0.2 = 0.3", "false"},
+		{"9007199254740993 = 9007199254740992", "true"},
+		{"string(1 div 3)", "0.3333333333333333"},
+		{"string(1 div 16777216)", "0.00000005960464477539063"},
+		{"string(1 div 1024)", "0.0009765625"},
+		{"string(100000000000000000000)", "100000000000000000000"},
+		{"string(-3)", "-3"},
+		{"string(-0)", "0"},
+		{"string(-1 div 0)", "-Infinity"},
+		{"number(' 5 ')", "5"},
+		{"number('-.5')", "-0.5"},
+		{"number('5.')", "5"},
+		{"number('')", "NaN"},
+		{"number('.')", "NaN"},
+		{"number('- 5')", "NaN"},
+		{"number('+5')", "NaN"},
+		{"number('1e3')", "NaN"},
+		{"number('0x10')", "NaN"},
+		{"number('inf')", "NaN"},
+		{"floor(1.5)", "1"},
+		{"floor(-1.5)", "-2"},
+		{"floor('x')", "NaN"},
+		{"floor(1 div 0)", "Infinity"},
+		{"floor(100000000000000000000)", "100000000000000000000"},
+		{"ceiling(1.2)", "2"},
+		{"ceiling(-1.5)", "-1"},
+		{"ceiling('x')", "NaN"},
+		{"round(2.5)", "3"},
+		{"round(-2.5)", "-2"},
+		{"round(-2.6)", "-3"},
+		{"round(0.49999999999999994)", "0"},
+		{"round(-0.50000000000000001)", "0"},
+		{"1 div round(-0.2)", "-Infinity"},
+		{"round('x')", "NaN"},
+		{"sum(../m:l)", "3"},
+		{"count(../m:l[1.5])", "0"},
+		{"count(../m:l[1.00000000000000001])", "1"},
+		{"count(../m:l[2])", "1"},
+		{"count(../m:l[0 div 0])", "0"},
+		{"../m:l = true()", "true"},
+		{"../m:l = false()", "false"},
+		{"../m:none = false()", "true"},
+		{"false() = ../m:none", "true"},
+		{"../m:none != true()", "true"},
+		{"../m:none = true()", "false"},
+		{"../m:none < true()", "true"},
+		{"../m:l > false()", "true"},
+		{"count(../m:n[m:k = 9007199254740993])", "2"},
+		{"count(../m:n[9007199254740993 = m:k])", "2"},
+		{"count(../m:n[m:k = 3])", "1"},
+		{"count(../m:n[m:k = '9007199254740993'])", "1"},
+		{"substring('12345', 2, 3)", "234"},
+		{"substring('12345', 2)", "2345"},
+		{"substring('12345', 1.5, 2.6)", "234"},
+		{"substring('12345', 0, 3)", "12"},
+		{"substring('12345', 0 div 0, 3)", ""},
+		{"substring('12345', 1, 0 div 0)", ""},
+		{"substring('12345', -42, 1 div 0)", "12345"},
+		{"substring('12345', -1 div 0, 1 div 0)", ""},
+		{"substring('12345', -4294967295)", "12345"},
+		{"substring('12345', 1, 4294967297)", "12345"},
+		{"string-length('žluť')", "4"},
+		{"substring('žluť', 2, 3)", "luť"},
+		{"translate('žluť', 'žť', 'zt')", "zlut"},
+		{"translate('zlut', 'zt', 'žť')", "žluť"},
+		{"translate('bar', 'abc', 'AB')", "BAr"},
+		{"translate('--aaa--', 'abc-', 'ABC')", "AAA"},
+		{"translate('aaa', 'aa', 'xy')", "xxx"},
+		{"normalize-space(' a\t b\n')", "a b"},
+		{"normalize-space('a\nb')", "a b"},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {
+  leaf-list l {type string;} list n {key k; leaf k {type uint64;}} leaf none {type boolean;}
+  leaf z {type string; must %q;}
+ }
+}`, "concat("+tc.expr+", '') = '"+tc.want+"'"))
+			tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(
+				`<p xmlns="urn:m"><l>1</l><l>2</l><n><k>3</k></n><n><k>9007199254740992</k></n><n><k>9007199254740993</k></n><z>z</z></p>`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tree.Close()
+		})
+	}
+}
+
+// The text of a container includes defaults that a condition can still remove.
+func TestValidatePendingText(t *testing.T) {
+	for _, expr := range []string{
+		"contains(/m:p, '2')",
+		"contains(string(/m:p), '2')",
+		"translate(/m:p, ' \n', '') = '2'",
+		"string-length(normalize-space(/m:p)) > 0",
+		"sum(/m:p) = 2",
+		"substring('abc', /m:p) = 'bc'",
+		"substring('abc', 1, /m:p) = 'ab'",
+	} {
+		t.Run(expr, func(t *testing.T) {
+			ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf mode {type string;}
+ container p {leaf x {type string; default 2; when "/m:mode = 'on'";}}
+ container q {leaf y {type string; default "v"; when %q;}}
+}`, expr))
+			for mode, want := range map[string][]string{"on": {"/m:q/y"}, "off": nil} {
+				tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(fmt.Sprintf(`{"m:mode":%q}`, mode)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkSelect(t, tree, "/m:q/m:y", want)
+				tree.Close()
+			}
+		})
+	}
+}
+
+// A comparison needs one pair of nodes. It does not wait for the text of others
+// if there is such a pair, or if there cannot be one.
+func TestValidatePendingComparison(t *testing.T) {
+	for _, expr := range []string{
+		"not(/m:p = /m:missing)",
+		"not(/m:missing = /m:p)",
+		"not(/m:p != /m:missing)",
+		"not(/m:p < /m:missing)",
+		"(/m:p | /m:fixed) = 'yes'",
+		"'yes' = (/m:p | /m:fixed)",
+		"(/m:p | /m:fixed) != 'no'",
+		"(/m:p | /m:fixed) = /m:fixed",
+		"/m:fixed = (/m:p | /m:fixed)",
+		"(/m:p | /m:number) > 1",
+		// Nothing compares to NaN.
+		"not(/m:p = number(/m:missing))",
+		"number(/m:missing) != /m:p",
+		"not(/m:p > number(/m:missing))",
+		"not('text' < /m:p)",
+		"not(/m:p > /m:fixed)",
+		"not(/m:fixed < /m:p)",
+		"not((/m:p | /m:fixed) >= /m:fixed)",
+	} {
+		t.Run(expr, func(t *testing.T) {
+			ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {leaf x {type string; when "/m:q/m:y = 'yes'";}}
+ container q {leaf y {type string; when %q;}}
+ leaf missing {type string;}
+ leaf fixed {type string;}
+ leaf number {type uint8;}
+}`, expr))
+			tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(
+				`{"m:p":{"x":"yes"},"m:q":{"y":"yes"},"m:fixed":"yes","m:number":2}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tree.Close()
+			checkSelect(t, tree, "/m:p/m:x | /m:q/m:y", []string{"/m:p/x", "/m:q/y"})
+		})
+	}
+}
+
+// A comparison with a pending node waits only if the other values, which have
+// their final types by then, do not decide it.
+func TestCompareWithPendingText(t *testing.T) {
+	for _, tc := range []struct {
+		expr  string
+		waits bool
+	}{
+		{"not(/m:p > /m:fixed)", true},
+		{"not(/m:fixed < /m:p)", true},
+		{"not(/m:p > /m:c)", true},
+		{"not(/m:p > string(/m:fixed))", true},
+		{"not(/m:p > concat(/m:fixed, ''))", true},
+		{"not(normalize-space(/m:fixed) < /m:p)", true},
+		{"not(/m:p > number(/m:fixed))", true},
+		{"not(/m:p > number(/m:copy))", true},
+		{"/m:p != number(/m:fixed)", true},
+		{"not(/m:p > /m:fixed/text())", true},
+		{"not(/m:p > /m:text/@m:either)", true},
+		{"not(/m:p > /m:number[. = /m:fixed + 1])", true},
+		{"(/m:p | /m:text/@m:path) = '/m:missing'", true},
+		{"not(/m:p > /m:number[. = /m:fixed])", false},
+		{"not(/m:number[. = /m:fixed] < /m:p)", false},
+		{"not(/m:p > /m:number[. = 3])", false},
+		{"(/m:p | /m:fixed) = '1'", false},
+		{"(/m:p | /m:fixed) = /m:c/m:fixed", false},
+		{"not(/m:p > /m:text)", false},
+		{"not(/m:p > /m:text/@m:note)", false},
+		{"not(/m:p > /m:text/text())", false},
+		{"not(/m:p > string(/m:text))", false},
+		{"not(/m:p > concat(/m:text, /m:fixed/@m:note))", false},
+		{"not(/m:p > /m:ref)", false},
+		{"not(/m:p > string(/m:ref))", false},
+		{"not(/m:p > /m:path)", false},
+		{"not(/m:p > /m:either)", false},
+		{"not(/m:p > /m:hidden)", false},
+		{"(/m:p | /m:text) = 'abc'", false},
+		{"not(/m:p > /m:l[m:k = '7']/m:n)", false},
+		{"not(/m:p > /m:changing[m:k = '7']/m:n)", false},
+		{"not(/m:p > /m:many[m:k = '87']/m:n)", false},
+		{"not(/m:p > /m:keys[m:a = '7'][m:b = /m:fixed]/m:n)", false},
+		{"not(/m:p > /m:state/descendant::text())", false},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ import ietf-yang-metadata {prefix md;}
+ typedef either {type union {type leafref {path "/m:target";} type uint8;}}
+ md:annotation note {type string;}
+ md:annotation either {type union {type instance-identifier; type uint8; type string;}}
+ md:annotation path {type union {type instance-identifier; type string;}}
+ container p {leaf x {type string; when "/m:q/m:y = 'yes'";}}
+ container q {leaf y {type string; when %q;}}
+ leaf fixed {type either;}
+ container c {leaf fixed {type either;}}
+ leaf target {type string;}
+ leaf-list number {type uint8;}
+ leaf text {type string;}
+ leaf ref {type leafref {path "/m:text";}}
+ leaf path {type instance-identifier;}
+ leaf either {type either;}
+ container hidden {leaf text {type string;} leaf state {config false; type either;}}
+ list l {key k; leaf k {type either;} leaf n {type uint8;}}
+ list changing {key k; leaf k {type either;} leaf n {type uint8;}}
+ list many {key k; leaf k {type either;} leaf n {type uint8;}}
+ list keys {key "a b c"; leaf a {type string;} leaf b {type string;} leaf c {type string;} leaf n {type uint8;}}
+ leaf copy {type leafref {path "/m:fixed"; require-instance false;}}
+ container state {leaf s {config false; type either;}}
+ leaf missing {type string;}
+}`, tc.expr))
+			var many strings.Builder
+			for i := range 100 {
+				if i != 87 {
+					fmt.Fprintf(&many, `<many xmlns="urn:m"><k>%d</k></many>`, i)
+				}
+			}
+			tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(`<p xmlns="urn:m"><x>2</x></p>
+<q xmlns="urn:m"><y>yes</y></q>
+<fixed xmlns="urn:m" xmlns:m="urn:m" m:note="abc">+1</fixed>
+<c xmlns="urn:m"><fixed>+1</fixed></c>
+<target xmlns="urn:m">abc</target>
+<number xmlns="urn:m">2</number>
+<text xmlns="urn:m" xmlns:m="urn:m" xmlns:n="urn:m" m:note="abc" m:either="+1" m:path="/n:missing">abc</text>
+<ref xmlns="urn:m">abc</ref>
+<path xmlns="urn:m" xmlns:m="urn:m">/m:text</path>
+<either xmlns="urn:m">abc</either>
+<hidden xmlns="urn:m"><text>abc</text><state>+1</state></hidden>
+<l xmlns="urn:m"><k>abc</k></l><l xmlns="urn:m"><k>8</k></l>
+<changing xmlns="urn:m"><k>+7</k></changing>
+<keys xmlns="urn:m"><a>3</a><b>1</b><c>X</c><n>1</n></keys>
+<copy xmlns="urn:m">+1</copy>
+<state xmlns="urn:m"><s>+1</s></state>`+many.String()))
+			if err == nil {
+				defer tree.Close()
+			}
+			if tc.waits {
+				if err == nil || !strings.Contains(err.Error(), "Unresolved when") {
+					t.Errorf("got %v, want an unresolved condition", err)
+				}
+			} else if err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+// A pending node without text does not matter for the text of its parent.
+func TestValidatePendingEmptyText(t *testing.T) {
+	for _, expr := range []string{
+		"normalize-space(/m:p) = '2'", "contains(/m:p, '2')", "/m:empty = ''", "string-length(/m:empty) = 0",
+	} {
+		t.Run(expr, func(t *testing.T) {
+			ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ grouping conditional {
+  leaf x {type empty; when "/m:q/m:y = 'yes'";}
+  leaf s {type string; when "/m:q/m:y = 'yes'";}
+  container c {when "/m:q/m:y = 'yes'"; presence "c"; container d {leaf x {type empty;}}}
+ }
+ container p {uses conditional; leaf fixed {type string;}}
+ container empty {uses conditional;}
+ container q {leaf y {type string; when %q;}}
+}`, expr))
+			const nodes = `"x":[null],"s":"","c":{"d":{"x":[null]}}`
+			tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(
+				`{"m:p":{`+nodes+`,"fixed":"2"},"m:empty":{`+nodes+`},"m:q":{"y":"yes"}}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tree.Close()
+			checkSelect(t, tree, "/m:p/m:x | /m:q/m:y", []string{"/m:p/x", "/m:q/y"})
+		})
+	}
+}
+
+// A node that a condition cannot see does not change the text of its parent.
+func TestTextOfHiddenNodes(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {presence "p"; leaf state {config false; type string;} anydata any; container c {leaf state {config false; type string;}}}
+ container q {leaf x {type string; when "string-length(..) = 0 and string(..) = ''";}}
+ leaf y {type string; when "string-length(/m:p) = 0";}
+}`)
+	for data, want := range map[string][]string{
+		`"m:p":{},"m:y":"ok"`:                                {"/m:p", "/m:y"},
+		`"m:p":{"state":"up","c":{"state":"up"}},"m:y":"ok"`: {"/m:p", "/m:y"},
+		`"m:p":{"any":{}},"m:y":"ok"`:                        {"/m:p", "/m:y"},
+		`"m:q":{"x":""}`:                                     {"/m:q/x"},
+		`"m:q":{"x":"up"}`:                                   {"/m:q/x"},
+	} {
+		tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte("{"+data+"}"))
+		if err != nil {
+			t.Errorf("%s: %v", data, err)
+			continue
+		}
+		checkSelect(t, tree, "/m:p | /m:q/m:x | /m:y", want)
+		tree.Close()
+	}
+}
+
+// A comparison waits if the text of a pending node can decide it.
+func TestValidateUndecidedComparison(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf mode {type string;} leaf zero {type string;}
+ container p {leaf x {type string; default 2; when "/m:mode = 'on'";}}
+ container q {leaf y {type string; default "v"; when "(/m:p | /m:zero) > /m:zero";}}
+}`)
+	for mode, want := range map[string][]string{"on": {"/m:q/y"}, "off": nil} {
+		tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(fmt.Sprintf(`{"m:mode":%q,"m:zero":"0"}`, mode)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkSelect(t, tree, "/m:q/m:y", want)
+		tree.Close()
+	}
+}
+
+// The context of a condition on a top-level "uses" is the document root.
+func TestValidatePendingTextFromRoot(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf mode {type string;}
+ container p {leaf x {type string; default yes; when "/m:mode = 'on'";}}
+ grouping g {leaf y {type string;}}
+ uses g {when "contains(/m:p, 'yes')";}
+}`)
+	for mode, valid := range map[string]bool{"on": true, "off": false} {
+		tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(fmt.Sprintf(`{"m:mode":%q,"m:y":"y"}`, mode)))
+		if tree != nil {
+			tree.Close()
+		}
+		if valid != (err == nil) || (err != nil && !strings.Contains(err.Error(), "not satisfied")) {
+			t.Errorf("%s: valid: %v, got %v", mode, valid, err)
+		}
+	}
+}
+
+// Validation does not resolve conditions inside anydata, so a condition that
+// reads the text of anydata has nothing to wait for.
+func TestValidateAnydataText(t *testing.T) {
+	for _, tc := range []struct{ expr, text, err string }{
+		{"contains(/m:any, 'x1')", "x1", ""},
+		{"contains(/m:any, 'x1')", "x2", "not satisfied"},
+		{"contains(/m:any/m:p, 'x1')", "x1", ""},
+		{"contains(/m:any/m:p, 'x1')", "x2", "not satisfied"},
+		// Selecting a node checks its own condition.
+		{"/m:any/m:p/m:x = 'x1'", "x1", "Unresolved"},
+	} {
+		t.Run(tc.expr+" "+tc.text, func(t *testing.T) {
+			ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf mode {type string;}
+ anydata any;
+ container p {leaf x {type string; when "/m:mode = 'on'";}}
+ leaf y {type string; when %q;}
+}`, tc.expr))
+			tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true},
+				[]byte(`<any xmlns="urn:m"><p><x>`+tc.text+`</x></p></any><y xmlns="urn:m">y</y>`))
+			if tree != nil {
+				tree.Close()
+			}
+			if (tc.err == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.err)) {
+				t.Errorf("want error %q, got %v", tc.err, err)
+			}
+		})
+	}
+}
+
 // A node-set argument can hold the document root, an annotation, a text node,
 // or anydata without content. Some of them have no schema node or no value.
 func TestConstraintOnNodeKinds(t *testing.T) {

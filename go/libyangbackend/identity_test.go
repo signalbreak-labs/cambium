@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 signalbreak-labs
+
+//go:build cgo
+
+package libyangbackend_test
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	b "github.com/signalbreak-labs/cambium/go/libyangbackend"
+)
+
+const (
+	identityBase = `module types {yang-version 1.1; namespace "urn:types"; prefix t; identity base; identity foo {base base;}}`
+	// a module with the name that another module uses as a prefix
+	identityOther = `module d {yang-version 1.1; namespace "urn:d"; prefix o; import types {prefix t;} identity foo {base t:base;}}`
+)
+
+// The text of an identityref in a constraint has the prefix from the import statement,
+// or that of the module itself (RFC 7950, section 9.10.3).
+func TestTextOfIdentity(t *testing.T) {
+	const imported, own, unknown, dnode = "types:foo", "m:own", "far:foo", "d:foo"
+	for _, tc := range []struct {
+		when  string
+		value string
+		want  bool
+	}{
+		{"string(../i) = 'd:foo'", imported, true},
+		{"string(../i) = 'types:foo'", imported, false},
+		{"string(../i) = 'foo'", imported, false},
+		{"string(../i) = 'd:foo'", dnode, false},
+		{"string(../i) = 'other:foo'", dnode, true},
+		{"string(../i) = 'p:own'", own, true},
+		{"string(../i) = 'own'", own, false},
+		{"string(../i) = 'far:foo'", unknown, true},
+		{"starts-with(../i, 'd:')", imported, true},
+		{"starts-with(../i, 'd:')", dnode, false},
+		{"substring-before(../i, ':') = 'd'", imported, true},
+		{"concat(../i, '') = 'd:foo'", imported, true},
+		{"string-length(../i) = 5", imported, true},
+		{"string-length(../i) = 9", dnode, true},
+		{"normalize-space(../i) = 'd:foo'", imported, true},
+		{"contains(../i, 'types')", imported, false},
+		{"re-match(../i, 'd:foo')", imported, true},
+		{"string(../u) = 'd:foo'", imported, true},
+		{"string(../r) = 'd:foo'", imported, true},
+		{"string(deref(../r)) = 'd:foo'", imported, true},
+		// comparisons know the identity, whatever text it has
+		{"../i = 'd:foo'", imported, true},
+		{"../i = 'd:foo'", dnode, false},
+		{"../i = 'other:foo'", dnode, true},
+		{"../i = 'own'", own, true},
+		{"../i = ../j", imported, true},
+		{"string(../i) = string(../j)", imported, true},
+		{"string(../i) = ../j", imported, true},
+		{"../j = string(../i)", dnode, true},
+		{"../i != string(../j)", dnode, false},
+		{"concat(../i, '') = ../j", imported, true},
+		{"../i = concat('d', ':foo')", imported, true},
+		{"../l[k = ../i]", imported, true},
+		{"../l[k = string(../i)]", imported, true},
+		{"../l[k = string(../i)]", dnode, true},
+		{"../l[k = 'd:foo']", dnode, false},
+		{"../l[k = string('own')]", own, true},
+		{"derived-from-or-self(../i, ../j)", imported, true},
+		{"derived-from-or-self(../i, ../j)", dnode, true},
+		{"name(../i) = 'p:i'", imported, true},
+	} {
+		t.Run(tc.when+" for "+tc.value, func(t *testing.T) {
+			ctx := constraintContext(t, "types", identityBase, "d", identityOther,
+				"far", strings.NewReplacer("module d ", "module far ", "urn:d", "urn:far").Replace(identityOther),
+				"m", `module m {yang-version 1.1; namespace "urn:m"; prefix p; import types {prefix d;} import d {prefix other;}
+ identity own {base d:base;}
+ container c {
+  leaf i {type identityref {base d:base;}} leaf j {type identityref {base d:base;}}
+  leaf u {type union {type identityref {base d:base;} type string;}} leaf r {type leafref {path "../i";}}
+  list l {key k; leaf k {type identityref {base d:base;}}}
+  leaf x {type string; default yes; when "`+tc.when+`";}
+  leaf other {type string;}
+ }}`)
+			doc := strings.ReplaceAll(`{"m:c":{"i":"V","j":"V","u":"V","r":"V","l":[{"k":"V"}]}}`, "V", tc.value)
+			tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
+			if err != nil {
+				t.Fatalf("%v %+v", err, diagnosticsOf(err))
+			}
+			defer tree.Close()
+			if got := len(selectPaths(t, tree, "/m:c/x")) == 1; got != tc.want {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A submodule has its own prefixes.
+func TestTextOfIdentityInSubmodule(t *testing.T) {
+	dir := t.TempDir()
+	for name, text := range map[string]string{"types": identityBase, "part": `submodule part {yang-version 1.1; belongs-to m {prefix own;} import types {prefix sub;}
+ grouping g {leaf a {type string; default a; when "string-length(../i) = 7 and substring-before(../i, ':') = 'sub'";}}
+ container s {leaf i {type identityref {base sub:base;}} uses g; leaf b {type string; default b; when "string(../i) = concat('own', ':here')";}}}`,
+		"m": `module m {yang-version 1.1; namespace "urn:m"; prefix p; import types {prefix d;} include part; identity here {base d:base;}
+ container c {leaf i {type identityref {base d:base;}} uses g;}}`} {
+		if err := os.WriteFile(filepath.Join(dir, name+".yang"), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, err := b.NewContext()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ctx.Close)
+	if err := ctx.SetSearchPath(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"types", "m"} {
+		if err := ctx.LoadModule(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for value, want := range map[string]string{
+		"types:foo": `"m:c":{"i":"types:foo","a":"a"},"m:s":{"i":"types:foo","a":"a"}`,
+		"m:here":    `"m:c":{"i":"here"},"m:s":{"i":"here","b":"b"}`,
+	} {
+		tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(strings.ReplaceAll(`{"m:s":{"i":"V"},"m:c":{"i":"V"}}`, "V", value)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tree.Close)
+		if got := dataWithDefaults(t, tree, b.FormatJSONIETF); got != "{"+want+"}" {
+			t.Errorf("got %s, want %s", got, want)
+		}
+	}
+}
+
+// Select has no module with prefixes, so names in a value are those of modules.
+func TestSelectIdentityText(t *testing.T) {
+	ctx := constraintContext(t, "types", identityBase, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix p; import types {prefix d;} leaf i {type identityref {base d:base;}}}`)
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{"m:i":"types:foo"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	checkSelect(t, tree, "/m:i[string(.) = 'types:foo' and starts-with(., 'types:') and . = 'types:foo']", []string{"/m:i"})
+	checkSelect(t, tree, "/m:i[string(.) = 'd:foo' or . = 'd:foo']", nil)
+}

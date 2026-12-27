@@ -301,10 +301,12 @@ Use `must` to check a node's own value.
 
 Conditions that wait on each other fail with an unresolved condition. Two
 conditional siblings can cause this by selecting each other through `*` or
-`node()`, so name the node you need. A grouping used in two places can do the
-same if its condition uses `//` to find a name that also occurs inside it. Give
-the full path instead. Unless an earlier validation error was collected, this
-failure has no `*ValidationErrors` to recover.
+`node()`, so name the node you need. The same happens if both read the text of
+their parent, as in `contains(.., 'x')`, because that text includes theirs. A
+grouping used in two places can do the same if its condition uses `//` to find
+a name that also occurs inside it. Give the full path instead. Unless an
+earlier validation error was collected, this failure has no
+`*ValidationErrors` to recover.
 
 Validation during parsing follows the same rules. It parses the document,
 then validates the result as a whole. To check an assembled candidate, parse
