@@ -200,7 +200,7 @@ struct cam_values {
 };
 
 /* Whether the value that a type gives depends on the text of other values. */
-static ly_bool
+ly_bool
 cam_reads_values(const struct lysc_type *type)
 {
     const struct lysc_type_leafref *type_l = (const struct lysc_type_leafref *)type;
@@ -1029,6 +1029,7 @@ ly_bool cam_union_try(const struct lysc_type_union *type, const struct lyd_value
         uint32_t *index);
 ly_bool cam_needs_instance(const struct lysc_type *type);
 ly_bool cam_can_change(const struct lysc_type *type);
+ly_bool cam_reads_values(const struct lysc_type *type);
 ly_bool cam_keeps_type(const struct lysc_type *type, struct lyd_value *value);
 ly_bool cam_type_names_modules(const struct lysc_type *type);
 LY_ERR cam_compile_key(const struct lysc_node *schema, const char *text, uint32_t len, LY_VALUE_FORMAT format,
@@ -2471,30 +2472,51 @@ cleanup:
     return rc;
 }
 
-/* Whether two values are surely the same without their types: they were read from the same
- * text, and its prefixes had the same meaning. LYB data has no text. */
-static ly_bool
-cam_same_text(const struct ly_ctx *ctx, const struct lyd_value *value1, const struct lyd_value *value2)
-{
-    const struct lyd_value_union *text1, *text2;
+static LY_ERR cam_same_path_keys(const struct ly_ctx *ctx, const struct lyd_value *value1, const struct lyd_value *value2,
+        ly_bool *same);
 
-    if (strcmp(lyd_value_get_canonical(ctx, value1), lyd_value_get_canonical(ctx, value2))) {
-        return 0;
+/* Whether two values are surely the same, whatever their type becomes: each type of a union
+ * reads the same from both. They can differ in the text, in the meaning of its prefixes and
+ * in the JSON type. LYB data only has the value of one type. */
+static LY_ERR
+cam_same_readings(const struct ly_ctx *ctx, const struct lyd_value *value1, const struct lyd_value *value2, ly_bool *same)
+{
+    const struct lysc_type_union *type_u = (const struct lysc_type_union *)value1->realtype;
+    struct lyd_value member1, member2;
+    LY_ARRAY_COUNT_TYPE u;
+    LY_ERR rc1, rc2, rc = LY_SUCCESS;
+
+    if ((type_u->basetype != LY_TYPE_UNION) || (value1->realtype != value2->realtype) ||
+            (value1->subvalue->format == LY_VALUE_LYB) || (value2->subvalue->format == LY_VALUE_LYB)) {
+        *same = !strcmp(lyd_value_get_canonical(ctx, value1), lyd_value_get_canonical(ctx, value2));
+        return *same ? cam_same_path_keys(ctx, value1, value2, same) : LY_SUCCESS;
     }
-    if ((value1->realtype->basetype != LY_TYPE_UNION) || (value2->realtype->basetype != LY_TYPE_UNION)) {
-        return 1;
+
+    *same = 1;
+    for (u = 0; !rc && *same && (u < LY_ARRAY_COUNT(type_u->types)); ++u) {
+        rc1 = cam_union_member(ctx, type_u, u, value1->subvalue, &member1);
+        rc2 = cam_union_member(ctx, type_u, u, value2->subvalue, &member2);
+        if ((rc1 == LY_EMEM) || (rc2 == LY_EMEM)) {
+            rc = LY_EMEM;
+        } else if (!rc1 && !rc2) {
+            rc = cam_same_readings(ctx, &member1, &member2, same);
+        } else {
+            *same = rc1 && rc2;
+        }
+        if (!rc1) {
+            LYSC_GET_TYPE_PLG(member1.realtype->plugin_ref)->free(ctx, &member1);
+        }
+        if (!rc2) {
+            LYSC_GET_TYPE_PLG(member2.realtype->plugin_ref)->free(ctx, &member2);
+        }
     }
-    text1 = value1->subvalue;
-    text2 = value2->subvalue;
-    return (text1->format == LY_VALUE_LYB) || (text2->format == LY_VALUE_LYB) ||
-            ((text1->orig_size_bits == text2->orig_size_bits) &&
-            !memcmp(text1->original, text2->original, LYPLG_BITS2BYTES(text1->orig_size_bits)));
+    return rc;
 }
 
-/* Whether the same holds for the keys in two paths, which nothing settles inside anydata.
- * If a key could be a name or just a string, the path does not tell how it was written. */
-static ly_bool
-cam_same_path_keys(const struct ly_ctx *ctx, const struct lyd_value *value1, const struct lyd_value *value2)
+/* Whether the same holds for the keys in two paths. Nothing settles them inside anydata, and
+ * if one could be a name or just a string, the path does not tell how it was written. */
+static LY_ERR
+cam_same_path_keys(const struct ly_ctx *ctx, const struct lyd_value *value1, const struct lyd_value *value2, ly_bool *same)
 {
     const struct ly_path *path1, *path2;
     const struct ly_path_predicate *key1, *key2;
@@ -2503,82 +2525,62 @@ cam_same_path_keys(const struct ly_ctx *ctx, const struct lyd_value *value1, con
 
     for ( ; value1->realtype->basetype == LY_TYPE_UNION; value1 = &value1->subvalue->value) {}
     for ( ; value2->realtype->basetype == LY_TYPE_UNION; value2 = &value2->subvalue->value) {}
+    *same = 1;
     if ((value1->realtype->basetype != LY_TYPE_INST) || (value2->realtype->basetype != LY_TYPE_INST)) {
-        return 1;
+        return LY_SUCCESS;
     }
     path1 = value1->target;
     path2 = value2->target;
-    LY_CHECK_RET(LY_ARRAY_COUNT(path1) != LY_ARRAY_COUNT(path2), 0);
-    LY_ARRAY_FOR(path1, u) {
-        LY_CHECK_RET(LY_ARRAY_COUNT(path1[u].predicates) != LY_ARRAY_COUNT(path2[u].predicates), 0);
-        LY_ARRAY_FOR(path1[u].predicates, v) {
+    *same = (LY_ARRAY_COUNT(path1) == LY_ARRAY_COUNT(path2));
+    for (u = 0; *same && (u < LY_ARRAY_COUNT(path1)); ++u) {
+        *same = (LY_ARRAY_COUNT(path1[u].predicates) == LY_ARRAY_COUNT(path2[u].predicates));
+        for (v = 0; *same && (v < LY_ARRAY_COUNT(path1[u].predicates)); ++v) {
             key1 = &path1[u].predicates[v];
             key2 = &path2[u].predicates[v];
-            LY_CHECK_RET(key1->type != key2->type, 0);
-            if ((key1->type != LY_PATH_PREDTYPE_LIST) && (key1->type != LY_PATH_PREDTYPE_LEAFLIST)) {
+            *same = (key1->type == key2->type);
+            if (!*same || ((key1->type != LY_PATH_PREDTYPE_LIST) && (key1->type != LY_PATH_PREDTYPE_LEAFLIST))) {
                 continue;
             }
             type = ((const struct lysc_node_leaf *)(key1->key ? key1->key : path1[u].node))->type;
-            if (cam_can_change(type) && cam_type_names_modules(type) && strchr(key1->value, ':')) {
-                return 0;
+            if ((cam_can_change(type) && cam_type_names_modules(type)) || (!key1->typed != !key2->typed)) {
+                *same = 0;
+            } else if (key1->typed) {
+                LY_CHECK_RET(cam_same_readings(ctx, key1->typed, key2->typed, same));
             }
-            LY_CHECK_RET(!key1->typed != !key2->typed, 0);
-            LY_CHECK_RET(key1->typed && !cam_same_text(ctx, key1->typed, key2->typed), 0);
         }
     }
-    return 1;
-}
-
-/* Whether a type has a leafref to a leaf that depends on other nodes itself. */
-static ly_bool
-cam_is_chained(const struct lysc_type *type)
-{
-    const struct lysc_type_union *type_u = (const struct lysc_type_union *)type;
-    LY_ARRAY_COUNT_TYPE u;
-
-    if (type->basetype == LY_TYPE_UNION) {
-        LY_ARRAY_FOR(type_u->types, u) {
-            LY_CHECK_RET(cam_is_chained(type_u->types[u]), 1);
-        }
-    }
-    return (type->basetype == LY_TYPE_LEAFREF) && cam_can_change(type);
+    return LY_SUCCESS;
 }
 
 /* Do the same as cam_compare_wanted for one key inside anydata, where validation has not
- * settled the values. If the texts differ, the types can still make them the same, as with
- * +1 and 1. That is not certain if it depends on other nodes that are not settled, so then
- * they are different. To settle a path, its entry has to be found, maybe the same one
- * again, so only the texts count for the search in between. */
+ * settled the values. If they are not surely the same, their types can still make them the
+ * same, as with +1 and 1. That is not certain if it depends on other values, which are not
+ * settled either, so then they are different. */
 static LY_ERR
 cam_compare_unsettled(const struct lyd_value *wanted, const struct lyd_node *key, const struct lyd_node *tree,
         ly_bool *equal)
 {
-    static THREAD_LOCAL ly_bool settling;
     const struct ly_ctx *ctx = LYD_CTX(key);
     const struct lyd_value *value = &((const struct lyd_node_term *)key)->value;
     struct lyd_value read1, read2;
     ly_bool valid1, valid2 = 0;
     LY_ERR rc;
 
-    *equal = cam_same_path_keys(ctx, wanted, value);
-    if (!*equal || cam_same_text(ctx, wanted, value)) {
+    LY_CHECK_RET(cam_same_readings(ctx, wanted, value, equal));
+    if (*equal || cam_reads_values(((const struct lysc_node_leaf *)key->schema)->type)) {
         return LY_SUCCESS;
     }
-    *equal = 0;
-    if (settling || cam_is_chained(((const struct lysc_node_leaf *)key->schema)->type)) {
+    LY_CHECK_RET(cam_settle_at(wanted, key, tree, &read1, &valid1));
+    if (!valid1) {
         return LY_SUCCESS;
     }
-    settling = 1;
-    rc = cam_settle_at(wanted, key, tree, &read1, &valid1);
-    if (!rc && valid1) {
-        rc = cam_settle_at(value, key, tree, &read2, &valid2);
-        if (!rc && valid2) {
-            *equal = !LYSC_GET_TYPE_PLG(read2.realtype->plugin_ref)->compare(ctx, &read1, &read2);
-            LYSC_GET_TYPE_PLG(read2.realtype->plugin_ref)->free(ctx, &read2);
-        }
-        LYSC_GET_TYPE_PLG(read1.realtype->plugin_ref)->free(ctx, &read1);
+    rc = cam_settle_at(value, key, tree, &read2, &valid2);
+    if (!rc && valid2) {
+        *equal = !LYSC_GET_TYPE_PLG(read2.realtype->plugin_ref)->compare(ctx, &read1, &read2);
+        rc = *equal ? cam_same_path_keys(ctx, &read1, &read2, equal) : LY_SUCCESS;
+        LYSC_GET_TYPE_PLG(read2.realtype->plugin_ref)->free(ctx, &read2);
     }
-    settling = 0;
+    LYSC_GET_TYPE_PLG(read1.realtype->plugin_ref)->free(ctx, &read1);
     return rc;
 }
 
