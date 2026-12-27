@@ -7,6 +7,7 @@ package libyangbackend_test
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -72,5 +73,74 @@ func TestSerializeLYBRoundTrip(t *testing.T) {
 	}
 	if !bytes.Equal(bytes.TrimSpace(roundXML), bytes.TrimSpace(expectedXML)) {
 		t.Fatalf("XML round trip mismatch\nwant:\n%s\n\ngot:\n%s", expectedXML, roundXML)
+	}
+}
+
+// Compact LYB only leaves out what validation adds again.
+func TestCompactLYBKeepsGivenData(t *testing.T) {
+	const withDefaults = `module ietf-netconf-with-defaults {namespace "urn:ietf:params:xml:ns:yang:ietf-netconf-with-defaults"; prefix wd; revision 2011-06-01;}`
+	ctx := constraintContext(t, "ietf-netconf-with-defaults", withDefaults, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ import ietf-yang-metadata {prefix md;}
+ md:annotation note {type string;}
+ container c {leaf x {type string; default X;} leaf-list n {type uint8; default 2; default 1;} container in {leaf y {type string; default Y;}}}
+ anydata a;
+}`)
+	const (
+		added    = `"x":"X","n":[1,2],"in":{"y":"Y"}`
+		explicit = cambium.WithDefaultsExplicit
+		all      = cambium.WithDefaultsAll
+		tagged   = cambium.WithDefaultsAllTagged
+		trim     = cambium.WithDefaultsTrim
+	)
+	for _, tc := range []struct {
+		name, doc string
+		parseOnly bool
+		defaults  cambium.WithDefaults
+		want      string
+	}{
+		{"added defaults", `{}`, false, explicit, `{"m:c":{` + added + `}}`},
+		{"given default", `{"m:c":{"x":"X"}}`, true, explicit, `{"m:c":{"x":"X"}}`},
+		{"given default with metadata", `{"m:c":{"x":"X","@x":{"m:note":"n"}}}`, true, explicit, `{"m:c":{"x":"X","@x":{"m:note":"n"}}}`},
+		{"container with metadata", `{"m:c":{"@":{"m:note":"n"}}}`, false, explicit, `{"m:c":{"@":{"m:note":"n"},` + added + `}}`},
+		{"nested container with metadata", `{"m:c":{"in":{"@":{"m:note":"n"}}}}`, false, explicit, `{"m:c":{"x":"X","n":[1,2],"in":{"@":{"m:note":"n"},"y":"Y"}}}`},
+		{"container with metadata, not validated", `{"m:c":{"@":{"m:note":"n"}}}`, true, explicit, `{"m:c":{"@":{"m:note":"n"}}}`},
+		{"container inside anydata", `{"m:a":{"m:c":{}}}`, true, explicit, `{"m:a":{"c":{}}}`},
+		{"metadata inside anydata", `{"m:a":{"m:c":{"@":{"m:note":"n"}}}}`, true, explicit, `{"m:a":{"c":{"@":{"m:note":"n"}}}}`},
+		{"tagged", `{"m:c":{"x":"X"}}`, true, tagged, `{"m:c":{"x":"X"}}`},
+		{"tagged after validation", `{"m:c":{"x":"other"}}`, false, tagged, `{"m:c":{"x":"other","n":[1,2],"in":{"y":"Y"}}}`},
+		{"trimmed", `{"m:c":{"x":"X","n":[3]}}`, true, trim, `{"m:c":{"n":[3]}}`},
+	} {
+		for _, shrink := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, shrink %v", tc.name, shrink), func(t *testing.T) {
+				mode := cambium.ParseMode{Strict: true, ParseOnly: tc.parseOnly}
+				tree, err := ctx.Parse(cambium.FormatJSONIETF, mode, []byte(tc.doc))
+				if err != nil {
+					t.Fatalf("%v %+v", err, diagnosticsOf(err))
+				}
+				defer tree.Close()
+				lyb, err := tree.Serialize(cambium.FormatLYB, cambium.SerializeFlags{Siblings: true, Shrink: shrink, WithDefaults: tc.defaults})
+				if err != nil {
+					t.Fatal(err)
+				}
+				again, err := ctx.Parse(cambium.FormatLYB, mode, lyb)
+				if err != nil {
+					t.Fatalf("%v %+v", err, diagnosticsOf(err))
+				}
+				defer again.Close()
+				if got := dataWithDefaults(t, again, cambium.FormatJSONIETF); got != tc.want {
+					t.Errorf("got %s, want %s", got, tc.want)
+				}
+				// whether a node was given is the same as before
+				given := cambium.SerializeFlags{Siblings: true, Shrink: true, WithDefaults: explicit}
+				before, err := tree.Serialize(cambium.FormatJSONIETF, given)
+				if err != nil {
+					t.Fatal(err)
+				}
+				after, err := again.Serialize(cambium.FormatJSONIETF, given)
+				if err != nil || (tc.defaults != trim && !bytes.Equal(before, after)) {
+					t.Errorf("got %s %v, want %s", after, err, before)
+				}
+			})
+		}
 	}
 }

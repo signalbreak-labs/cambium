@@ -127,7 +127,8 @@ const (
 	WithDefaultsExplicit WithDefaults = iota
 	// WithDefaultsTrim suppresses nodes whose value equals the schema default.
 	WithDefaultsTrim
-	// WithDefaultsAll prints every default node, materialized or not.
+	// WithDefaultsAll prints all the default nodes that the tree has. Validation
+	// and AddDefaults add them.
 	WithDefaultsAll
 	// WithDefaultsAllTagged tags defaults with ietf-netconf-with-defaults.
 	WithDefaultsAllTagged
@@ -135,14 +136,16 @@ const (
 
 // SerializeFlags controls serialization.
 type SerializeFlags struct {
-	// Siblings includes all siblings of the root (LYD_PRINT_WITHSIBLINGS).
+	// Siblings includes all siblings of the root (LYD_PRINT_WITHSIBLINGS). LYB
+	// always has them.
 	Siblings bool
 	// Shrink removes insignificant whitespace (LYD_PRINT_SHRINK). In LYB, it
 	// leaves out the defaults that validation adds again.
 	Shrink bool
 	// KeepEmptyContainers preserves empty non-presence containers.
 	KeepEmptyContainers bool
-	// WithDefaults selects how default-valued nodes are printed.
+	// WithDefaults selects how default-valued nodes are printed. LYB has all of
+	// them and records which ones were added, except with WithDefaultsTrim.
 	WithDefaults WithDefaults
 }
 

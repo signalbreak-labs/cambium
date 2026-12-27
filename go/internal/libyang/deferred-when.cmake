@@ -5992,10 +5992,34 @@ replace_once([=[
 # The place of a node in a top-level choice is among the nodes of the module that
 # has the choice.
 string(REPLACE "new_node->schema->module->compiled" "lysc_owner_module(new_node->schema)->compiled" source "${source}")
-# Validation passes the first node of a module, not that of the whole data. Without a node
-# to insert before, a default was put after the module before this one.
-replace_once("    first_sibling = parent ? lyd_child_any(parent) : *first_sibling_p;"
-             "    first_sibling = parent ? lyd_child_any(parent) : lyd_first_sibling(*first_sibling_p);")
+# Validation passes the first node of a module, not that of the whole data, to search only
+# there. A default without a node to insert before was put after the module before this one.
+replace_once([=[
+    struct lyd_node *anchor;
+
+    assert(first_sibling && node);
+
+    if (*first_sibling) {
+        /* keep some order: data nodes, ext nodes, opaque nodes */
+        anchor = (*first_sibling)->prev;
+]=] [=[
+    struct lyd_node *anchor, *first;
+
+    assert(first_sibling && node);
+
+    if (*first_sibling) {
+        /* keep some order: data nodes, ext nodes, opaque nodes */
+        first = lyd_first_sibling(*first_sibling);
+        anchor = first->prev;
+]=])
+replace_once("            lyd_insert_after_node(first_sibling, anchor, node);"
+             "            lyd_insert_after_node(&first, anchor, node);")
+replace_once([=[
+            assert(!(*first_sibling_p)->prev->next);
+            (*first_sibling_p)->prev = node;
+]=] [=[
+            lyd_first_sibling(*first_sibling_p)->prev = node;
+]=])
 file(WRITE "${parser}" "${source}")
 
 # The size of a leafref value in LYB comes from its target. Without one, the
@@ -6177,7 +6201,64 @@ replace_once([=[
 replace_once("(node->schema->module != prev_mod)" "(lysc_owner_module(node->schema) != prev_mod)")
 replace_once("prev_mod = node->schema ? node->schema->module : NULL;" "prev_mod = lysc_owner_module(node->schema);")
 # Compact LYB left out given nodes with the default value, too. Reading it again could
-# then select another case of a choice. Validation only adds defaults that were not given.
-replace_once("lybctx->print_ctx->shrink && !lyd_node_should_print(node, LYD_PRINT_WD_TRIM)"
-             "lybctx->print_ctx->shrink && (node->flags & LYD_DEFAULT)")
+# then select another case of a choice. Leave out only what validation adds again.
+replace_once([=[
+/**
+ * @brief Print node.
+ *
+ * @param[in,out] printed_node Current data node to print.]=] [=[
+static ly_bool
+cam_is_left_out(const struct lyd_node *node, const struct lyd_lyb_ctx *lybctx)
+{
+    const struct lyd_node *iter;
+    const struct lyd_meta *meta;
+
+    if (lybctx->print_options & LYD_PRINT_WD_TRIM) {
+        return !lyd_node_should_print(node, LYD_PRINT_WD_TRIM);
+    } else if (!lybctx->print_ctx->shrink || !(node->flags & LYD_DEFAULT)) {
+        return 0;
+    }
+
+    /* validation adds no metadata and nothing inside anydata */
+    for (iter = lyd_parent(node); iter; iter = lyd_parent(iter)) {
+        if (iter->schema && (iter->schema->nodetype & LYD_NODE_ANY)) {
+            return 0;
+        }
+    }
+    LYD_TREE_DFS_BEGIN(node, iter) {
+        LY_LIST_FOR(iter->meta, meta) {
+            if (lyd_metadata_should_print(meta)) {
+                return 0;
+            }
+        }
+        LYD_TREE_DFS_END(node, iter)
+    }
+    return 1;
+}
+
+/**
+ * @brief Print node.
+ *
+ * @param[in,out] printed_node Current data node to print.]=])
+replace_once("    if (lybctx->print_ctx->shrink && !lyd_node_should_print(node, LYD_PRINT_WD_TRIM)) {"
+             "    if (cam_is_left_out(node, lybctx)) {")
+# The tag for a default was written as a string and read as a boolean, which crashed. LYB
+# has a flag for a default that validation has added, so it does not need the tag.
+replace_range("    /* with-defaults */
+" "    /* count metadata */
+" "")
+replace_once([=[
+    const struct lys_module *wd_mod = NULL;
+]=] "
+")
+replace_once([=[
+    if (wd_mod) {
+        ++count;
+    }
+]=] "
+")
+replace_range("    if (wd_mod) {
+        /* write the \"default\" metadata */
+" "    /* write all the node metadata */
+" "")
 file(WRITE "${printer}" "${source}")
