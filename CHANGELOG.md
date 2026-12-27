@@ -362,6 +362,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   first. Rebuild the native archives and relink with `go build -a` for an
   in-place upgrade.
 
+- A native `NodeRef` refers to its node, no longer to the path of the node. Two
+  entries of a list have the same path if the key is a union and they have, for
+  example, the number `1` and the string `"1"`. `ValueStr`, `Value`, `IsDefault`,
+  `Children`, `Siblings` and `AsUserOrdered` returned the data of the other entry
+  or `path not found`.
+  - `Name` returns the name of an entry with a `/` in its key. It returned a part
+    of the key, such as `1']` for `ge-0/0/1`.
+  - `UserOrderedView` has only the entries of its list. It also counted the other
+    children of the parent, so its positions did not fit `UserOrderedList`.
+  - `UserOrderedList` tells apart two lists with the same name from two modules.
+    A position could mean an entry of the other list. The inserts now refuse an
+    entry of another list or `Context` with `CAMBIUM_E0005` and do not take it.
+    `InsertLast` could put it into the other list.
+  - `FindByKey` matches only the keys of the list, as documented. A pair with the
+    name of another leaf matches no entry. Before, it was compared like a key.
+  - `Merge` compares a leaf with the one that it would replace. It looked up the
+    path, so it replaced a value without a conflict in an entry that has the same
+    path as another one and in the reply of an RPC, and it reported a conflict
+    for state data without keys in another order.
+  - Handles are stale after a change that fails when it may have started, such as
+    `AddDefaults`, `DiffApply` or `NewPath` with an invalid value. They stay valid
+    after a conflict in `Merge` and if the node of `NewPath` exists. Handles to a
+    tree are also stale after it was inserted into a list.
 - Native schema and diff handles now report user ordering only for lists
   and leaf-lists. An explicit `mandatory false` on a leaf, choice,
   `anydata` or `anyxml` could previously be mistaken for `ordered-by user`.

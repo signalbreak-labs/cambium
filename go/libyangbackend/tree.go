@@ -271,29 +271,29 @@ func (v Value) InstanceIdentifier() (string, bool) {
 
 // NodeRef is a borrowed handle to one node in a DataTree. It inherits the
 // tree's single-goroutine/external-synchronization contract, and mutations to
-// the tree invalidate previously borrowed handles.
+// the tree invalidate previously borrowed handles, also mutations that fail
+// after they may have started. A handle to an opaque node only has a name and a
+// path, all other reads fail.
 type NodeRef struct {
 	tree *DataTree
-	path string
-	gen  uint64
+	raw  libyang.RawNode
 }
 
 func (n NodeRef) assertValid(op string) error {
-	if n.tree == nil {
-		return &Error{Code: RuleCodeStale, Op: op, Err: fmt.Errorf("stale data handle")}
-	}
-	if n.tree.raw.Generation() != n.gen {
+	if n.tree == nil || !n.raw.Fresh() {
 		return &Error{Code: RuleCodeStale, Op: op, Err: fmt.Errorf("stale data handle")}
 	}
 	return nil
 }
 
-// Path returns the absolute canonical path of this node.
+// Path returns the absolute canonical path of this node. Two entries of a list
+// have the same path if their keys differ only in the type, like the number 1
+// and the string "1" in a union. The handle still refers to its own entry.
 func (n NodeRef) Path() (string, error) {
 	if err := n.assertValid("path"); err != nil {
 		return "", err
 	}
-	return n.path, nil
+	return n.raw.Path(), nil
 }
 
 // Name returns the schema-local node name.
@@ -301,7 +301,7 @@ func (n NodeRef) Name() (string, error) {
 	if err := n.assertValid("name"); err != nil {
 		return "", err
 	}
-	return libyang.PathNodeName(n.path), nil
+	return n.raw.Name()
 }
 
 // ValueStr returns the canonical value string for a leaf or leaf-list.
@@ -310,7 +310,7 @@ func (n NodeRef) ValueStr() (value string, ok bool, err error) {
 	if err := n.assertValid("value str"); err != nil {
 		return "", false, err
 	}
-	return n.tree.raw.ValueStr(n.path)
+	return n.raw.ValueStr()
 }
 
 // Value returns the typed value for a leaf or leaf-list.
@@ -319,7 +319,7 @@ func (n NodeRef) Value() (Value, bool, error) {
 	if err := n.assertValid("value"); err != nil {
 		return Value{}, false, err
 	}
-	s, ok, err := n.tree.raw.ValueStr(n.path)
+	s, ok, err := n.raw.ValueStr()
 	if err != nil || !ok {
 		return Value{}, false, err
 	}
@@ -343,7 +343,7 @@ func (n NodeRef) IsDefault() (bool, error) {
 	if err := n.assertValid("is default"); err != nil {
 		return false, err
 	}
-	return n.tree.raw.IsDefault(n.path)
+	return n.raw.IsDefault()
 }
 
 // Schema returns the compiled schema node for this data node.
@@ -351,7 +351,7 @@ func (n NodeRef) Schema() (SchemaNodeRef, error) {
 	if err := n.assertValid("schema"); err != nil {
 		return SchemaNodeRef{}, err
 	}
-	ptr, ok, err := n.tree.raw.SchemaPtr(n.path)
+	ptr, ok, err := n.raw.SchemaPtr()
 	if err != nil {
 		return SchemaNodeRef{}, wrap("schema", err)
 	}
@@ -369,16 +369,17 @@ func (n NodeRef) Schema() (SchemaNodeRef, error) {
 	return ref, nil
 }
 
-// Children returns the immediate children in declaration order.
+// Children returns the immediate children in declaration order. It is empty for
+// anydata and anyxml, use Select to get nodes in their content.
 func (n NodeRef) Children() (DataSiblings, error) {
 	if err := n.assertValid("children"); err != nil {
 		return DataSiblings{}, err
 	}
-	infos, err := n.tree.raw.ChildrenOf(n.path)
+	nodes, err := n.raw.Children()
 	if err != nil {
 		return DataSiblings{}, wrap("children", err)
 	}
-	return DataSiblings{tree: n.tree, paths: childPaths(infos), gen: n.tree.raw.Generation()}, nil
+	return DataSiblings{tree: n.tree, nodes: nodes}, nil
 }
 
 // Siblings returns this node and all its siblings in declaration order.
@@ -386,11 +387,11 @@ func (n NodeRef) Siblings() (DataSiblings, error) {
 	if err := n.assertValid("siblings"); err != nil {
 		return DataSiblings{}, err
 	}
-	infos, err := n.tree.raw.SiblingsOf(n.path)
+	nodes, err := n.raw.Siblings()
 	if err != nil {
 		return DataSiblings{}, wrap("siblings", err)
 	}
-	return DataSiblings{tree: n.tree, paths: childPaths(infos), gen: n.tree.raw.Generation()}, nil
+	return DataSiblings{tree: n.tree, nodes: nodes}, nil
 }
 
 // AsUserOrdered returns a read-only positional view if this node is an
@@ -407,39 +408,34 @@ func (n NodeRef) AsUserOrdered() (UserOrderedView, bool, error) {
 	if schema.OrderedBy() != OrderedByUser {
 		return UserOrderedView{}, false, nil
 	}
-	return UserOrderedView{
-		tree: n.tree,
-		path: n.path,
-		gen:  n.tree.raw.Generation(),
-	}, true, nil
+	return UserOrderedView{entry: n}, true, nil
 }
 
 // NodeSet is an ordered set of nodes returned by an XPath selection.
 type NodeSet struct {
 	tree  *DataTree
-	paths []string
-	gen   uint64
+	nodes []libyang.RawNode
 }
 
 // Len returns the number of matched nodes.
-func (s NodeSet) Len() int { return len(s.paths) }
+func (s NodeSet) Len() int { return len(s.nodes) }
 
 // IsEmpty reports whether the selection is empty.
-func (s NodeSet) IsEmpty() bool { return len(s.paths) == 0 }
+func (s NodeSet) IsEmpty() bool { return len(s.nodes) == 0 }
 
 // Get returns the node at index.
 func (s NodeSet) Get(i int) (NodeRef, bool) {
-	if i < 0 || i >= len(s.paths) {
+	if i < 0 || i >= len(s.nodes) {
 		return NodeRef{}, false
 	}
-	return NodeRef{tree: s.tree, path: s.paths[i], gen: s.gen}, true
+	return NodeRef{tree: s.tree, raw: s.nodes[i]}, true
 }
 
 // Iter returns all matched nodes in document order.
 func (s NodeSet) Iter() []NodeRef {
-	out := make([]NodeRef, len(s.paths))
-	for i, p := range s.paths {
-		out[i] = NodeRef{tree: s.tree, path: p, gen: s.gen}
+	out := make([]NodeRef, len(s.nodes))
+	for i, n := range s.nodes {
+		out[i] = NodeRef{tree: s.tree, raw: n}
 	}
 	return out
 }
@@ -447,29 +443,28 @@ func (s NodeSet) Iter() []NodeRef {
 // DataSiblings is an ordered list of data-node siblings.
 type DataSiblings struct {
 	tree  *DataTree
-	paths []string
-	gen   uint64
+	nodes []libyang.RawNode
 }
 
 // Len returns the number of siblings.
-func (s DataSiblings) Len() int { return len(s.paths) }
+func (s DataSiblings) Len() int { return len(s.nodes) }
 
 // IsEmpty reports whether there are no siblings.
-func (s DataSiblings) IsEmpty() bool { return len(s.paths) == 0 }
+func (s DataSiblings) IsEmpty() bool { return len(s.nodes) == 0 }
 
 // Get returns the sibling at index.
 func (s DataSiblings) Get(i int) (NodeRef, bool) {
-	if i < 0 || i >= len(s.paths) {
+	if i < 0 || i >= len(s.nodes) {
 		return NodeRef{}, false
 	}
-	return NodeRef{tree: s.tree, path: s.paths[i], gen: s.gen}, true
+	return NodeRef{tree: s.tree, raw: s.nodes[i]}, true
 }
 
 // Iter returns all siblings in order.
 func (s DataSiblings) Iter() []NodeRef {
-	out := make([]NodeRef, len(s.paths))
-	for i, p := range s.paths {
-		out[i] = NodeRef{tree: s.tree, path: p, gen: s.gen}
+	out := make([]NodeRef, len(s.nodes))
+	for i, n := range s.nodes {
+		out[i] = NodeRef{tree: s.tree, raw: n}
 	}
 	return out
 }
@@ -477,23 +472,23 @@ func (s DataSiblings) Iter() []NodeRef {
 // Get returns the node at the given absolute data path. A missing path yields
 // E0006 (DataPath).
 func (t *DataTree) Get(path string) (NodeRef, error) {
-	_, ok, err := t.raw.FindNode(path)
+	node, ok, err := t.raw.FindNode(path)
 	if err != nil {
 		return NodeRef{}, wrap("get", err)
 	}
 	if !ok {
 		return NodeRef{}, wrap("get", fmt.Errorf("path not found: %s", path))
 	}
-	return NodeRef{tree: t, path: path, gen: t.raw.Generation()}, nil
+	return NodeRef{tree: t, raw: node}, nil
 }
 
 // TryGet returns the node at path, or ok=false for a missing path.
 func (t *DataTree) TryGet(path string) (NodeRef, bool) {
-	_, ok, err := t.raw.FindNode(path)
+	node, ok, err := t.raw.FindNode(path)
 	if err != nil || !ok {
 		return NodeRef{}, false
 	}
-	return NodeRef{tree: t, path: path, gen: t.raw.Generation()}, true
+	return NodeRef{tree: t, raw: node}, true
 }
 
 // Exists reports whether a node exists at path.
@@ -507,57 +502,41 @@ func (t *DataTree) Exists(path string) bool {
 // without an error. On an empty tree, Select checks the expression against the
 // schema and returns no matches. Checking its runtime result type requires data.
 func (t *DataTree) Select(xpath string) (NodeSet, error) {
-	paths, err := t.raw.XPathPaths(xpath)
+	nodes, err := t.raw.Select(xpath)
 	if err != nil {
 		return NodeSet{}, wrap("select", err)
 	}
-	return NodeSet{tree: t, paths: paths, gen: t.raw.Generation()}, nil
+	return NodeSet{tree: t, nodes: nodes}, nil
 }
 
 // RootNodes returns the top-level data nodes in declaration order.
 func (t *DataTree) RootNodes() (DataSiblings, error) {
-	infos, err := t.raw.RootNodes()
+	nodes, err := t.raw.RootNodes()
 	if err != nil {
 		return DataSiblings{}, wrap("root nodes", err)
 	}
-	return DataSiblings{tree: t, paths: childPaths(infos), gen: t.raw.Generation()}, nil
+	return DataSiblings{tree: t, nodes: nodes}, nil
 }
 
 // UserOrderedView is a read-only positional view of an ordered-by user list or
-// leaf-list.
+// leaf-list. Its positions are those that UserOrderedList takes. That handle
+// finds no entries of a list at the top level or directly in anydata.
 type UserOrderedView struct {
-	tree *DataTree
-	path string
-	gen  uint64
+	entry NodeRef // any entry of the list
 }
 
-func (v UserOrderedView) assertValid(op string) error {
-	if v.tree == nil || v.tree.raw.Generation() != v.gen {
-		return &Error{Code: RuleCodeStale, Op: op, Err: fmt.Errorf("stale data handle")}
-	}
-	return nil
-}
-
-func (v UserOrderedView) entryPaths() ([]string, error) {
-	if err := v.assertValid("user ordered view"); err != nil {
+func (v UserOrderedView) entries() ([]libyang.RawNode, error) {
+	if err := v.entry.assertValid("user ordered view"); err != nil {
 		return nil, err
 	}
-	// The representative node is one entry; its siblings (including itself) are
-	// the list entries in insertion order.
-	infos, err := v.tree.raw.SiblingsOf(v.path)
-	if err != nil {
-		return nil, wrap("user ordered view", err)
-	}
-	return childPaths(infos), nil
+	nodes, err := v.entry.raw.Instances()
+	return nodes, wrap("user ordered view", err)
 }
 
 // Len returns the number of entries.
 func (v UserOrderedView) Len() (int, error) {
-	paths, err := v.entryPaths()
-	if err != nil {
-		return 0, err
-	}
-	return len(paths), nil
+	nodes, err := v.entries()
+	return len(nodes), err
 }
 
 // IsEmpty reports whether there are no entries.
@@ -571,31 +550,29 @@ func (v UserOrderedView) IsEmpty() (bool, error) {
 
 // Get returns the entry at index.
 func (v UserOrderedView) Get(i int) (NodeRef, bool, error) {
-	paths, err := v.entryPaths()
-	if err != nil {
+	nodes, err := v.entries()
+	if err != nil || i < 0 || i >= len(nodes) {
 		return NodeRef{}, false, err
 	}
-	if i < 0 || i >= len(paths) {
-		return NodeRef{}, false, nil
-	}
-	return NodeRef{tree: v.tree, path: paths[i], gen: v.gen}, true, nil
+	return NodeRef{tree: v.entry.tree, raw: nodes[i]}, true, nil
 }
 
 // Iter returns all entries in insertion order.
 func (v UserOrderedView) Iter() ([]NodeRef, error) {
-	paths, err := v.entryPaths()
+	nodes, err := v.entries()
 	if err != nil {
 		return nil, err
 	}
-	out := make([]NodeRef, len(paths))
-	for i, p := range paths {
-		out[i] = NodeRef{tree: v.tree, path: p, gen: v.gen}
+	out := make([]NodeRef, len(nodes))
+	for i, n := range nodes {
+		out[i] = NodeRef{tree: v.entry.tree, raw: n}
 	}
 	return out, nil
 }
 
 // FindByKey returns the positional index of the list entry whose key leaves
-// match the supplied [{name,value}, ...] pairs.
+// match the supplied [{name,value}, ...] pairs. The name of any other leaf
+// matches no entry.
 func (v UserOrderedView) FindByKey(keys [][2]string) (index int, ok bool, err error) {
 	// A duplicate key name in the query cannot unambiguously identify a
 	// composite-key entry — it would match the same child twice and inflate the
@@ -626,11 +603,15 @@ func (v UserOrderedView) FindByKey(keys [][2]string) (index int, ok bool, err er
 				if name != kv[0] {
 					continue
 				}
+				isKey, err := child.raw.IsKey()
+				if err != nil {
+					return 0, false, wrap("find by key", err)
+				}
 				s, ok, err := child.ValueStr()
 				if err != nil {
 					return 0, false, err
 				}
-				found = ok && s == kv[1]
+				found = isKey && ok && s == kv[1]
 				break
 			}
 			if !found {
@@ -643,14 +624,6 @@ func (v UserOrderedView) FindByKey(keys [][2]string) (index int, ok bool, err er
 		}
 	}
 	return 0, false, nil
-}
-
-func childPaths(infos []libyang.RawChildInfo) []string {
-	out := make([]string, len(infos))
-	for i, info := range infos {
-		out[i] = info.Path
-	}
-	return out
 }
 
 func parseValue(s string, info TypeInfo) (Value, error) {

@@ -419,7 +419,16 @@ set, err := tree.Select("/cambium-data-read-demo:top/*")
 
 A `NodeRef` also offers `ValueStr` (canonical value string), `Schema` (the
 compiled `SchemaNodeRef` for the node), `Children`/`Siblings` (in declaration
-order), and `AsUserOrdered`.
+order), and `AsUserOrdered`. It refers to the node itself. Every change of the
+tree makes earlier handles stale (`CAMBIUM_E0007`), and so does a change that
+fails after it may have started. Get them again after a change.
+
+A path is not always unique. If the key of a list is a union such as
+`uint8 | string`, the entries with the number `1` and the string `"1"` both have
+the path `/m:row[k='1']`. Functions that take a path, such as `Get`, `SetValue`
+and `RemovePath`, read `1` as the first type of the union that accepts it, so
+here they only find the entry with the number. `Select` with an expression such
+as `/m:row[2]` returns a handle to any entry.
 
 For mutation: `NewPath` creates or updates a node (a nil `value` creates an inner
 container/list node, a non-nil `*string` sets a leaf/leaf-list); `SetValue`
@@ -521,6 +530,9 @@ if err := list.MoveBefore(2, 0); err != nil {
     return err
 }
 ```
+
+The handle needs a parent node. For a list at the top level or directly in
+`anydata`, moves fail with `CAMBIUM_E0005`, because it finds no entries.
 
 For a read-only view, `NodeRef.AsUserOrdered` returns a `UserOrderedView`
 (positional `Len`/`Get`/`Iter`/`FindByKey`) for user-ordered targets, and

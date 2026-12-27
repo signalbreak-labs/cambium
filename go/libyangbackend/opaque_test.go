@@ -16,8 +16,7 @@ import (
 // TestOpaqueNodesExcludedFromChildren asserts that opaque / schema-less nodes
 // (produced only under Opaque parse mode) do not surface in Children() /
 // RootNodes(), matching the adapter contract which gates the walk on the node
-// having a schema name. Without the gate, opaque nodes would surface in generic
-// data accessors and fail to round-trip through lyd_find_path.
+// having a schema name.
 func TestOpaqueNodesExcludedFromChildren(t *testing.T) {
 	dir := t.TempDir()
 	const modName = "opaque-demo"
