@@ -366,7 +366,9 @@ out, err := tree.Serialize(cambium.FormatXML, flags)
 ```
 
 `FormatLYB` serializes to libyang's compact binary format, which round-trips
-through `Parse(cambium.FormatLYB, ...)` with a compatible build.
+through `Parse(cambium.FormatLYB, ...)` with a compatible build. Only read LYB
+that a compatible build wrote with the same schemas and that is not damaged:
+the reader does not check it completely, and wrong data can end the process.
 
 **Persisted LYB data depends on the build.** As in v0.8.1, libyang selects
 its hash based on the available XXHash library and features. The static Go

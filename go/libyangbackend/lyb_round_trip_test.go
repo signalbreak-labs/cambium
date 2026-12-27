@@ -78,7 +78,7 @@ func TestSerializeLYBRoundTrip(t *testing.T) {
 
 // Compact LYB only leaves out what validation adds again.
 func TestCompactLYBKeepsGivenData(t *testing.T) {
-	const withDefaults = `module ietf-netconf-with-defaults {namespace "urn:ietf:params:xml:ns:yang:ietf-netconf-with-defaults"; prefix wd; revision 2011-06-01;}`
+	const withDefaults = `module ietf-netconf-with-defaults {namespace "urn:ietf:params:xml:ns:yang:ietf-netconf-with-defaults"; prefix ncwd; import ietf-yang-metadata {prefix md;} revision 2011-06-01; md:annotation default {type boolean;}}`
 	ctx := constraintContext(t, "ietf-netconf-with-defaults", withDefaults, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
  import ietf-yang-metadata {prefix md;}
  md:annotation note {type string;}
