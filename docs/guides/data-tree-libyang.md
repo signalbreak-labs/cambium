@@ -63,8 +63,9 @@ bash go/internal/libyang/build.sh
 
 This runs a two-stage static CMake build of the vendored PCRE2 and libyang under
 `go/internal/libyang/.build/` (gitignored). The engine SHA and CMake flags are
-pinned in `/VERSIONS`. The native build applies a [logging compatibility fix](../../go/internal/libyang/BUILD.md)
-in its build directory. Rebuild the archives after upgrading Cambium and use
+pinned in `/VERSIONS`. The build also applies [fixes](../../go/internal/libyang/BUILD.md)
+to libyang's logging, validation and XPath evaluation, in a private copy of the
+sources. Rebuild the archives after upgrading Cambium and use
 `go build -a` if replacing the archives in place.
 
 Then build and test with cgo enabled:
@@ -301,10 +302,12 @@ Use `must` to check a node's own value.
 
 Conditions that wait on each other fail with an unresolved condition. Two
 conditional siblings can cause this by selecting each other through `*` or
-`node()`, so name the node you need. A grouping used in two places can do the
-same if its condition uses `//` to find a name that also occurs inside it. Give
-the full path instead. Unless an earlier validation error was collected, this
-failure has no `*ValidationErrors` to recover.
+`node()`, so name the node you need. The same happens if both read the text of
+their parent, as in `contains(.., 'x')`, because that text includes theirs. A
+grouping used in two places can do the same if its condition uses `//` to find
+a name that also occurs inside it. Give the full path instead. Unless an
+earlier validation error was collected, this failure has no
+`*ValidationErrors` to recover.
 
 Validation during parsing follows the same rules. It parses the document,
 then validates the result as a whole. To check an assembled candidate, parse
@@ -382,7 +385,8 @@ when converting back for rollback.
 The tree exposes a path/XPath access surface. `Get` returns a `NodeRef` at an
 absolute data path (a missing path is `CAMBIUM_E0006`, `RuleCodeDataPath`);
 `TryGet` returns `ok=false` instead of an error; `Exists` is the boolean form;
-`Select` evaluates an XPath and returns a `NodeSet` of matches in document order;
+`Select` evaluates an XPath and returns a `NodeSet` of matches in document order,
+leaving out text nodes, annotations and the document root without an error;
 `RootNodes` returns the top-level data nodes in declaration order.
 
 ```go

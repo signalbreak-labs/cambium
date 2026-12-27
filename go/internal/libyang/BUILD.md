@@ -22,7 +22,9 @@ can discard earlier diagnostics from a multi-error validation. The build script
 restores the previous options in a private source copy under `.build/_deps/`.
 It checks the two upstream calls before applying the change. Revisit this
 workaround when changing the pin. The vendored snapshot and the standalone
-yanglint oracle keep their original sources.
+yanglint oracle in `.build/yanglint-oracle-install` keep their original
+sources. The yanglint in `.build/libyang-install`, which generates the
+conformance goldens, is built from the private copy.
 
 The same private copy gives the augment/deviation preparation helper its own
 thread-local logging frame. Libyang 5.4.9 can otherwise leave a trailing
@@ -31,16 +33,24 @@ the parse uses another context. A failed batch may never reach compilation,
 so the frame is restored on every exit from the helper. A checksum on the
 upstream helper body requires review when it changes.
 
-`deferred-when.cmake` also edits `validation.c`, `xpath.c`, `xpath.h` and
-`tree_data.c` in that copy. It resolves conditions once all selected modules
-have added their defaults, hides the nodes a condition controls while evaluating
-it, and keeps earlier diagnostics when a condition cannot be resolved. Parsing
-with validation parses first, then runs standalone validation, so errors for
-duplicate nodes and choices carry no input line number. A checksum on
-each file stops the build if the source changes, so review every edit when
-moving the pin. The yanglint oracle does not have these fixes. It can accept
-data with a false or unresolved `when` that the Go engine rejects, and the
-reverse.
+`deferred-when.cmake` also edits more files in that copy. They are the ones for
+which it has a checksum, such as `validation.c`, `xpath.c`, `path.c`,
+`plugins_types.c` and the plugins for the types `leafref`, `union` and
+`instance-identifier`. It resolves conditions once all selected modules have
+added their defaults, hides the nodes a condition controls while evaluating it,
+and keeps earlier diagnostics when a condition cannot be resolved. It finds the
+nodes that a module adds to a choice at the top of another one. Parsing with
+validation parses first, then runs standalone
+validation, so errors for duplicate nodes and choices carry no input line
+number. The edits also fix memory errors in XPath evaluation, for example when
+sorting nodes or reading metadata, compare metadata by the type of its
+annotation, and reject a value whose annotation has a leafref type, because the
+engine never resolves the target of such a type. They also correct which nodes
+a step selects, how predicates count positions, and the results of number and
+string functions. A checksum on each file stops the build if the source
+changes, so review every edit when moving the pin. The standalone yanglint
+oracle does not have these fixes. It can accept data with a false or
+unresolved `when` that the Go engine rejects, and the reverse.
 
 The upstream build probes for XXHash. If found, the static engine uses
 the implementation in `xxhash.h` for the selected algorithm so the Go

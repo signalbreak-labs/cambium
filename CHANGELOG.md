@@ -138,21 +138,172 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     select many entries, and next to values that name a module which is not known.
     Many references to a long list take much less time.
 
-- Native validation now resolves `when` conditions after adding defaults in
-  the selected modules and before checking leafrefs. Validation during
-  parsing uses the same rules as `DataTree.Validate`, including for LYB.
-  Native XPath queries using the descendant, preceding, or following axes
-  now wait for pending conditions on the parents of a match. Element steps
-  in a `when` skip the nodes it controls, and a node cannot read its own
-  value or children. Conditions that wait on each other are rejected,
-  including conditional siblings that select each other through `*` or
-  `node()`. `enum-value()`, `bit-is-set()` and `deref()` no longer crash the
-  process on a node parsed as opaque, or on a missing mandatory node whose own
-  `when` calls them. With `MultiError`, parsing now also reports duplicates
-  beside an invalid value, but a syntax error hides those found before it.
-  This can reject invalid data that previously passed, accept valid data
-  that previously failed, and change which error is reported first. Rebuild
-  the native archives and relink with `go build -a` for an in-place upgrade.
+- XPath in the native backend no longer crashes the process, hangs or reads
+  invalid memory in several cases. They include `DataTree.Select`, `must` or
+  `when` with an `ancestor`, `preceding` or `preceding-sibling` step, or with
+  nodes inside `anydata`, `string()` of an empty `anydata`, functions applied
+  to the document root, `deref()` of a union with an `instance-identifier`
+  member, and steps, comparisons or `@*` on annotations. Removing or adding a
+  list entry no longer does so after validation has changed the type of a
+  union in its key. Data using an annotation with a `leafref` type is now
+  rejected instead of crashing the parser. Parsing a `date-and-time` value of a
+  union no longer reads memory after its text. Rebuild the native archives and
+  relink with `go build -a` for an in-place upgrade.
+
+- Validating a union value that was parsed from LYB no longer gives it a type
+  that rejected its original text. When the target of a `leafref` in the union
+  was removed, the string `01` could turn into the number `1`. LYB output now
+  names the type that the value has after validation. It named the first one
+  that accepts the text, so a value could be different after reading it again.
+
+- The type of a union value can depend on other nodes, if the union has a
+  `leafref` or `instance-identifier`. Native validation now uses the final type
+  everywhere. A `leafref` to such a leaf takes the value that it has there, as
+  RFC 7950 requires, and is resolved also if its own text is another form of
+  this value, such as `+1` for the number `1`. This includes a `leafref` with
+  `require-instance false` if its target exists. An `instance-identifier`,
+  `NewPath` and `RemovePath` find a list entry by each such text of its key,
+  and only the entry whose key has the type and value that the text means
+  there. They used the first type that accepts the text, or confused the string
+  `1` with the number `1`. Such a path has the text of the key after
+  validation. Entries that are equal only with their final types are rejected
+  as duplicates, and a sorted list has the order of the final values, also for
+  a condition on a position.
+
+- XPath in the native backend reads annotations by their type. Comparing an
+  `identityref` or `instance-identifier` annotation uses the prefixes of the
+  module, `deref()`, `enum-value()` and `bit-is-set()` accept annotations, and
+  `@*` leaves out metadata that the engine keeps for itself. The string value
+  of an `anydata` node no longer contains the rest of the document.
+
+- `deref()` in the native backend returns an empty node set, not an error, if
+  the target does not exist, as RFC 7950 requires. It returns the targets of a
+  `leafref` in document order and finds the target of a `leafref` that is not
+  the first member of a union, also in a `when` and after a union value was
+  read from LYB. It neither returns nor uses nodes that the expression cannot
+  access, such as state data in a constraint on configuration.
+
+- `enum-value()` in the native backend also returns the number of an enum in a
+  union or behind a `leafref`. It returned `NaN`. Both it and `bit-is-set()`
+  accept a union that refers to another union, also in a `when`, and so do
+  `derived-from()` and `derived-from-or-self()`. A text node,
+  as in `deref(x/text())`, no longer counts as the leaf that contains it in
+  `deref()`, `enum-value()` and `bit-is-set()`.
+
+- XPath in the native backend compares the values of two nodes as text, as
+  XPath 1.0 requires, and no longer converts one to the type of the other. A
+  `uint8` with the value `1` is not equal to a string `01` or a `decimal64`
+  `1.0`, but still equal to `'01'` written in the expression. The same holds
+  for `string()` of a node and for a predicate on a list key, where a node that
+  does not exist no longer matches an empty key. Use `number()` to compare such
+  nodes as numbers. Text in the expression now also has the canonical form of
+  an IP address or another string type that has one.
+
+- XPath in the native backend finds a list entry by the text of a key with a
+  union type, whatever type of the union it has. In JSON, the number `1` and
+  the string `"1"` can have different types, and a predicate or `leafref` with
+  the text `1` found only one of them. A predicate on a key, such as
+  `l[k = 1]`, compares numbers, booleans and several nodes like any other
+  predicate, and `.` and `@name` in it refer to the entry. They referred to the
+  first one. A second comparison, as in `l[k = 1 != 2]`, is no longer ignored.
+
+- `DataTree.AddDefaults` in the native backend resolves the conditions of all
+  the defaults that it adds together, also if one depends on a default in
+  another top-level node or module. It kept defaults with a false condition and
+  left out others. Defaults that are already in the data stay there, also if
+  their condition has become false. `Validate` removes those.
+
+- Native validation adds the defaults of a case also if the only given node of
+  the case is in a choice inside it. It removes the defaults of such a choice
+  together with the case around it.
+
+- Native validation no longer rejects a valid `leafref` to an `identityref` or
+  `instance-identifier` if the module imports another one with a prefix that is
+  the name of the module in the value.
+
+- The native backend accepts data for a case that another module adds to a choice
+  at the top of a module. It rejected such nodes as unknown, also in a path.
+  Their defaults were added, but not in schema order, and the output with
+  defaults could not be parsed again.
+
+- XPath in the native backend now selects the nodes that XPath 1.0 defines in
+  more cases. Existing `must` and `when` expressions and `Select` queries can
+  give a different result:
+  - A position in a predicate, such as `following::x[1]` or `//x[1]`, counts
+    the nodes found from one context node instead of the whole result. The same
+    holds for `position()` and `last()` in a predicate on a list key.
+  - `following` and `preceding` also work from a node without a sibling on
+    that side, and `preceding` leaves out ancestors.
+  - `node()` and `text()` find the text of leaves and `leaf-list` entries on
+    every axis, and an empty value has no text node. `//` works in front of both.
+  - Using `//` twice in a path no longer returns a node twice, and children of
+    nested nodes come in document order. A named step also finds children
+    inside `anydata` when its context has other nodes.
+  - `*` no longer matches the document root.
+
+  A module whose `when` has a step like `//self::name` or
+  `/top/descendant::name` no longer fails to load because of a node that the
+  step does not reach. Steps from many nodes, such as `//name/ancestor::*` or
+  `//name/following::*`, no longer slow down quadratically, and neither does
+  `[1]` if the node is close. A predicate that starts with an
+  equality, as in `l[v = /top]`, evaluates the right side only once if it does
+  not depend on the node.
+  Other steps with a position are evaluated for each context node, which can be
+  slower than before.
+
+- XPath values in the native backend follow XPath 1.0 more closely. Existing
+  `must` and `when` expressions and `Select` queries can give a different
+  result:
+  - Numbers have the precision of a double, not more. `0.1 + 0.2 = 0.3` is
+    false, and integers above 2^53 that are close together can be equal.
+  - A string made from a number keeps the digits that identify it, so
+    `string(0.25)` is no longer `0.2`. Text such as `1e3`, `+1` or `inf` is
+    not a number, and spaces around a number are ignored.
+  - `floor()`, `ceiling()` and `round()` are correct for negative and large
+    numbers and return `NaN` for text that is not a number. `[1.5]` no longer
+    selects the first node.
+  - Comparing nodes with a boolean tests whether there are any. If `flag` does
+    not exist, `flag = false()` is now true.
+  - `string-length()`, `substring()` and `translate()` count characters
+    instead of bytes. `normalize-space()` replaces a single tab or line break.
+  - In a `must` or `when`, functions such as `string()` and `starts-with()` get
+    an `identityref` with the prefix from the `import` statement, as RFC 7950
+    section 9.10.3 requires. They got the name of the module, so an expression
+    such as `string(type) = 'module-name:identity'` has to use the prefix now.
+    `type = 'prefix:identity'` works as before, and `Select` still uses module
+    names. `name()` returns the prefix of the own module instead of `(null)`.
+    A comparison of an `identityref` with a node of another type, as in
+    `type = ../label`, also uses the text with the prefix. A prefix in the
+    expression that is the name of another module no longer matches its
+    identities.
+  - A `when` that reads the text of a container waits for conditional nodes
+    inside it that have text. Before, it could see a default that was about to
+    be removed. Two conditional siblings with text that both read the text of
+    their parent now fail as unresolved. Nodes without text no longer add white
+    space to the text of a container, and the text of an empty one is empty.
+
+- Native validation now resolves `when` conditions after adding defaults in the
+  selected modules and before checking leafrefs. Validation during parsing uses
+  the same rules as `DataTree.Validate`, including for LYB. Native XPath
+  queries using the descendant, preceding, or following axes now wait for
+  pending conditions on the parents of a match. Element steps in a `when` skip
+  the nodes it controls, and a node cannot read its own value or children. A
+  condition reads the final text of a union value, also if another condition
+  removes the target of a `leafref` in the union, and is resolved again if
+  necessary. The default case of a choice is added as soon as a false condition
+  removes the last given node of another case, not with the next validation,
+  and before other conditions decide what is removed. A given node stays if
+  its condition is true with the final default cases. The condition of a
+  choice, case or `uses` of state data sees state data. Conditions that wait on
+  each other are rejected, including conditional siblings that select each
+  other through `*` or `node()`. `enum-value()`, `bit-is-set()` and `deref()`
+  no longer crash the process on a node parsed as opaque, or on a missing
+  mandatory node whose own `when` calls them. With `MultiError`, parsing now
+  also reports duplicates beside an invalid value, but a syntax error hides
+  those found before it. This can reject invalid data that previously passed,
+  accept valid data that previously failed, and change which error is reported
+  first. Rebuild the native archives and relink with `go build -a` for an
+  in-place upgrade.
 
 - Native schema and diff handles now report user ordering only for lists
   and leaf-lists. An explicit `mandatory false` on a leaf, choice,

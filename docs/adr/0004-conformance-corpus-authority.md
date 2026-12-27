@@ -31,7 +31,10 @@ golden bytes come from**. Three hazards were live:
    — the binary generation actually invokes — and refuses to write if its
    version differs from the `/VERSIONS` pin. There is deliberately **no
    override flag**: the only bypass is editing `/VERSIONS` in a reviewed
-   diff, which is exactly the event that must re-run the full corpus.
+   diff, which is exactly the event that must re-run the full corpus. The
+   probe compares versions only. It does not see a change to the source edits
+   that the build applies ([build notes](../../go/internal/libyang/BUILD.md)),
+   so rebuild the engine after changing them and compare the goldens.
 3. **The differential lane is datatree's graduation gate.** A case opts in
    with `datatree = true`; `cmd/cambium datatree-diff` runs every flagged
    case through both engines and byte-compares after **compact-only**
@@ -47,7 +50,7 @@ golden bytes come from**. Three hazards were live:
 
 - Byte-identical regeneration is provable and was proven: regenerating all
   data-case goldens through the consolidated path leaves the tree clean.
-- Oracle drift fails loudly *before* any byte is written; a VERSIONS bump
+- A different engine version fails loudly *before* any byte is written; a VERSIONS bump
   without an engine rebuild is caught by the same probe.
 - `datatree = true` is an honest, per-case capability claim; the lane fails
   if either engine regresses, and every new opt-in is gated automatically.
