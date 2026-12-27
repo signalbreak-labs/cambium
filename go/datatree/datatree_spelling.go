@@ -437,7 +437,7 @@ func (v leafValue) xmlForm(suffix string) (form xmlForm, ok bool) {
 		}
 		d := xmlNSDecl{prefix: m.Prefix() + suffix, uri: m.Namespace()}
 		taken := func(other xmlNSDecl) bool { return other.prefix == d.prefix }
-		for i := 1; slices.ContainsFunc(form.declarations, taken); i++ {
+		for i := 1; slices.ContainsFunc(form.declarations, taken) || v.hasInKey(d.prefix+":"); i++ {
 			d.prefix = m.Prefix() + suffix + strconv.Itoa(i)
 		}
 		form.declarations = append(form.declarations, d)
@@ -445,6 +445,24 @@ func (v leafValue) xmlForm(suffix string) (form xmlForm, ok bool) {
 	}
 	form.text, ok = v.prefixedText(prefix)
 	return form, ok
+}
+
+// hasInKey reports whether a key of a path has the text and is no identity or path itself,
+// so that a prefix in it would have no meaning.
+func (v leafValue) hasInKey(text string) bool {
+	path := v.details().path
+	if path == nil {
+		return false
+	}
+	for _, n := range path.nodes {
+		for _, p := range n.preds {
+			plain := !p.value.isIdentity() && p.value.details().path == nil
+			if plain && strings.Contains(p.value.text(), text) || p.value.hasInKey(text) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // declarations returns the bindings of the prefixes that a value can use, in the order in

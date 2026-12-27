@@ -443,6 +443,41 @@ func TestMeaningIsStable(t *testing.T) {
 	}
 }
 
+// A string in the key of a path can begin like a name with a prefix. The output must not
+// declare this prefix, or the key is an identity when it is read again.
+func TestOutputKeepsStringKeyOfPath(t *testing.T) {
+	const ids = `identity base; identity up {base base;} list l {key k; leaf k {type union {type identityref {base base;} type string;}}} `
+	for name, tc := range map[string]struct{ body, doc, xml string }{
+		"key": {
+			ids + `leaf r {type instance-identifier;}`,
+			`{"m:l":[{"k":"q:up"},{"k":"up"}],"m:r":"/m:l[k='q:up']"}`, `<r xmlns="urn:m" xmlns:q1="urn:m">/q1:l[q1:k='q:up']</r>`,
+		},
+		"key of a path in a key": {
+			ids + `list o {key p; leaf p {type instance-identifier;}} leaf r {type instance-identifier;}`,
+			`{"m:l":[{"k":"q:up"},{"k":"up"}],"m:o":[{"p":"/m:l[k='q:up']"}],"m:r":"/m:o[p=\"/m:l[k='q:up']\"]"}`, "",
+		},
+		"other prefix": {
+			ids + `leaf r {type instance-identifier;}`,
+			`{"m:l":[{"k":"z:up"},{"k":"up"}],"m:r":"/m:l[k='z:up']"}`, `<r xmlns="urn:m" xmlns:q="urn:m">/q:l[q:k='z:up']</r>`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mods := loadModules(t, []string{`module m {yang-version 1.1; namespace "urn:m"; prefix q; ` + tc.body + `}`}, "m")
+			tree := parseModules(t, mods, datatree.FormatJSONIETF, tc.doc)
+			if err := tree.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			_, xml := serializeTree(t, tree)
+			if !strings.Contains(xml, tc.xml) {
+				t.Errorf("got %s, want it to have %s", xml, tc.xml)
+			}
+			if got, _ := serializeTree(t, parseModules(t, mods, datatree.FormatXML, xml)); got != tc.doc {
+				t.Errorf("%s is read as %s, want %s", xml, got, tc.doc)
+			}
+		})
+	}
+}
+
 // The place of a path in an order can depend on the form that it is written in. In XML, no
 // other form has the same place here.
 func TestOutputKeepsOrderOfPaths(t *testing.T) {
