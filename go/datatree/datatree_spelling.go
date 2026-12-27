@@ -300,13 +300,22 @@ func (v *dataView) readForm(n *xnode, f *form, r valueReader) error {
 // hasOrderOf reports whether the leaf n and a value have the same place in a list that is
 // ordered by the system, which depends on the first reading.
 func (n *xnode) hasOrderOf(value leafValue) bool {
-	ordered := systemOrdered(n.schema) || n.schema.IsListKey() && systemOrdered(n.parent.schema)
-	if !ordered {
+	if !hasOrder(n.schema) {
 		return true
 	}
 	ti, _ := n.schema.LeafType()
 	ti = realType(ti)
 	return compareOrderKeys(n.allReadings()[0].orderKey(ti), value.orderKey(ti)) == 0
+}
+
+// hasOrder reports whether the system orders the values of a leaf or leaf-list, or the
+// entries that have them as keys.
+func hasOrder(sn cambium.SchemaNodeRef) bool {
+	if sn.IsListKey() {
+		list, _ := sn.Parent()
+		return systemOrdered(list)
+	}
+	return systemOrdered(sn)
 }
 
 // ignoreMatcherError drops the error of a pattern that cannot tell whether it matches.
@@ -321,16 +330,10 @@ func ignoreMatcherError(err error) error {
 // without the name of the module, also in the key of a path. The last one is as it was
 // written.
 func (v leafValue) jsonFormAt(written *valueReader, i int) (json.RawMessage, bool) {
-	keys := 0 // of a path that need a certain form
-	if v.isIdentity() {
-		keys = 1
-	} else {
-		v.jsonText(func(key leafValue) bool {
-			if isWritten(key) {
-				keys++
-			}
-			return false
-		})
+	keys := 1 // that have two forms
+	if !v.isIdentity() {
+		keys = 0
+		v.jsonText(func(leafValue) bool { keys++; return false })
 		keys = min(keys, maxKeyForms)
 	}
 	if i == 1<<keys {
@@ -344,7 +347,7 @@ const maxKeyForms = 6
 
 // jsonForm returns the form in which other tells for each name whether it is in its other
 // form: for an identity, that is with the name of the module, and for those in the keys of
-// a path that need it, without. The value is that of a leaf in module m.
+// a path, without. The value is that of a leaf in module m.
 func (v leafValue) jsonForm(m cambium.Module, other uint) json.RawMessage {
 	if v.isIdentity() {
 		id := v.details().identity
@@ -354,10 +357,7 @@ func (v leafValue) jsonForm(m cambium.Module, other uint) json.RawMessage {
 		return jsonStringToken(identityText(id, m))
 	}
 	keys := 0
-	text, ok := v.jsonText(func(key leafValue) bool {
-		if !isWritten(key) {
-			return false
-		}
+	text, ok := v.jsonText(func(leafValue) bool {
 		keys++
 		return other>>(min(keys, maxKeyForms)-1)&1 != 0
 	})
@@ -373,7 +373,7 @@ func (v leafValue) jsonForm(m cambium.Module, other uint) json.RawMessage {
 func (v leafValue) jsonText(bare func(leafValue) bool) (text string, ok bool) {
 	path := v.details().path
 	switch {
-	case v.isIdentity() && bare(v):
+	case v.isIdentity() && !bytes.ContainsRune(v.token, ':') && bare(v):
 		return xmlTextFromToken(v.token), true
 	case path == nil || path.nodes == nil:
 		return v.text(), true

@@ -49,7 +49,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the declaring module or submodule.
 - `MustConstraint.PrefixScope` and `WhenConstraint.PrefixScope` return the prefixes
   that an expression of the pure-Go schema can use. They are those of the module
-  or submodule in which it is written.
+  or submodule in which it is written. `RefImplemented` now finds the modules of
+  an expression with them, too.
 - [`ContextBuilder.BuildForSchemaPaths`](docs/guides/schema-memory.md)
   can skip unrelated sibling augments when building a pure-Go context
   for specific ordered projections from a known-valid model set (#73).
@@ -103,7 +104,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     accepts a value only if the tree has the node. Otherwise the next type is
     tried, and a value that no type accepts is an error. This includes the list-key
     predicates of a leafref path, which `Validate` still skips outside of a union.
-    The result does not depend on the order of the nodes in the schema. A leafref to a
+    The result does not depend on the order of the nodes in the schema. A leafref in a
+    submodule uses the prefixes of the submodule. A leafref to a
     union has the type of the value there, and a key in an `instance-identifier` that
     of the entry which the path selects.
   - An identity or `instance-identifier` in a union is written in a form that is read as

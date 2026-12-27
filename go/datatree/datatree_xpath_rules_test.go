@@ -1652,6 +1652,22 @@ func TestXPathPrefixesOfEachFile(t *testing.T) {
 	}
 }
 
+// The path of a leafref also has the prefixes of the file that it is written in.
+func TestLeafRefPrefixesOfEachFile(t *testing.T) {
+	other := func(name string) string {
+		return fmt.Sprintf(`module %s {yang-version 1.1; namespace "urn:%[1]s"; prefix %[1]s; leaf flag {type string;}}`, name)
+	}
+	for _, typ := range []string{`leafref {path "/x:flag";}`, `union {type leafref {path "/x:flag";} type boolean;}`} {
+		mods := loadModuleFiles(t, map[string]string{
+			"a": other("a"), "b": other("b"),
+			"main": `module main {yang-version 1.1; namespace "urn:main"; prefix m; import a {prefix x;} include part;}`,
+			"part": `submodule part {yang-version 1.1; belongs-to main {prefix s;} import b {prefix x;} leaf z {type ` + typ + `}}`,
+		}, "a", "b", "main")
+		checkViolation(t, mods, datatree.FormatJSONIETF, `{"a:flag":"no","b:flag":"yes","main:z":"yes"}`, "")
+		checkViolation(t, mods, datatree.FormatJSONIETF, `{"a:flag":"no","b:flag":"yes","main:z":"no"}`, "/z: ")
+	}
+}
+
 // RFC 7950 sections 6.4.1 and 9.13: the same holds for an instance-identifier,
 // where every name has a prefix.
 func TestXPathInstanceIdentifierLiteral(t *testing.T) {

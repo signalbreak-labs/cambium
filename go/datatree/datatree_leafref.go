@@ -50,8 +50,8 @@ var errLeafRefPath = errors.New("unsupported leafref path")
 // newLeafRef returns the leafref of a leaf in module m, or nil if it needs no
 // instance.
 //
-// RFC 7950 section 6.4.1: prefixes resolve through the imports of the module that
-// wrote the path, while an unprefixed name belongs to the module of the current node
+// RFC 7950 section 6.4.1: prefixes resolve through the imports of the module or submodule
+// that wrote the path, while an unprefixed name belongs to the module of the current node
 // (where a grouping is used or a typedef referenced).
 func newLeafRef(lr cambium.ResolvedLeafRef, m cambium.Module) *leafRef {
 	text, ok := lr.Path()
@@ -76,10 +76,6 @@ func (r *leafRef) hasPredicates() bool { return strings.Contains(r.text, "[") }
 // splitLeafRef returns a path in the name-step subset. It has no steps if it is
 // outside of that.
 func splitLeafRef(lr cambium.ResolvedLeafRef, text string, m cambium.Module) leafRefPath {
-	source := lr.SourceModule()
-	if source.Name() == "" {
-		source = m
-	}
 	rest := strings.TrimSpace(text)
 	if strings.ContainsAny(rest, "()") {
 		return leafRefPath{}
@@ -100,8 +96,7 @@ func splitLeafRef(lr cambium.ResolvedLeafRef, text string, m cambium.Module) lea
 		mod := m
 		if i := strings.LastIndex(s, ":"); i >= 0 {
 			var ok bool
-			mod, ok = source.ResolvePrefix(s[:i])
-			if !ok {
+			if mod, ok = lr.ResolvePathPrefix(s[:i]); !ok {
 				return leafRefPath{}
 			}
 			s = s[i+1:]

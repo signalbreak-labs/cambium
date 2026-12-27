@@ -3632,23 +3632,15 @@ func (m *moduleData) applyRefImplementedPolicy() {
 			source = m
 		}
 		for _, must := range n.mustConstraints() {
-			constraintSource := must.scope.module
-			if constraintSource == nil {
-				constraintSource = source
-			}
-			constraintSource.markImplementedPrefixes(must.Expression())
+			source.markImplementedPrefixes(must.scope, must.Expression())
 		}
 		for _, when := range n.whenConstraints() {
-			constraintSource := when.scope.module
-			if constraintSource == nil {
-				constraintSource = source
-			}
-			constraintSource.markImplementedPrefixes(when.Expression())
+			source.markImplementedPrefixes(when.scope, when.Expression())
 		}
 		for _, def := range n.defaults {
 			defaultSource := def.sourceOr(source)
 			if defaultSource != nil {
-				defaultSource.markImplementedPrefixes(def.value)
+				defaultSource.markImplementedPrefixes(PrefixScope{}, def.value)
 			}
 		}
 		for _, c := range n.children {
@@ -3658,9 +3650,15 @@ func (m *moduleData) applyRefImplementedPolicy() {
 	walk(m.root)
 }
 
-func (m *moduleData) markImplementedPrefixes(text string) {
+// markImplementedPrefixes marks the modules of the prefixes in a text. Without a scope, a
+// prefix can be one of m or of any of its submodules.
+func (m *moduleData) markImplementedPrefixes(scope PrefixScope, text string) {
 	for _, pfx := range referencedPrefixes(text) {
-		if target := m.importByPfx[pfx]; target != nil {
+		target := m.importByPfx[pfx]
+		if scope.module != nil {
+			target = scope.module.resolvePrefixIn(scope.root, pfx)
+		}
+		if target != nil {
 			m.ctx.markImplemented(target)
 		}
 	}

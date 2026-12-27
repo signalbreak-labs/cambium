@@ -328,10 +328,11 @@ difference. If a path cannot be evaluated or names a module that is not known, t
 is taken to exist. The same holds if the values of some unions depend on each other in a
 circle, and no other node decides. What only depends on such a circle is decided after it.
 
-If a leafref refers to a leaf with a union, the value has the same member type as in that
-leaf. A leafref in a union accepts the value only if the tree has such a leaf with one of
-the types that the text can have. Like in libyang, it makes no difference whether the
-reference of that leaf is valid itself.
+If a leafref that needs an instance refers to a leaf with a union, the value has the same
+member type as in that leaf, also if a string there looks like an identity. With
+`require-instance false`, it has the first one that accepts it. A leafref in a union accepts
+the value only if the tree has such a leaf with one of the types that the text can have.
+Like in libyang, it makes no difference whether the reference of that leaf is valid itself.
 
 A key in an instance-identifier means what it would mean in the entry that the path
 selects, or in a new entry if there is none. The output, comparisons, and duplicates use
@@ -347,7 +348,11 @@ instance-identifier can have another form with the same meaning: with or without
 module name, also for each key of a path, with another prefix in XML, such as `m1` to `m9`
 for `m`, or as it was written. If the usual one would be read as another member type, or
 would change the order of an `ordered-by system` list or leaf-list, the output has the first
-of these that does not.
+of these that does not. In a path, there is one choice for each of the first six keys and one
+for all others, and in XML all names of a module have the same prefix.
+
+Paths with the same predicates in another order, such as `[a='1'][b='2']` and
+`[b='2'][a='1']`, are different values, like in libyang.
 
 The canonical order of an `ordered-by system` list uses the first member type that
 accepts the text, whether or not the tree has the node, like libyang.

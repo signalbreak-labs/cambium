@@ -106,6 +106,7 @@ func (s *schemaSet) leafType(sn cambium.SchemaNodeRef) *leafType {
 		made := newLeafType(ti, sn.Module())
 		t = &made
 		t.linkMembers()
+		t.ordered = hasOrder(sn)
 		s.types[sn] = t
 	}
 	return t
