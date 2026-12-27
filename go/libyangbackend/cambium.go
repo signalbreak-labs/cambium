@@ -641,7 +641,8 @@ const (
 	DiffOpCreate DiffOp = iota
 	// DiffOpDelete deletes a node.
 	DiffOpDelete
-	// DiffOpReplace replaces a leaf/leaf-list value.
+	// DiffOpReplace replaces the value of a leaf, or moves an entry of an
+	// ordered-by user list or leaf-list.
 	DiffOpReplace
 	// DiffOpNone is excluded from Edits iteration.
 	DiffOpNone

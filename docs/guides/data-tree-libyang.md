@@ -551,8 +551,9 @@ if !diff.IsEmpty() {
 `*DataDiff` reports `IsEmpty`, `IsOrderedByUser`, and `Edits()` (apply-safe
 document order); each `DiffEdit` exposes `Op()` (`DiffOpCreate`, `DiffOpDelete`,
 `DiffOpReplace`), `Path()`, `Value()`, and `IsUserOrdered()`. A reorder of an
-`ordered-by user` list is reported as a single atomic edit flagged
-`IsUserOrdered()`, never decomposed into order-losing scalar replaces.
+`ordered-by user` list has one `DiffOpReplace` edit for each entry that moves,
+without a value and flagged `IsUserOrdered()`. The edits do not say where an
+entry goes. Use `DiffApply` for all of them together, or send the whole list.
 
 When both trees supply different explicit values for the same leaf,
 `Merge` **rejects the change before any mutation** with `CAMBIUM_E0003`
@@ -622,8 +623,9 @@ give operational errors. The check also scans the candidate for unevaluated
 `when` conditions on nodes under other modules' roots. If it finds one, it
 returns an operational error before changing the tree. This can happen with
 parse-only inputs, or after a failed validation. Use full validation instead.
-The scan does not look inside `anydata`. A condition there can still cause an
-operational error, but after the tree may have changed.
+Conditions inside `anydata` are not part of this. The check reads such data as it is.
+In data from JSON_IETF, an expression finds a node directly in `anydata` only if its name
+there has the name of the module, as in `{"m:x": 1}`.
 Use `errors.As` to recover `*cambium.ValidationErrors`
 for data failures. Even with `MultiError`, the engine can stop early.
 

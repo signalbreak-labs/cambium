@@ -238,8 +238,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - A `when` that reads the text of a container waits for conditional nodes
     inside it that have text. Before, it could see a default that was about to
     be removed. Two conditional siblings with text that both read the text of
-    their parent now fail as unresolved. Nodes without text no longer add white
-    space to the text of a container, and the text of an empty one is empty.
+    their parent now fail as unresolved.
+  - The text of a container is the text of the nodes below it, as XPath 1.0
+    section 5.2 requires: `string(.)` of a container with the leaves `A` and
+    `B` is `AB`. It also had indentation, line breaks and the tags of `anydata`
+    in it. The text of an empty container is empty.
+  - An expression can read conditional nodes inside `anydata`. Validation does
+    not evaluate their conditions, so it failed as unresolved, or the nodes were
+    hidden if the same schema node outside `anydata` had the expression.
+    `ValidateModule` gives a result for such an expression, too. In JSON_IETF,
+    the name of a node directly in `anydata` still needs the name of its module.
+    With `Opaque`, `//x` finds an invalid value of a conditional node like `/x` does, so
+    validation reports the value and no longer fails as unresolved.
 
 - Native validation now resolves `when` conditions after adding defaults in the
   selected modules and before checking leafrefs. Validation during parsing uses
