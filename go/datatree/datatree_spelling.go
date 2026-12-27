@@ -60,17 +60,10 @@ type formSearch struct {
 }
 
 // isAmbiguous reports whether the usual form of a value of the member m can belong to one
-// of the earlier members of the union, in one of the encodings. If it is not an identity or
-// a path, it is a key.
+// of the earlier members of the union, in one of the encodings.
 func (r *valueReader) isAmbiguous(value leafValue, m *leafType, earlier []leafType) bool {
 	if len(earlier) == 0 {
 		return false
-	}
-	if !value.isIdentity() && value.details().path == nil {
-		// A string can begin like a name with a prefix that the path around it declares.
-		return strings.ContainsRune(r.text, ':') && slices.ContainsFunc(earlier, func(t leafType) bool {
-			return t.Base() == cambium.BaseTypeIdentityRef || t.Base() == cambium.BaseTypeInstanceIdentifier
-		})
 	}
 	if id := value.details().identity; value.isIdentity() && !r.isKey {
 		// Many leaves can have the same identity, and its usual forms are always the same.
@@ -124,6 +117,11 @@ func (r *valueReader) hasOtherReading(value leafValue, types []leafType) bool {
 // isWritten reports whether spell has to select the forms of a value.
 func isWritten(value leafValue) bool { return value.details().written != nil }
 
+// needsJSONForm reports whether it has to do so in JSON_IETF too, not only in XML.
+func needsJSONForm(value leafValue) bool {
+	return isWritten(value) && !value.details().written.onlyXML
+}
+
 // keep returns the value with the form that it was written in.
 func (r *valueReader) keep(value leafValue) leafValue {
 	about, written := *value.details(), *r
@@ -150,11 +148,16 @@ func (v *dataView) spell(roots []*node) error {
 	var searches [2][]*formSearch // in JSON_IETF and XML
 	for _, s := range v.spelt {
 		if !s.leaf.absent && isWritten(s.leaf.leafValue) {
-			searches[0] = append(searches[0], &formSearch{spelling: s})
+			inJSON := &formSearch{spelling: s}
+			if !needsJSONForm(s.leaf.leafValue) {
+				inJSON.forms = []*form{{token: s.leaf.token}}
+			}
+			searches[0] = append(searches[0], inJSON)
 			searches[1] = append(searches[1], &formSearch{spelling: s, inXML: true})
 		}
 	}
 	for _, all := range searches {
+		all = slices.DeleteFunc(slices.Clone(all), func(s *formSearch) bool { return s.forms != nil })
 		if err := v.selectForms(roots, all); err != nil {
 			return err
 		}
@@ -365,7 +368,7 @@ func (v leafValue) jsonForm(m cambium.Module, other uint) json.RawMessage {
 	}
 	first := 0 // the keys that need a certain form come first, as most paths have no others that do
 	v.jsonText(func(key leafValue) bool {
-		if isWritten(key) {
+		if needsJSONForm(key) {
 			first++
 		}
 		return false
@@ -373,7 +376,7 @@ func (v leafValue) jsonForm(m cambium.Module, other uint) json.RawMessage {
 	written, usual := 0, first
 	text, ok := v.jsonText(func(key leafValue) bool {
 		next := &usual
-		if isWritten(key) {
+		if needsJSONForm(key) {
 			next = &written
 		}
 		*next++
@@ -471,11 +474,46 @@ func (s *xmlNSScope) declarations(value string) []xmlNSDecl {
 	return out
 }
 
+// declaresPrefixOfKey reports whether the usual form of a path in XML declares a prefix that
+// a string in one of its keys has, so that the string can become the name of an identity.
+func (v leafValue) declaresPrefixOfKey() bool {
+	texts := v.details().path.keysLikeNames()
+	if texts == nil {
+		return false
+	}
+	form, _ := v.xmlForm("")
+	return slices.ContainsFunc(form.declarations, func(d xmlNSDecl) bool {
+		return slices.ContainsFunc(texts, func(text string) bool { return strings.Contains(text, d.prefix+":") })
+	})
+}
+
+// keysLikeNames returns the strings with a colon in the keys of a path, also of those in a
+// key, that an earlier member type could accept as a name.
+func (p *instancePath) keysLikeNames() (texts []string) {
+	for _, n := range p.nodes {
+		for _, pred := range n.preds {
+			about := pred.value.details()
+			switch text := pred.value.text(); {
+			case about.path != nil:
+				texts = append(texts, about.path.keysLikeNames()...)
+			case about.member != nil && !pred.value.isIdentity() && strings.ContainsRune(text, ':'):
+				earlier := p.names.schema.leafType(pred.leaf).members[:about.member.place-1]
+				if slices.ContainsFunc(earlier, func(t leafType) bool {
+					return t.Base() == cambium.BaseTypeIdentityRef || t.Base() == cambium.BaseTypeInstanceIdentifier
+				}) {
+					texts = append(texts, text)
+				}
+			}
+		}
+	}
+	return texts
+}
+
 // hasAmbiguousKeys reports whether the usual form of a key can have another meaning.
 func (p *instancePath) hasAmbiguousKeys() bool {
 	for _, n := range p.nodes {
 		for _, pred := range n.preds {
-			if slices.ContainsFunc(pred.value.allReadings(), isWritten) {
+			if slices.ContainsFunc(pred.value.allReadings(), needsJSONForm) {
 				return true
 			}
 		}

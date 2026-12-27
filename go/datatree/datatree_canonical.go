@@ -182,6 +182,7 @@ type valueReader struct {
 	text      string
 	isDefault bool // the text is a default in a schema
 	isKey     bool // the text is the value of a key in an instance-identifier
+	onlyXML   bool // spell has to select only the form in XML
 }
 
 // token returns the value as the JSON_IETF token of a type that is not a union or
@@ -255,7 +256,7 @@ func (r *valueReader) read(t *leafType, check bool) (v leafValue, valid bool, er
 	}
 	var readings []leafValue
 	isForm := func(v leafValue, m *leafType) bool { // that has to be kept
-		if !v.isIdentity() && v.details().path == nil && !r.isKey || v.details().written != nil {
+		if !v.isIdentity() && v.details().path == nil || needsJSONForm(v) {
 			return false
 		}
 		return t.ordered && !r.isKey && len(readings) > 0 || r.isAmbiguous(v, m, t.members[:m.place-1])
@@ -363,6 +364,9 @@ func (r *valueReader) readAs(t *leafType, check bool) (v leafValue, valid bool, 
 			v = leafValue{token: jsonStringToken(path.text), about: &valueDetails{member: t.value.member, path: path}}
 			if _, isXML := r.names.scope.(*xmlNSScope); path.hasAmbiguousKeys() || isXML && path.open {
 				v = r.keep(v) // only the document tells what the prefixes of an unknown path mean
+			} else if v.declaresPrefixOfKey() {
+				v = r.keep(v)
+				v.about.written.onlyXML = true
 			}
 		}
 		return v, valid, err

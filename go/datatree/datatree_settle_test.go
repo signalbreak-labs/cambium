@@ -465,6 +465,21 @@ func TestOutputKeepsStringKeyOfPath(t *testing.T) {
  leaf r {type instance-identifier;}`,
 			`{"m:o":[{"k":"q:up","i":"up"}],"m:r":"/m:o[k='q:up'][i='m:up']"}`, `<r xmlns="urn:m" xmlns:q2="urn:m">/q2:o[q2:k='q:up'][q2:i='q2:up']</r>`,
 		},
+		"other key as it is written": {
+			ids + `leaf t {type string;} list o {key "k n"; leaf k {type union {type identityref {base base;} type string;}} leaf n {type union {type leafref {path "/q:t";} type uint8;}}}
+ leaf-list r {type instance-identifier;}`,
+			`{"m:o":[{"k":"q:up","n":7}],"m:r":["/m:o[k='q:up'][n='7']"]}`, `<r xmlns="urn:m" xmlns:q1="urn:m">/q1:o[q1:k='q:up'][q1:n='7']</r>`,
+		},
+		"other key of a path in a key": {
+			ids + `leaf t {type string;} list o {key "k n"; leaf k {type union {type identityref {base base;} type string;}} leaf n {type union {type leafref {path "/q:t";} type uint8;}}}
+ leaf-list r {type instance-identifier;} leaf-list s {type instance-identifier;}`,
+			`{"m:o":[{"k":"q:up","n":7}],"m:r":["/m:o[k='q:up'][n='7']"],"m:s":["/m:r[.=\"/m:o[k='q:up'][n='7']\"]"]}`, `<s xmlns="urn:m" xmlns:q1="urn:m">/q1:r[.="/q1:o[q1:k='q:up'][q1:n='7']"]</s>`,
+		},
+		"prefix of no module": {
+			`identity base; identity up {base base;} list l {key "s n"; leaf s {type union {type identityref {base base;} type string;}} leaf n {type union {type string {pattern '2[.]5';} type decimal64 {fraction-digits 2;}}}}
+ leaf r {type instance-identifier;}`,
+			`{"m:l":[{"s":"z:up","n":"2.5"}],"m:r":"/m:l[s='z:up'][n='2.5']"}`, `<r xmlns="urn:m" xmlns:q="urn:m">/q:l[q:s='z:up'][q:n='2.5']</r>`,
+		},
 		"always a string": {
 			`list l {key "s e"; leaf s {type string;} leaf e {type enumeration {enum "q:up";}}} leaf r {type instance-identifier;}`,
 			`{"m:l":[{"s":"q:up","e":"q:up"}],"m:r":"/m:l[s='q:up'][e='q:up']"}`, `<r xmlns="urn:m" xmlns:q="urn:m">/q:l[q:s='q:up'][q:e='q:up']</r>`,
@@ -472,11 +487,15 @@ func TestOutputKeepsStringKeyOfPath(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			mods := loadModules(t, []string{`module m {yang-version 1.1; namespace "urn:m"; prefix q; ` + tc.body + `}`}, "m")
-			tree := parseModules(t, mods, datatree.FormatJSONIETF, tc.doc)
+			doc := strings.ReplaceAll(tc.doc, "[n='7']", "[n='007']") // not its canonical form
+			tree := parseModules(t, mods, datatree.FormatJSONIETF, doc)
 			if err := tree.Validate(); err != nil {
 				t.Fatal(err)
 			}
-			_, xml := serializeTree(t, tree)
+			json, xml := serializeTree(t, tree)
+			if json != tc.doc {
+				t.Errorf("got %s, want %s", json, tc.doc)
+			}
 			if !strings.Contains(xml, tc.xml) {
 				t.Errorf("got %s, want it to have %s", xml, tc.xml)
 			}

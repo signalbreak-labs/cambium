@@ -208,7 +208,7 @@ on the device. Verify those patterns separately.
   `"../on or ../b"` does not need to know about `b` if the data has `on`. A leaf that is not
   decided yet can count as one that a predicate selects, even if it could never do so. So
   `"count(../*[x or y]) = 1"` needs to know about all the leaves beside it. A predicate that
-  is only a path of names, such as `[x]`, never selects a leaf, so `"count(../*[x]) = 1"`
+  is only a relative path of child names, such as `[x]`, never selects a leaf, so `"count(../*[x]) = 1"`
   does not.
 
   `Validate` does not add defaults, so data that was valid before can violate a
