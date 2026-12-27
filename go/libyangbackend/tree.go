@@ -369,7 +369,8 @@ func (n NodeRef) Schema() (SchemaNodeRef, error) {
 	return ref, nil
 }
 
-// Children returns the immediate children in declaration order.
+// Children returns the immediate children in declaration order. It is empty for
+// anydata and anyxml, use Select to get nodes in their content.
 func (n NodeRef) Children() (DataSiblings, error) {
 	if err := n.assertValid("children"); err != nil {
 		return DataSiblings{}, err
@@ -518,7 +519,8 @@ func (t *DataTree) RootNodes() (DataSiblings, error) {
 }
 
 // UserOrderedView is a read-only positional view of an ordered-by user list or
-// leaf-list. Its positions are those that UserOrderedList takes.
+// leaf-list. Its positions are those that UserOrderedList takes. That handle
+// finds no entries of a list at the top level or directly in anydata.
 type UserOrderedView struct {
 	entry NodeRef // any entry of the list
 }

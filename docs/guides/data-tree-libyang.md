@@ -531,6 +531,9 @@ if err := list.MoveBefore(2, 0); err != nil {
 }
 ```
 
+The handle needs a parent node. For a list at the top level or directly in
+`anydata`, moves fail with `CAMBIUM_E0005`, because it finds no entries.
+
 For a read-only view, `NodeRef.AsUserOrdered` returns a `UserOrderedView`
 (positional `Len`/`Get`/`Iter`/`FindByKey`) for user-ordered targets, and
 `ok=false` with no error for system-ordered ones. This is the mechanism behind
