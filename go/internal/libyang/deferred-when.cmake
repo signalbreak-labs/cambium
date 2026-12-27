@@ -5894,7 +5894,7 @@ cam_union_member(const struct ly_ctx *ctx, const struct lysc_type_union *type, u
     return (rc == LY_EINCOMPLETE) ? LY_SUCCESS : rc;
 }
 
-/* Give the value of a union the first type that accepts its text. */
+/* Give the value of a union the first type that accepts its text. A path stays as it is. */
 LY_ERR
 cam_union_reset(const struct ly_ctx *ctx, struct lyd_value *value)
 {
@@ -5903,6 +5903,9 @@ cam_union_reset(const struct ly_ctx *ctx, struct lyd_value *value)
     uint32_t i, round;
     LY_ERR rc;
 
+    if (type_u->basetype != LY_TYPE_UNION) {
+        return LY_SUCCESS;
+    }
     for (round = 0; round <= LY_ARRAY_COUNT(type_u->types); ++round) {
         if (!cam_union_try(type_u, value->subvalue, round, &i)) {
             continue;

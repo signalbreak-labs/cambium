@@ -480,6 +480,24 @@ func TestOptionalReferenceToUnion(t *testing.T) {
 	checkSelect(t, parseContainer(t, ctx, "<r>+1</r>"), "deref(/m:c/r)", nil)
 }
 
+// The value of a reference that needs no instance is a path here, not a union. Without a
+// target, it was read like a union.
+func TestOptionalReferenceToPath(t *testing.T) {
+	for _, typ := range []string{
+		`leafref {path "../t"; require-instance false;}`,
+		`union {type leafref {path "../t"; require-instance false;} type boolean;}`,
+	} {
+		ctx := unionContext(t, `leaf z {type string;} leaf t {type instance-identifier;} leaf r {type `+typ+` default "/m:c/m:z";}`)
+		for _, tc := range []struct{ doc, want string }{
+			{`<z>z</z><r xmlns:m="urn:m">/m:c/m:z</r>`, `<z>z</z><r xmlns:m="urn:m">/m:c/m:z</r>`},
+			{`<z>z</z>`, `<z>z</z><r xmlns:m="urn:m">/m:c/m:z</r>`},
+			{`<z>z</z><t xmlns:m="urn:m">/m:c/m:z</t><r xmlns:m="urn:m">/m:c/m:z</r>`, `<z>z</z><t xmlns:m="urn:m">/m:c/m:z</t><r xmlns:m="urn:m">/m:c/m:z</r>`},
+		} {
+			checkValidation(t, ctx, b.FormatXML, tc.doc, tc.want)
+		}
+	}
+}
+
 // The identity of a value can be in a union that another union refers to.
 func TestDerivedFromReferenceToUnion(t *testing.T) {
 	ctx := unionContext(t, `leaf u {type union {type leafref {path "/m:absent";} type identityref {base base;}}}
