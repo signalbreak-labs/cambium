@@ -4926,6 +4926,48 @@ replace_once([=[
     return cam_find_schema(parent, mod, name, name_len, options);
 }
 ]=])
+# The content of anydata is data of its own (RFC 7950 section 7.10). An absolute path from
+# there went to the nodes outside of it.
+replace_once([=[
+const struct lyd_node *
+lyxp_node_first_doc_root_child(const struct lyd_node *cur_node, const struct lyd_node *tree)
+{
+]=] [=[
+/* The top-level node above the node in the data that it is in. */
+static const struct lyd_node *
+cam_top_node(const struct lyd_node *node)
+{
+    while (node->parent && !(node->parent->schema && (node->parent->schema->nodetype & LYD_NODE_ANY))) {
+        node = node->parent;
+    }
+    return node;
+}
+
+const struct lyd_node *
+lyxp_node_first_doc_root_child(const struct lyd_node *cur_node, const struct lyd_node *tree)
+{
+]=])
+replace_once([=[
+        /* search in all the trees */
+        first = lyd_first_sibling(top_node);
+]=] [=[
+        /* search in all the trees */
+        first = lyd_first_sibling(cam_top_node(cur_node));
+]=])
+replace_once([=[
+        while (tree->parent) {
+            tree = tree->parent;
+        }
+        tree = lyd_first_sibling(tree);
+]=] [=[
+        while (tree->parent) {
+            tree = tree->parent;
+        }
+        if (cur_node && cam_top_node(cur_node)->parent) {
+            tree = cam_top_node(cur_node);
+        }
+        tree = lyd_first_sibling(tree);
+]=])
 file(WRITE "${xpath}" "${source}")
 
 # Implicit nodes were added, and their conditions resolved, for each module and
@@ -6383,23 +6425,19 @@ cam_has_default(const struct lyd_node *node, const struct lysc_value *dflt)
     const struct lyplg_type *plugin = LYSC_GET_TYPE_PLG(type->plugin_ref);
     struct lyd_value other = {0};
     struct ly_err_item *err = NULL;
+    uint32_t *prev_lo, temp_lo = 0;
     ly_bool equal, stored;
     LY_ERR rc;
 
-    if (lysc_value_cmp(node->schema, node, dflt, lyd_get_value(node))) {
-        return 0;
-    } else if (value->realtype->basetype != LY_TYPE_UNION) {
-        return 1;
-    }
-
-    /* the member type can be a union as well, also that of the target of a leafref */
+    prev_lo = ly_temp_log_options(&temp_lo);
     rc = plugin->store(ctx, type, dflt->str, strlen(dflt->str) * 8, 0, LY_VALUE_SCHEMA_RESOLVED, dflt->prefixes,
             LYD_HINT_SCHEMA, node->schema, &other, NULL, &err);
     stored = !rc || (rc == LY_EINCOMPLETE);
     if (stored) {
-        /* an optional leafref does not tell that its target decides about the member type */
-        rc = plugin->validate_tree(ctx, type, node, node, &other, &err);
+        /* the nodes around it can decide about the member type and the text */
+        rc = cam_can_change(type) ? plugin->validate_tree(ctx, type, node, node, &other, &err) : LY_SUCCESS;
     }
+    ly_temp_log_options(prev_lo);
     ly_err_free(err);
     equal = !rc && !LYSC_GET_TYPE_PLG(value->realtype->plugin_ref)->compare(ctx, value, &other);
     if (stored) {

@@ -374,7 +374,9 @@ out, err := tree.Serialize(cambium.FormatXML, flags)
 
 `FormatLYB` serializes to libyang's compact binary format, which round-trips
 through `Parse(cambium.FormatLYB, ...)` with a compatible build, except for what
-`WithDefaultsTrim` leaves out. Only read LYB
+`WithDefaultsTrim` leaves out. LYB does not tell a JSON string such as `"1"` in a union
+from the number `1`. For a `leafref` with `require-instance false`, validation after reading
+can turn one into the other if its target is the number. Only read LYB
 that a compatible build wrote with the same schemas and that is not damaged:
 the reader does not check it completely, and wrong data can end the process.
 
