@@ -899,15 +899,22 @@ func TestValidatePendingTextFromRoot(t *testing.T) {
 }
 
 // Validation does not resolve conditions inside anydata, so a condition that
-// reads the text of anydata has nothing to wait for.
+// reads the text or the nodes of anydata has nothing to wait for.
 func TestValidateAnydataText(t *testing.T) {
 	for _, tc := range []struct{ expr, text, err string }{
 		{"contains(/m:any, 'x1')", "x1", ""},
 		{"contains(/m:any, 'x1')", "x2", "not satisfied"},
 		{"contains(/m:any/m:p, 'x1')", "x1", ""},
 		{"contains(/m:any/m:p, 'x1')", "x2", "not satisfied"},
-		// Selecting a node checks its own condition.
-		{"/m:any/m:p/m:x = 'x1'", "x1", "Unresolved"},
+		// Data inside anydata does not belong to the node with the condition.
+		{"contains(/m:any, 'y1')", "x1</x></p><y>y1</y><p><x>", ""},
+		{"contains(/m:any/m:y, 'y1')", "x1</x></p><y>y1</y><p><x>", ""},
+		{"/m:any/m:y = 'y1'", "x1</x></p><y>y1</y><p><x>", ""},
+		{"not(/m:any/m:y)", "x1</x></p><y>y1</y><p><x>", "not satisfied"},
+		// The conditions of such data are not evaluated.
+		{"/m:any/m:p/m:x = 'x1'", "x1", ""},
+		{"/m:any/m:p/m:x = 'x1'", "x2", "not satisfied"},
+		{"/m:any//m:x = 'x1' and count(//m:x) = 1", "x1", ""},
 	} {
 		t.Run(tc.expr+" "+tc.text, func(t *testing.T) {
 			ctx := constraintContext(t, "m", fmt.Sprintf(`module m {

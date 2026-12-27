@@ -1405,6 +1405,34 @@ cam_is_hidden(const struct lyd_node *node)
 /* Whether the evaluation of a type has met a node whose condition is not decided. */
 static THREAD_LOCAL ly_bool cam_met_pending;
 
+/* The node that has the data in which a node is validated: anydata, or one with mounted
+ * data. NULL is the document. */
+static const struct lyd_node *
+cam_validated_in(const struct lyd_node *node)
+{
+    if (!node) {
+        /* the document root, which is the context of a condition on a top-level uses */
+        return NULL;
+    }
+    while (node->parent && !(node->flags & LYD_EXT) &&
+            !(node->parent->schema && (node->parent->schema->nodetype & LYD_NODE_ANY))) {
+        node = node->parent;
+    }
+    return node->parent;
+}
+
+/* Whether validation still has to evaluate the condition of a node. It never does that
+ * inside anydata. */
+static ly_bool
+cam_when_pending(const struct lyd_node *node)
+{
+    if (!node->schema || (node->flags & LYD_WHEN_TRUE) || !lysc_has_when(node->schema)) {
+        return 0;
+    }
+    node = cam_validated_in(node);
+    return !node || !node->schema || !(node->schema->nodetype & LYD_NODE_ANY);
+}
+
 static ly_bool
 cam_when_hides(const struct lyxp_set *set, const struct lyd_node *node)
 {
@@ -1418,7 +1446,7 @@ cam_when_hides(const struct lyxp_set *set, const struct lyd_node *node)
 
     /* A missing mandatory node is represented by an opaque dummy. */
     schema = lyd_node_schema(node);
-    if (schema && cam_when_governs(set->when, schema)) {
+    if (schema && cam_when_governs(set->when, schema) && (cam_validated_in(node) == cam_validated_in(set->when_node))) {
         return 1;
     }
     schema = lyd_node_schema(set->when_node);
@@ -1854,7 +1882,7 @@ replace_once([=[
         return LY_ENOT;
     }
     if (node != set->when_node) {
-        ly_bool pending = !(node->flags & LYD_WHEN_TRUE) && lysc_has_when(schema);
+        ly_bool pending = cam_when_pending(node);
 
         if (cam_when_hides(set, node)) {
             return LY_ENOT;
@@ -1868,9 +1896,7 @@ replace_once([=[
                 if (cam_when_hides(set, p)) {
                     return LY_ENOT;
                 }
-                if (!(p->flags & LYD_WHEN_TRUE) && lysc_has_when(p->schema)) {
-                    pending = 1;
-                }
+                pending |= cam_when_pending(p);
             }
         }
         if (pending && !(options & LYXP_IGNORE_WHEN)) {
@@ -2566,8 +2592,7 @@ replace_once([=[
             /* when check */
             if ((sub->flags & CAM_HIDDEN) || ((search || (sub != set->when_node)) && cam_when_hides(set, sub))) {
                 continue;
-            } else if ((sub != set->when_node) && sub->schema && lysc_has_when(sub->schema) &&
-                    !(sub->flags & LYD_WHEN_TRUE)) {
+            } else if ((sub != set->when_node) && cam_when_pending(sub)) {
                 if (!(options & LYXP_IGNORE_WHEN)) {
                     ret = LY_EINCOMPLETE;
                     goto cleanup;
@@ -3281,14 +3306,14 @@ replace_once([=[
 ]=])
 replace_once([=[
     if (node != set->when_node) {
-        ly_bool pending = !(node->flags & LYD_WHEN_TRUE) && lysc_has_when(schema);
+        ly_bool pending = cam_when_pending(node);
 ]=] [=[
     if ((node_type == LYXP_NODE_TEXT) && cam_when_hides(set, node)) {
         /* a dummy context node has no value */
         return LY_ENOT;
     }
     if (node != set->when_node) {
-        ly_bool pending = !(node->flags & LYD_WHEN_TRUE) && lysc_has_when(schema);
+        ly_bool pending = cam_when_pending(node);
 ]=])
 replace_once("                (axis == LYXP_AXIS_FOLLOWING) || (axis == LYXP_AXIS_PRECEDING)) {
             for ("
@@ -4295,20 +4320,6 @@ cast_string_recursive(]=] [=[
 /**
  * @brief Cast an element into a string.
 ]=] [=[
-static const struct lyd_node *
-cam_validated_in(const struct lyd_node *node)
-{
-    if (!node) {
-        /* the document root, which is the context of a condition on a top-level uses */
-        return NULL;
-    }
-    while (node->parent && !(node->flags & LYD_EXT) &&
-            !(node->parent->schema && (node->parent->schema->nodetype & LYD_NODE_ANY))) {
-        node = node->parent;
-    }
-    return node->parent;
-}
-
 /* Whether a node or a node below it has text that the expression can access. */
 static ly_bool
 cam_has_text(const struct lyd_node *node, const struct lyxp_set *set)
