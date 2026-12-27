@@ -25,7 +25,7 @@ import (
 // An unimplemented function, a prefix that does not resolve in a node name or in
 // an argument of derived-from(), and a need for the content of anydata return an
 // error; the caller skips the check rather than risk a wrong verdict. For names
-// in the literals of a comparison see textAs.
+// in the literals of a comparison see textFor.
 
 // xnode is an XML-data-model view of a data node, with parent links for the
 // parent/ancestor axes.
@@ -185,6 +185,7 @@ type dataView struct {
 	root   *xnode
 	schema *schemaSet
 	paths  map[writtenPath]*operandText // paths that the constraints are written with
+	names  map[writtenIdentity]string   // texts of identities in the constraints
 	sets   map[setStart]*nodeSet
 
 	spelt []spelling // the values that spell looks at
@@ -201,7 +202,7 @@ type dataView struct {
 // view returns the view of a tree in which everything is settled. filling tells that
 // ApplyDefaults has added all defaults, and still has to decide which ones are in use.
 func (t *Tree) view(filling bool) (*dataView, error) {
-	v := &dataView{root: &xnode{}, schema: t.schema, paths: make(map[writtenPath]*operandText), sets: make(map[setStart]*nodeSet), filling: filling}
+	v := &dataView{root: &xnode{}, schema: t.schema, paths: make(map[writtenPath]*operandText), names: make(map[writtenIdentity]string), sets: make(map[setStart]*nodeSet), filling: filling}
 	v.root.kids = v.build(t.schema.level(cambium.SchemaNodeRef{}), t.roots, v.root)
 	v.root.setOrder(orderGap)
 	if err := v.settle(); err != nil {
@@ -314,13 +315,14 @@ const (
 )
 
 type xval struct {
-	kind  xkind
-	ns    []*xnode
-	more  int64 // place of the first node that the node-set can have besides ns, or 0
-	s     string
-	parts []textPart // of s, which is text of the expression if it has none
-	n     float64
-	b     bool
+	kind    xkind
+	ns      []*xnode
+	more    int64 // place of the first node that the node-set can have besides ns, or 0
+	s       string
+	parts   []textPart // of s, which is text of the expression if it has none
+	literal bool       // s is a literal of the expression, in which names are resolved
+	n       float64
+	b       bool
 }
 
 func boolVal(b bool) xval   { return xval{kind: kBool, b: b} }
@@ -337,10 +339,8 @@ type textPart struct {
 // whole reports whether the part of a leaf is all of its text.
 func (p textPart) whole() bool { return p.s == p.leaf.value }
 
-// named reports whether the part is from an identityref or instance-identifier.
-func (p textPart) named() bool {
-	return p.leaf != nil && (p.leaf.isIdentity() || p.leaf.details().path != nil)
-}
+// named reports whether the part is from an instance-identifier.
+func (p textPart) named() bool { return p.leaf != nil && p.leaf.details().path != nil }
 
 // isCut reports whether a function has left out some of a text with names. How much there
 // is of it depends on the names.
@@ -658,6 +658,9 @@ func (ev *evaluator) appendText(parts []textPart, n *xnode) ([]textPart, error) 
 		return nil, ev.unknownUntil(&n.inUse.question)
 	case n.open != nil:
 		return nil, ev.unknownUntil(&n.open.question)
+	case n.isIdentity():
+		text, err := ev.prefixedName(n)
+		return append(parts, textPart{s: text, leaf: n}), err
 	case n.leaf:
 		return append(parts, textPart{s: n.value, leaf: n}), nil
 	case n.hasContent():
@@ -701,7 +704,7 @@ func (ev *evaluator) eval(e xExpr, c ectx) (xval, error) {
 	case *xNumber:
 		return numVal(x.v), nil
 	case *xLiteral:
-		return strVal(x.s), nil
+		return xval{kind: kStr, s: x.s, literal: true}, nil
 	case *xNeg:
 		v, err := ev.evalScalar(x.x, c)
 		if err != nil {
@@ -846,7 +849,8 @@ type operand struct {
 	operandText
 	kind    nameKind
 	leaf    *xnode // that the operand is, or nil
-	literal bool   // the text is from nodes only
+	literal bool   // the text is a literal of the expression, in which a name can be resolved
+	ofNodes bool   // it is from nodes only
 	isNum   bool   // not a text
 	num     float64
 	hasNum  bool // num is the number that the text means
@@ -868,7 +872,7 @@ type operands struct {
 	value  xval
 	ready  []*operand              // of nodes that do not keep it themselves
 	scalar *operand                // the only operand if value is not a node-set
-	texts  [nameKinds]*operandText // the meanings of scalar, see textAs
+	texts  [nameKinds]*operandText // the meanings of scalar, see textFor
 }
 
 func (ev *evaluator) operands(v xval) operands {
@@ -905,7 +909,7 @@ func (s *operands) at(i int) *operand {
 	o := &operand{opaque: true}
 	if v, err := s.ev.stringValue(n); err == nil {
 		o = s.ev.textOperand(v)
-		o.literal = true // also if it is empty
+		o.ofNodes = true // also if it is empty
 	}
 	if s.ready == nil {
 		s.ready = make([]*operand, s.count)
@@ -914,10 +918,15 @@ func (s *operands) at(i int) *operand {
 	return o
 }
 
-// textAs returns the text of o, which is one of the operands, for a comparison with a
-// value of the given kind (see operandText).
-func (s *operands) textAs(o *operand, kind nameKind) (*operandText, error) {
-	if kind == noNames || o.literal {
+// textFor returns the text of o, which is one of the operands, for a comparison with other
+// (see operandText).
+func (s *operands) textFor(o, other *operand) (*operandText, error) {
+	kind := other.kind
+	switch {
+	case o.kind == identityName && kind == noNames && !other.literal:
+		text, err := s.ev.prefixedName(o.leaf)
+		return &operandText{text: text}, err
+	case kind == noNames || o.ofNodes || kind == identityName && !o.literal:
 		return &o.operandText, nil
 	}
 	if s.texts[kind] == nil { // o is the scalar, as text of the expression is no node
@@ -1027,11 +1036,11 @@ func (s *operands) equal(l *operand, right *operands, r *operand) (bool, error) 
 	if l.kind == otherNames || r.kind == otherNames {
 		return s.ev.compareForms(l, r)
 	}
-	lt, err := s.textAs(l, r.kind)
+	lt, err := s.textFor(l, r)
 	if err != nil {
 		return false, err
 	}
-	rt, err := right.textAs(r, l.kind)
+	rt, err := right.textFor(r, l)
 	if err != nil {
 		return false, err
 	}

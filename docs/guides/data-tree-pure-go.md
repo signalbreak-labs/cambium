@@ -268,21 +268,25 @@ Within the supported subset, validation applies the following RFC 7950 rules.
   prefix in the string is one of the module that the expression is written in,
   not of the document. The same holds for a comparison with an
   instance-identifier, and for both types inside a union. The name of an import is no
-  prefix. The text of a node is no such string: a leaf of type `string` with the text
-  `ianaift:lag` is not equal to that identity, but one with `iana-if-type:lag` is.
-- **Strings made from nodes** — a string with the unchanged text of one node is compared like
-  the node itself: `string(../if:type) = 'ianaift:lag'` is true for that identity, and so are
-  `concat(../if:type, '')` and `substring(../if:type, 1)` in its place. (libyang wants the
-  name of the module in the literal there.) In a string that is put together from more, a
-  name can have two meanings. A comparison is skipped if they do not give the same result:
-  - The text of an identityref or instance-identifier can have prefixes, as in the RFC, or
-    names of modules, as in libyang. `concat(../if:type, '-1')` can be equal to
-    `'ianaift:lag-1'` or to `'iana-if-type:lag-1'`, but not to `'lag-1'`. If `substring()`
+  prefix.
+- **The text of an identityref** (§9.10.3) — it has the prefix that the module of the
+  expression uses, so `string(../if:type)` is `ianaift:lag`. Everything other than a literal is
+  compared with this text: a leaf of type `string` with the text `ianaift:lag` is equal to that
+  identity, and so is `concat('ianaift:', ../name)` if the name is `lag`. A literal
+  need not have a prefix for an identity of the own module, but such a string does.
+  The native backend gives the same results. If the expression does not import the module of
+  the identity, the name of the module is in place of the prefix.
+- **The text of an instance-identifier** — the RFC does not say what it is in an expression. A
+  string with the unchanged text of one node is compared like the node itself. In a string that
+  is put together from more, a name can have two meanings. A comparison is skipped if they do
+  not give the same result:
+  - The text of the node can have prefixes or names of modules. `concat(../ii, '-1')` can be
+    equal to `'/p:id-1'` or to `'/module:id-1'`, but not to `'-1'`. If `substring()`
     cuts such a text, a comparison is always skipped, also if nothing is left of it. So is
     an expression that depends on whether something is left, as in `boolean()`.
   - A prefix from another node can be one, or the name of a module, as in
-    `concat(../prefix, ':lag')`. A prefix that the expression has itself, as in
-    `concat('ianaift:', ../name)`, has only one meaning.
+    `concat('/', ../prefix, ':id')`. A prefix that the expression has itself, as in
+    `concat('/p:', ../name)`, has only one meaning.
 
   The second argument of `derived-from()` and `derived-from-or-self()` can also be an
   identityref node, which stands for its identity. In any other string, the prefix is one of
@@ -383,11 +387,9 @@ several modules. It does **not** yet handle:
   With `LeafRefPredicates` enabled, unsupported predicated leafref paths return an
   error. Operational errors from supported `re-match` expressions are returned;
   unreachable operands of `and`/`or` stay unevaluated.
-- The string-value of an identityref or instance-identifier in XPath functions.
-  `starts-with()`, `string-length()`, and the like read it in its JSON_IETF form, not with
-  the prefixes that RFC 7950 §9.10.3 and §9.13.2 define, so they can give a **wrong
-  result**. Compare the node itself, or use `derived-from-or-self()` for an
-  identityref.
+- The string-value of an instance-identifier in XPath functions. `starts-with()`,
+  `string-length()`, and the like read it in its JSON_IETF form, not with prefixes as in
+  XML. Compare the node itself.
 - An index for the lists in XPath expressions. A `must` or `when` with a path such as
   `/m:l[m:k=current()/../m:next]` looks at each entry of the list. If each entry has such
   a condition, the time of `Validate` and `ApplyDefaults` grows with the square of the
@@ -395,7 +397,7 @@ several modules. It does **not** yet handle:
 - The prefixes of a submodule. A prefix in an expression is looked up among the
   imports of the main module and then of all its submodules. The prefix that a
   submodule declares in `belongs-to` is not known, so an expression that depends on
-  it is skipped. If a submodule and its main module use one prefix for two different
+  it is skipped, also if it reads the text of an identityref. If a submodule and its main module use one prefix for two different
   modules, an expression in the submodule gets the module of the main one, which can
   give a **wrong result**.
 

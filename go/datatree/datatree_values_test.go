@@ -202,15 +202,18 @@ func TestIdentityWithUnresolvedXMLPrefix(t *testing.T) {
 }`, must),
 		}, "fm", "m")
 	}
-	for decl, tc := range map[string]struct{ violation, derived string }{
-		``:                   {"not an identity", "false"},
-		` xmlns:fm="urn:zz"`: {"not an identity", "false"},
-		` xmlns:fm="urn:fm"`: {"", "true"},
+	// The expression has the prefix f, so "fm:one" is the text of a string only.
+	for decl, tc := range map[string]struct{ violation, derived, text string }{
+		``:                   {"not an identity", "false", "fm:one"},
+		` xmlns:fm="urn:zz"`: {"not an identity", "false", "fm:one"},
+		` xmlns:fm="urn:fm"`: {"", "true", "f:one"},
 	} {
 		checkViolation(t, load(t, "true()"), datatree.FormatXML, `<id xmlns="urn:m"`+decl+`>fm:one</id>`, tc.violation)
 		checkXPath(t, load, datatree.FormatXML, `<u xmlns="urn:m"`+decl+`>fm:one</u><z xmlns="urn:m">z</z>`, []xpathCase{
 			{"derived-from(../u, 'f:base')", tc.derived},
-			{"../u = 'fm:one'", "true"},
+			{"../u = '" + tc.text + "'", "true"},
+			{"string(../u) = '" + tc.text + "'", "true"},
+			{"../u = 'fm:one' and ../u = 'f:one'", "false"},
 		})
 	}
 }

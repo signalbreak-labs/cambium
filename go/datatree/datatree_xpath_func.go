@@ -58,7 +58,10 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		b, err := args[0].toBool()
 		return boolVal(b == (x.name == "boolean")), err
 	case "string":
-		return joinText(args[0].textParts()), arity(1)
+		if err := arity(1); err != nil || args[0].kind == kStr {
+			return args[0], err
+		}
+		return joinText(args[0].textParts()), nil
 	case "number":
 		return numVal(args[0].toNum()), arity(1)
 	case "count":
@@ -213,7 +216,7 @@ func takesScalar(function string, i int) bool {
 	switch function {
 	case "string", "number", "contains", "starts-with", "string-length", "concat", "substring", "floor", "ceiling", "round", "re-match":
 		return true
-	case "bit-is-set", "derived-from", "derived-from-or-self":
+	case "bit-is-set":
 		return i == 1
 	}
 	return false
@@ -244,13 +247,26 @@ func (ev *evaluator) evalDerivedFrom(value, name xval, orSelf bool) (xval, error
 	return boolVal(false), unknown
 }
 
-// identityOf returns the identity that a string names. The text of an identityref means
-// what the node means. In any other one the prefix is one of the module that the
-// expression is written in, also if a node has the text (RFC 7950 section 10.4.1).
+// identityOf returns the identity that a string names. An identityref node stands for its
+// identity. In any string the prefix is one of the module that the expression is written
+// in, also if a node has the text (RFC 7950 section 10.4.1).
 func (ev *evaluator) identityOf(name xval) (cambium.Identity, bool, error) {
-	if o := ev.textOperand(name); o.kind == identityName {
-		return o.leaf.details().identity, true, nil
-	} else if o.kind != noNames {
+	if name.kind == kNodeset {
+		n, err := name.first()
+		if n != nil && n.isText {
+			n = n.parent
+		}
+		if n != nil && n.inUse == nil && n.open == nil && n.isIdentity() {
+			return n.details().identity, true, nil
+		}
+		if err == nil {
+			name, err = ev.scalar(name)
+		}
+		if err != nil {
+			return cambium.Identity{}, false, err
+		}
+	}
+	if slices.ContainsFunc(name.parts, textPart.named) {
 		return cambium.Identity{}, false, errUnknown
 	}
 	prefix, local, ok := cutQualifier(name.s)

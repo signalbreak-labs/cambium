@@ -14,11 +14,17 @@ import (
 
 // Names in comparisons. The names in the value of an identityref or
 // instance-identifier are module names, as in JSON_IETF, but those in an
-// expression are prefixes of the module that it is written in (RFC 7950 §6.4.1,
-// §9.10.3). What a name in a string means depends on where it comes from:
+// expression are prefixes of the module that it is written in (RFC 7950 §6.4.1).
+//
+// The text of an identity has the prefix that the module of the expression uses
+// (§9.10.3). All strings are compared with this text, except for a literal of the
+// expression, in which the name is resolved, so that it need not have a prefix.
+//
+// The RFC does not say which text an instance-identifier has in an expression. What a
+// name in a string means for it depends on where the string comes from:
 //   - Text of the expression is resolved for a comparison with such a value.
 //   - Text of nodes is literal, whatever it looks like.
-//   - The text of an identityref or instance-identifier means what the node means.
+//   - The text of an instance-identifier means what the node means.
 //
 // It makes no difference whether a function has made the string, as long as it has
 // not changed the text. A function can also put together text from several places, or
@@ -32,7 +38,7 @@ const (
 	noNames      nameKind = iota
 	identityName          // "module:identity"
 	pathName              // an instance-identifier
-	otherNames            // in a string with such a text and more
+	otherNames            // in a string with the text of an instance-identifier and more
 	nameKinds
 )
 
@@ -110,8 +116,8 @@ func (ev *evaluator) resolveText(text string, kind nameKind) (*operandText, erro
 	if mod, ok := ev.module.ResolvePrefix(prefix); ok {
 		t.text = mod.Name() + ":" + local
 	} else if ev.hasSubmodules() {
-		// The prefix can be that of the belongs-to statement of a submodule.
-		t.other = &operandText{text: ev.module.Name() + ":" + local}
+		// The prefix can be that of the belongs-to statement of a submodule, or unknown.
+		t.text, t.other = ofNode+text, &operandText{text: ev.module.Name() + ":" + local}
 	}
 	return t, nil
 }
@@ -133,7 +139,7 @@ func (v xval) markNames() string {
 		for _, c := range []byte(p.s) {
 			switch {
 			case isNameChar(rune(c)):
-				marked = marked || p.leaf != nil
+				marked = marked || p.leaf != nil && !p.leaf.isIdentity() // that has a prefix
 			case c == ':' && marked:
 				b.WriteString(ofNode)
 				fallthrough
@@ -226,7 +232,7 @@ func (n *xnode) asOperand() *operand {
 	if n.operand != nil {
 		return n.operand
 	}
-	o := &operand{operandText: operandText{text: n.value, path: n.details().path}, leaf: n, literal: true}
+	o := &operand{operandText: operandText{text: n.value, path: n.details().path}, leaf: n, ofNodes: true}
 	switch {
 	case n.isIdentity():
 		o.kind, o.text = identityName, n.text()
@@ -239,7 +245,7 @@ func (n *xnode) asOperand() *operand {
 
 // textOperand returns a string as an operand.
 func (ev *evaluator) textOperand(v xval) *operand {
-	if len(v.parts) == 1 && v.parts[0].leaf != nil && v.parts[0].whole() {
+	if len(v.parts) == 1 && v.parts[0].named() && v.parts[0].whole() {
 		return v.parts[0].leaf.asOperand()
 	}
 	if slices.ContainsFunc(v.parts, textPart.named) {
@@ -247,16 +253,50 @@ func (ev *evaluator) textOperand(v xval) *operand {
 		return &operand{operandText: t, kind: otherNames, opaque: !known}
 	}
 	ofExpression := v.parts == nil || slices.ContainsFunc(v.parts, func(p textPart) bool { return p.leaf == nil })
-	return &operand{operandText: operandText{text: v.s}, literal: !ofExpression}
+	return &operand{operandText: operandText{text: v.s}, literal: v.literal && ev.hasKnownPrefix(v.s), ofNodes: !ofExpression}
+}
+
+// hasKnownPrefix reports whether the name in a literal can be resolved.
+func (ev *evaluator) hasKnownPrefix(name string) bool {
+	prefix, _, ok := cutQualifier(name)
+	_, known := ev.module.ResolvePrefix(prefix)
+	return ok && known || ev.hasSubmodules()
+}
+
+// writtenIdentity is an identity in an expression of a module.
+type writtenIdentity struct {
+	module cambium.Module
+	id     cambium.Identity
+}
+
+// prefixedName returns the text that an identity has in the expression.
+func (ev *evaluator) prefixedName(n *xnode) (string, error) {
+	if ev.hasSubmodules() {
+		return "", errUnknown // the prefixes are not known
+	}
+	key := writtenIdentity{module: ev.module, id: n.details().identity}
+	text, ok := ev.names[key]
+	if !ok {
+		text = ev.prefixOf(key.id.Module()) + ":" + key.id.Name()
+		ev.names[key] = text
+	}
+	return text, nil
 }
 
 // compareForms compares two operands of which one is a string that has the text of an
-// identityref or instance-identifier and more.
+// instance-identifier and more.
 func (ev *evaluator) compareForms(l, r *operand) (bool, error) {
 	var texts [2]operandText
 	for i, o := range []*operand{l, r} {
 		texts[i] = o.operandText
-		if o.kind == identityName || o.kind == pathName {
+		switch o.kind {
+		case identityName:
+			text, err := ev.prefixedName(o.leaf)
+			if err != nil {
+				return false, err
+			}
+			texts[i] = operandText{text: text}
+		case pathName:
 			t, known := ev.forms([]textPart{{s: o.leaf.value, leaf: o.leaf}})
 			if !known {
 				return false, errUnknown
@@ -271,9 +311,8 @@ func (ev *evaluator) compareForms(l, r *operand) (bool, error) {
 	return equal, err
 }
 
-// forms returns a string that has the text of an identityref or instance-identifier in
-// it. The names in that are prefixes of the expression in RFC 7950 (§9.10.3, §9.13.2),
-// but names of modules in libyang. known is false if a function has cut such a text, as
+// forms returns a string that has the text of an instance-identifier in it. The names in
+// that are prefixes in RFC 7950 (§9.13.2), but names of modules in libyang. known is false if a function has cut such a text, as
 // it depends on the names where that would be, or if one of the modules is not known.
 func (ev *evaluator) forms(parts []textPart) (t operandText, known bool) {
 	if ev.hasSubmodules() {

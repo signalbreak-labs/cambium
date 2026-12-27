@@ -71,10 +71,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     the string value of several nodes is that of the first in document order.
   - Literals in a comparison with an `identityref` or `instance-identifier` use
     the prefixes of the module that has the expression, also for a union. A
-    name without a prefix belongs to that module. The text of a node has no such
-    prefixes and is compared as it is, also if `string()`, `concat()` or `substring()`
-    returns it unchanged. A comparison is skipped if a function has put together a
-    text in which a name can have two meanings.
+    name without a prefix belongs to that module. The text of an `identityref`
+    has such a prefix, too (RFC 7950 section 9.10.3), and everything other than a
+    literal is compared with it, as in the native backend. A comparison with an
+    `instance-identifier` is skipped if a function has put together a text in
+    which a name can have two meanings.
   - Numbers become strings without an exponent, and text such as `1e3` or `+1`
     is not a number. `round()` and `substring()` follow the rules for fractions.
   - `<` and `>` work between nodes and a boolean, `node()` selects text nodes,
