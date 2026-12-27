@@ -1058,6 +1058,75 @@ func TestDerefKeyWithOtherTextInAnydata(t *testing.T) {
 	}
 }
 
+// Two keys inside anydata that have no type there are the same if they have the same text,
+// and not if they only begin as the same number.
+func TestDerefUnsettledKeyInAnydata(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf n {type int64;} leaf s {type string;}
+ leaf-list u {type union {type leafref {path "/m:n";} type string;} ordered-by user;}
+ list row {key k; ordered-by user; leaf k {type leafref {path "/m:u";}} leaf v {type string;}}
+ list alt {key k; ordered-by user; leaf k {type union {type leafref {path "/m:n";} type leafref {path "/m:s";}}} leaf v {type string;}}
+ leaf p {type instance-identifier {require-instance false;}} anydata a;
+}`)
+	for _, tc := range []struct{ inner, path, want string }{
+		{`"m:u":["+1","01"]`, "/m:row[k='01']/v", "2"},
+		{`"m:u":["+1","01"]`, "/m:row[k='+1']/v", "1"},
+		{`"m:u":["+1","01"]`, "/m:row[k='001']/v", ""},
+		{`"m:u":["+1"]`, "/m:row[k='01']/v", "2"},
+		{`"m:n":"5"`, "/m:alt[k='01']/v", "2"},
+		{`"m:n":"5"`, "/m:alt[k='001']/v", ""},
+		{`"m:s":"+1"`, "/m:alt[k='+1']/v", "1"},
+		{`"m:s":"+1"`, "/m:alt[k='1']/v", ""},
+	} {
+		const rows = `[{"k":"+1","v":"1"},{"k":"01","v":"2"}]`
+		doc := `{"m:a":{` + tc.inner + `,"m:row":` + rows + `,"m:alt":` + rows + `,"m:p":"` + tc.path + `"}}`
+		tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range []string{"1", "2"} {
+			set, err := tree.Select("deref(/m:a/m:p)[. = '" + v + "']")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := len(set.Iter()) == 1; got != (v == tc.want) {
+				t.Errorf("%s: entry %s found: %t, want the entry %q", doc, v, got, tc.want)
+			}
+		}
+		tree.Close()
+	}
+}
+
+// The content of anyxml belongs to the data around it.
+func TestDerefInAnyxml(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf z {type string;} leaf p {type instance-identifier;} anyxml x; anydata a;
+}`)
+	const doc = `{"m:z":"out","m:x":{"m:z":"no","m:p":"/m:z"},"m:a":{"m:z":"in","m:x":{"m:z":"no","m:p":"/m:z"}}}`
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	for expr, want := range map[string]string{"deref(/m:x/m:p)": "/m:z", "deref(/m:a/m:x/m:p)": "/m:a/z"} {
+		set, err := tree.Select(expr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, node := range set.Iter() {
+			path, err := node.Path()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, path)
+		}
+		if len(got) != 1 || got[0] != want {
+			t.Errorf("%s: got %v, want %s", expr, got, want)
+		}
+	}
+}
+
 // A node-set argument can hold the document root, an annotation, a text node,
 // or anydata without content. Some of them have no schema node or no value.
 func TestConstraintOnNodeKinds(t *testing.T) {

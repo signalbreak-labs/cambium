@@ -1021,6 +1021,8 @@ LY_ERR cam_settle_at(const struct lyd_value *value, const struct lyd_node *targe
         struct lyd_value *settled, ly_bool *valid);
 LY_ERR cam_read_at(const struct lyd_value *value, const struct lyd_node *target, const struct lyd_node *tree,
         struct lyd_value *read, ly_bool *same);
+LY_ERR cam_same_text(const struct ly_ctx *ctx, const struct lyd_value *value1, const struct lyd_value *value2,
+        ly_bool *same);
 LY_ERR cam_find_sibling(const struct lyd_node *siblings, const struct lyd_node *wanted, struct lyd_node **match);
 LY_ERR cam_union_member(const struct ly_ctx *ctx, const struct lysc_type_union *type, uint32_t index,
         const struct lyd_value_union *value, struct lyd_value *member);
@@ -1433,6 +1435,17 @@ cam_top_node(const struct lyd_node *node)
     return node;
 }
 
+/* The top-level node above the node in the data that an instance-identifier in it leads
+ * through: the content of anydata, or the document. */
+static const struct lyd_node *
+cam_top_in_anydata(const struct lyd_node *node)
+{
+    while (node->parent && !(node->parent->schema && (node->parent->schema->nodetype == LYS_ANYDATA))) {
+        node = node->parent;
+    }
+    return node;
+}
+
 /* Whether validation still has to evaluate the condition of a node. It never does that
  * inside anydata. */
 static ly_bool
@@ -1684,7 +1697,7 @@ cam_deref(struct lyxp_set *set, const struct lyd_node *node, const struct lysc_t
     } else if (type->basetype != LY_TYPE_UNION) {
         if (type->basetype == LY_TYPE_INST) {
             cam_met_pending = 0;
-            root = cam_top_node(node);
+            root = cam_top_in_anydata(node);
             rc = ly_path_eval(value->target, root->parent ? root : set->tree, NULL, &target);
             LY_CHECK_RET(cam_met_pending && !(options & LYXP_IGNORE_WHEN), LY_EINCOMPLETE);
             rc = rc ? LY_SUCCESS : cam_add_target(set, target, options);
@@ -2468,13 +2481,13 @@ cleanup:
 
 /* Whether the keys of the wanted entry have the same values in the place of the entry.
  * Validation has settled the values of the entry, but not inside anydata, where the text
- * can also change with the type. A value that is not valid there counts as it is. */
+ * can also change with the type. If neither value is valid there, their texts count. */
 static LY_ERR
 cam_compare_wanted(const struct lyd_node *wanted, const struct lyd_node *entry, const struct lyd_node *tree,
         ly_bool *equal)
 {
     const struct ly_ctx *ctx = LYD_CTX(entry);
-    const ly_bool inside = cam_top_node(entry)->parent ? 1 : 0;
+    const ly_bool inside = cam_top_in_anydata(entry)->parent ? 1 : 0;
     const struct lyd_node *key1, *key2;
     const struct lyd_value *value1, *value2;
     struct lyd_value read1, read2;
@@ -2492,13 +2505,14 @@ cam_compare_wanted(const struct lyd_node *wanted, const struct lyd_node *entry, 
             rc = cam_settle_at(value2, key2, tree, &read2, &valid2);
         } else {
             rc = cam_read_at(value1, key2, tree, &read1, &valid1);
-            *equal = valid1;
         }
-        value1 = valid1 ? &read1 : value1;
-        value2 = valid2 ? &read2 : value2;
-        if (!rc && *equal) {
+        if (!rc && inside && !valid1 && !valid2) {
+            rc = cam_same_text(ctx, value1, value2, equal);
+        } else {
             /* the text of values of two types can be the same */
-            *equal = !LYSC_GET_TYPE_PLG(value2->realtype->plugin_ref)->compare(ctx, value1, value2);
+            value2 = valid2 ? &read2 : value2;
+            *equal = valid1 && (valid2 || !inside) &&
+                    !LYSC_GET_TYPE_PLG(value2->realtype->plugin_ref)->compare(ctx, &read1, value2);
         }
         if (valid1) {
             LYSC_GET_TYPE_PLG(read1.realtype->plugin_ref)->free(ctx, &read1);
@@ -2533,7 +2547,7 @@ cam_find_sibling(const struct lyd_node *siblings, const struct lyd_node *wanted,
     if ((rc && (rc != LY_ENOTFOUND)) || !changes || !siblings) {
         return rc;
     }
-    tree = lyd_first_sibling(cam_top_node(siblings));
+    tree = lyd_first_sibling(cam_top_in_anydata(siblings));
     if (!rc) {
         LY_CHECK_RET(cam_compare_wanted(wanted, *match, tree, &equal));
         LY_CHECK_RET(equal, LY_SUCCESS);
@@ -2553,7 +2567,7 @@ cam_find_sibling(const struct lyd_node *siblings, const struct lyd_node *wanted,
         LY_CHECK_GOTO(rc = cam_compare_wanted(wanted, entries.dnodes[i], tree, &equal), cleanup);
         *match = equal ? entries.dnodes[i] : NULL;
     }
-    if (!equal && cam_top_node(siblings)->parent) {
+    if (!equal && cam_top_in_anydata(siblings)->parent) {
         /* the search knows only the text that the keys have now */
         LY_LIST_FOR(lyd_first_sibling(siblings), node) {
             if (node->schema == wanted->schema) {
@@ -5157,6 +5171,29 @@ cam_written_text(const struct ly_ctx *ctx, const struct lyd_value *value, const 
         return lydict_insert(ctx, lyd_value_get_canonical(ctx, value), 0, text);
     }
     return lydict_insert(ctx, value->subvalue->original, LYPLG_BITS2BYTES(value->subvalue->orig_size_bits), text);
+}
+
+/* Whether two values of a leaf were read from the @p same text. LYB data has none, so it
+ * is the canonical one there. */
+LY_ERR
+cam_same_text(const struct ly_ctx *ctx, const struct lyd_value *value1, const struct lyd_value *value2, ly_bool *same)
+{
+    const struct lyd_value *values[] = {value1, value2};
+    const char *texts[] = {NULL, NULL};
+    LY_ERR rc = LY_SUCCESS;
+    int i;
+
+    for (i = 0; !rc && (i < 2); ++i) {
+        if ((values[i]->realtype->basetype == LY_TYPE_UNION) && (values[i]->subvalue->format != LY_VALUE_LYB)) {
+            rc = cam_written_text(ctx, values[i], &texts[i]);
+        } else {
+            rc = lydict_insert(ctx, lyd_value_get_canonical(ctx, values[i]), 0, &texts[i]);
+        }
+    }
+    *same = !rc && (texts[0] == texts[1]); /* both are in the dictionary */
+    lydict_remove(ctx, texts[0]);
+    lydict_remove(ctx, texts[1]);
+    return rc;
 }
 
 static void
