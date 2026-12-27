@@ -1230,41 +1230,56 @@ func TestDerefKeyWithOtherTypeInAnydata(t *testing.T) {
 // The same with paths as keys, which are valid, but have such a string as a key themselves.
 // If it can be a name, the path does not tell how it was written, so no entry is found.
 func TestDerefPathAsKeyInAnydata(t *testing.T) {
-	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+	for _, typ := range []string{"instance-identifier;", "instance-identifier {require-instance false;}",
+		"union {type instance-identifier {require-instance false;} type string;}"} {
+		ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
  identity base; identity red {base base;} leaf n {type identityref {base base;}} leaf u {type uint8;}
  list name {key k; ordered-by user; leaf k {type union {type leafref {path "/m:n";} type string;}}}
+ list fixed {key k; ordered-by user; leaf k {type union {type identityref {base base;} type string;}}}
+ list late {key k; ordered-by user; leaf k {type union {type string {pattern "m:red";} type identityref {base base;} type string;}}}
  list num {key k; ordered-by user; leaf k {type union {type leafref {path "/m:u";} type string;}}}
- list ix {key i; ordered-by user; leaf i {type instance-identifier;} leaf v {type string;}}
+ list plain {key k; ordered-by user; leaf k {type identityref {base base;}}}
+ list ix {key i; ordered-by user; leaf i {type `+typ+`} leaf v {type string;}}
  leaf p {type instance-identifier {require-instance false;}} anydata a;
 }`)
-	for _, tc := range []struct{ list, k1, k2, key, want string }{
-		{"name", "a1:red", "m:red", "a1:red", ""},
-		{"name", "a1:red", "m:red", "m:red", ""},
-		{"name", "a1:red", "m:red", "a2:red", ""},
-		{"num", "01", "+1", "01", "1"},
-		{"num", "01", "+1", "+1", "2"},
-		{"num", "01", "+1", "001", ""},
-		{"num", "blue", "red", "red", "2"},
-	} {
-		doc := `<a xmlns="urn:m" xmlns:m="urn:m" xmlns:a1="urn:m" xmlns:a2="urn:m">`
-		for i, k := range []string{tc.k1, tc.k2} {
-			doc += fmt.Sprintf(`<%[1]s><k>%[2]s</k></%[1]s><ix><i>/m:%[1]s[m:k='%[2]s']</i><v>%[3]d</v></ix>`, tc.list, k, i+1)
-		}
-		doc += fmt.Sprintf(`<p>/m:ix[m:i="/m:%s[m:k='%s']"]/m:v</p></a>`, tc.list, tc.key)
-		tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(doc))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, v := range []string{"1", "2"} {
-			set, err := tree.Select("deref(/m:a/m:p)[. = '" + v + "']")
+		for _, tc := range []struct{ list, k1, k2, key, want string }{
+			{"name", "a1:red", "m:red", "a1:red", ""},
+			{"name", "a1:red", "m:red", "m:red", ""},
+			{"name", "a1:red", "m:red", "a2:red", ""},
+			{"name", "a1:red", "", "m:red", ""},
+			{"fixed", "a1:red", "x:red", "x:red", ""},
+			{"fixed", "a1:red", "", "m:red", ""},
+			{"late", "m:red", "a1:red", "a1:red", ""},
+			{"late", "m:red", "", "a1:red", ""},
+			{"num", "01", "+1", "01", "1"},
+			{"num", "01", "+1", "+1", "2"},
+			{"num", "01", "+1", "001", ""},
+			{"num", "01", "", "+1", ""},
+			{"num", "blue", "red", "red", "2"},
+			{"plain", "a1:red", "", "m:red", "1"},
+		} {
+			doc := `<a xmlns="urn:m" xmlns:m="urn:m" xmlns:a1="urn:m" xmlns:a2="urn:m">`
+			for i, k := range []string{tc.k1, tc.k2} {
+				if k != "" {
+					doc += fmt.Sprintf(`<%[1]s><k>%[2]s</k></%[1]s><ix><i>/m:%[1]s[m:k='%[2]s']</i><v>%[3]d</v></ix>`, tc.list, k, i+1)
+				}
+			}
+			doc += fmt.Sprintf(`<p>/m:ix[m:i="/m:%s[m:k='%s']"]/m:v</p></a>`, tc.list, tc.key)
+			tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(doc))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := len(set.Iter()) == 1; got != (v == tc.want) {
-				t.Errorf("%s: entry %s found: %t, want the entry %q", doc, v, got, tc.want)
+			for _, v := range []string{"1", "2"} {
+				set, err := tree.Select("deref(/m:a/m:p)[. = '" + v + "']")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := len(set.Iter()) == 1; got != (v == tc.want) {
+					t.Errorf("%s %s: entry %s found: %t, want the entry %q", typ, doc, v, got, tc.want)
+				}
 			}
+			tree.Close()
 		}
-		tree.Close()
 	}
 }
 

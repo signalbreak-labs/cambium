@@ -2514,7 +2514,7 @@ cam_same_readings(const struct ly_ctx *ctx, const struct lyd_value *value1, cons
 }
 
 /* Whether the same holds for the keys in two paths. Nothing settles them inside anydata, and
- * if one could be a name or just a string, the path does not tell how it was written. */
+ * if a union accepts names and other values, the path does not tell how it was written. */
 static LY_ERR
 cam_same_path_keys(const struct ly_ctx *ctx, const struct lyd_value *value1, const struct lyd_value *value2, ly_bool *same)
 {
@@ -2542,7 +2542,10 @@ cam_same_path_keys(const struct ly_ctx *ctx, const struct lyd_value *value1, con
                 continue;
             }
             type = ((const struct lysc_node_leaf *)(key1->key ? key1->key : path1[u].node))->type;
-            if ((cam_can_change(type) && cam_type_names_modules(type)) || (!key1->typed != !key2->typed)) {
+            if (type->basetype == LY_TYPE_LEAFREF) {
+                type = ((const struct lysc_type_leafref *)type)->realtype;
+            }
+            if (((type->basetype == LY_TYPE_UNION) && cam_type_names_modules(type)) || (!key1->typed != !key2->typed)) {
                 *same = 0;
             } else if (key1->typed) {
                 LY_CHECK_RET(cam_same_readings(ctx, key1->typed, key2->typed, same));
@@ -2621,15 +2624,19 @@ cam_find_sibling(const struct lyd_node *siblings, const struct lyd_node *wanted,
     struct cam_search search = {0};
     struct lyxp_set format = {.format = LY_VALUE_JSON};
     struct ly_set entries = {0};
+    const struct lysc_type *type;
     const struct lyd_node *key, *tree;
     struct lyd_node *node;
-    ly_bool changes = 0, equal = 0;
+    ly_bool inside, changes = 0, equal = 0;
     uint32_t i;
     LY_ERR rc = LY_SUCCESS;
 
     rc = lyd_find_sibling_first(siblings, wanted, match);
+    inside = siblings && cam_top_in_anydata(siblings)->parent;
     for (key = cam_first_key(wanted); key; key = cam_next_key(key)) {
-        changes |= cam_can_change(((const struct lysc_node_leaf *)key->schema)->type);
+        /* the keys in a path can change there even if the path itself cannot */
+        type = ((const struct lysc_node_leaf *)key->schema)->type;
+        changes |= cam_can_change(type) || (inside && cam_type_names_modules(type));
     }
     if ((rc && (rc != LY_ENOTFOUND)) || !changes || !siblings) {
         return rc;
@@ -2654,7 +2661,7 @@ cam_find_sibling(const struct lyd_node *siblings, const struct lyd_node *wanted,
         LY_CHECK_GOTO(rc = cam_compare_wanted(wanted, entries.dnodes[i], tree, &equal), cleanup);
         *match = equal ? entries.dnodes[i] : NULL;
     }
-    if (!equal && cam_top_in_anydata(siblings)->parent) {
+    if (!equal && inside) {
         /* the search knows only the text that the keys have now */
         LY_LIST_FOR(lyd_first_sibling(siblings), node) {
             if (node->schema == wanted->schema) {
