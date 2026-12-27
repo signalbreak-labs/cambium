@@ -1746,9 +1746,15 @@ func (l *RawUserOrderedList) InsertLast(entry *RawDataTree) error {
 	if err != nil {
 		return err
 	}
-	if rc := C.lyd_insert_sibling(l.entry, node, nil); rc != C.LY_SUCCESS {
+	// lyd_insert_sibling follows the order of the schema. It splits the list if
+	// nodes of the other side of an operation are in front of it.
+	last := C.lyd_first_sibling(l.entry).prev
+	for last.schema != l.entry.schema {
+		last = last.prev
+	}
+	if rc := C.lyd_insert_after(last, node); rc != C.LY_SUCCESS {
 		C.lyd_free_tree(node)
-		return fmt.Errorf("lyd_insert_sibling failed: rc=%d", int(rc))
+		return fmt.Errorf("lyd_insert_after failed: rc=%d", int(rc))
 	}
 	l.owner.changed()
 	return nil

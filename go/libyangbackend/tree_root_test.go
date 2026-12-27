@@ -459,6 +459,10 @@ func TestPathsInBothSides(t *testing.T) {
 	if _, err := bodies.NewPath("/a:r/body", &body, b.NewPathOpts{Output: true}); err != nil {
 		t.Fatal(err)
 	}
+	defaults := parse(b.OpTypeReply, `{"a:r":{}}`)
+	if err := defaults.AddDefaults(b.ImplicitOpts{Output: true}); err != nil {
+		t.Fatal(err)
+	}
 	action := parse(b.OpTypeRPC, `{"a:l":[{"id":"a/r[]","r":{"item":[{"k":1}]}}]}`)
 	filled, value := ctx.NewData(), "5"
 	t.Cleanup(filled.Close)
@@ -506,11 +510,15 @@ func TestPathsInBothSides(t *testing.T) {
 		{"reply, container", reply, "/a:r/entry/k", "e", "", `{"a:r":{"entry":{"k":"e"}}}`},
 		{"both", both, "/a:r/box/x", "5", "", `{"a:r":{"box":{"x":5}}}`},
 		{"both, only in input", both, "/a:r/box/note", "", `"note"`, `"note"`},
+		{"only defaults, invalid key", defaults, "/a:r/num[k='bad']", "", "bad", "bad"},
 		{"both, invalid key", both, "/a:r/num[k='bad']", "", "bad", "bad"},
 		{"both filled, input", filled, "/a:r/box/note", "5", "", `{"a:r":{"box":{"note":"5"}}}`},
 		{"both filled, output", filled, "/a:r/box/x", "5", "", `{"a:r":{"box":{"x":5}}}`},
 		{"other side filled", mostly, "/a:r/box/x", "5", "", `{"a:r":{"box":{"x":5}}}`},
 		{"both filled, in anydata", bodies, "/a:r/body/a:cfg/x", "5", "", "must not descend into anydata"},
+		{"two sides, key of the input", mostly, "/a:r/num[k='bad']", "", "path not found", `{}`},
+		{"two sides, key of the output", mostly, "/a:r/item[k='bad']", "", "path not found", `{}`},
+		{"two sides, invalid key", mostly, "/a:r/entry[k='bad']", "", "bad", "bad"},
 		{"action", action, "/a:l[id='a/r[]']/r/item[k='1']/k", "1", "", `{"a:l":[{"id":"a/r[]","r":{"item":[{"k":1}]}}]}`},
 		{"action, invalid key", action, "/a:l[id='a/r[]']/r/item[k='bad']", "", "bad", "bad"},
 	} {
@@ -543,6 +551,56 @@ func TestPathsInBothSides(t *testing.T) {
 				t.Errorf("Slice: got %s, want %s", got, tc.slice)
 			}
 		})
+	}
+}
+
+// The defaults of the other side are not at the place that the schema has for them.
+func TestInsertLastBesideOtherSide(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ grouping g {
+  leaf-list tag {type string; ordered-by user;}
+  list row {key k; ordered-by user; leaf k {type string;}}
+ }
+ rpc r {input {uses g; container i {leaf x {type string;}}} output {uses g; container o {leaf x {type string;}}}}
+}`)
+	for _, op := range []b.OpType{b.OpTypeRPC, b.OpTypeReply} {
+		for path, docs := range map[string][3]string{
+			"/a:r/tag[.='%s']": {`{"a:r":{"tag":["a","b"]}}`, `{"a:r":{"tag":["c"]}}`, `"tag":["a","b","c"]`},
+			"/a:r/row[k='%s']": {`{"a:r":{"row":[{"k":"a"},{"k":"b"}]}}`, `{"a:r":{"row":[{"k":"c"}]}}`, `"row":[{"k":"a"},{"k":"b"},{"k":"c"}]`},
+		} {
+			var trees []*b.DataTree
+			for _, doc := range docs[:2] {
+				tree, err := ctx.ParseOp(b.FormatJSONIETF, op, []byte(doc))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(tree.Close)
+				trees = append(trees, tree)
+			}
+			tree := trees[0]
+			if err := tree.AddDefaults(b.ImplicitOpts{Output: op == b.OpTypeRPC}); err != nil {
+				t.Fatal(err)
+			}
+			list, err := tree.UserOrderedListAt(fmt.Sprintf(path, "a"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry, err := trees[1].UnlinkPath(fmt.Sprintf(path, "c"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := list.InsertLast(entry); err != nil {
+				t.Fatal(err)
+			}
+			if got := rootJSON(t, tree); !strings.Contains(got, docs[2]) {
+				t.Errorf("got %s, want %s", got, docs[2])
+			}
+			for _, key := range []string{"a", "b", "c"} {
+				if !tree.Exists(fmt.Sprintf(path, key)) {
+					t.Errorf("%s does not exist", fmt.Sprintf(path, key))
+				}
+			}
+		}
 	}
 }
 

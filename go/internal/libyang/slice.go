@@ -89,11 +89,11 @@ static const struct lyd_node *cam_operation(const struct lyd_node *node) {
 
 // Paths do not tell the input of an operation from its output. A request has only
 // the input nodes and a reply only the output nodes (RFC 7950 section 6.4.1), so
-// a path without a node must be valid for the side that the data have. Without
-// data of the operation, it can belong to both, so it is enough if the output
-// accepts what the input does not.
+// a path without a node must be valid for the side that the data have. If they
+// have no side or both, one of the sides must accept it: the output is used if
+// only the output does.
 static ly_bool cam_path_output(const struct lyd_node *tree, const char *path, ly_bool only_output) {
-    const struct lyd_node *operation = NULL, *side = NULL;
+    const struct lyd_node *operation = NULL;
     char *prefix = strdup(path), quote = 0;
     for (char *c = prefix; tree && c && *c && !operation; ++c) {
         if (quote) {
@@ -110,12 +110,13 @@ static ly_bool cam_path_output(const struct lyd_node *tree, const char *path, ly
         }
     }
     free(prefix);
-    // implicit nodes can be of the other side
+    // the sides of the explicit nodes, because implicit ones can be of the other side
+    uint16_t explicit = 0, implicit = 0;
     for (const struct lyd_node *child = lyd_child(operation); child; child = child->next) {
-        if (child->schema && (!side || !(child->flags & LYD_DEFAULT))) side = child;
-        if (side && !(side->flags & LYD_DEFAULT)) break;
+        if (child->schema) *((child->flags & LYD_DEFAULT) ? &implicit : &explicit) |= child->schema->flags;
     }
-    return side ? !!(side->schema->flags & LYS_IS_OUTPUT) : only_output;
+    uint16_t sides = (explicit ? explicit : implicit) & (LYS_IS_INPUT | LYS_IS_OUTPUT);
+    return (sides == LYS_IS_INPUT) || (sides == LYS_IS_OUTPUT) ? sides == LYS_IS_OUTPUT : only_output;
 }
 
 // Finds a node of the input first, then of the output. Only the last lookup
