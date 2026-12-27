@@ -114,8 +114,9 @@ to treat it:
   value-representation refactor is planned, and the public API will change with it.
 - **Its scope is narrower than the libyang backend.** `anydata`/`anyxml` are
   opaque JSON_IETF-only values (no opaque XML capture and no cross-format
-  conversion), RPC/action/notification data is not handled, and `deref()` is
-  still skipped rather than mis-evaluated.
+  conversion), RPC/action/notification data is not handled, and XPath functions
+  and axes that are not implemented, such as `deref()`, `enum-value()`,
+  `translate()`, and explicit axes, are skipped rather than mis-evaluated.
 
 Why does a second, pure-Go data tree exist alongside the libyang backend? Because
 the long-term goal is a complete data tier that honors the same cgo-free property

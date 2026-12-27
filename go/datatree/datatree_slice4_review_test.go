@@ -90,13 +90,13 @@ func TestXPathSubstringRoundsEndPoint(t *testing.T) {
 	mod := loadModSrc(t, `module xsub {
 	    namespace "urn:xsub"; prefix xs;
 	    leaf guard {
-	        must "substring('12345', 1.5, 2.6) = '23'";
+	        must "substring('12345', 1.5, 2.6) = '234'";
 	        type string;
 	    }
 	}`, "xsub")
 
 	if err := validateOne(t, mod, `{"xsub:guard":"x"}`); err != nil {
-		t.Fatalf("substring should round start+length as the endpoint: %v", err)
+		t.Fatalf("substring should end at the sum of the rounded start and length (XPath 1.0 section 4.2): %v", err)
 	}
 }
 

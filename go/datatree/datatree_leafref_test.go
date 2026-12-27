@@ -5,6 +5,7 @@ package datatree_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -323,6 +324,38 @@ func TestValidateLeafRefPredicatesVendorCycle(t *testing.T) {
 	}
 }
 
+// A leafref in a union that refers to its own leaf-list, so each value depends on all
+// others. To compare each pair of them would not end in the time that a test has.
+func TestUnionLeafRefVendorCycle(t *testing.T) {
+	mods := vendorModules(t, `module cycle { yang-version 1.1; namespace "urn:cycle"; prefix c;
+      leaf-list x { ordered-by user; type union { type leafref { path "../x"; } type string; } }
+    }`)
+	doc := fmt.Sprintf(`{"cycle:x":[%s]}`, repeated(`"v%05d"`, 40000))
+	tree := parseModules(t, mods, datatree.FormatJSONIETF, doc)
+	if err := tree.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := serializeTree(t, tree); got != doc {
+		t.Fatalf("got %.200s", got)
+	}
+}
+
+// Two leaf-lists that refer to each other. To skip the references would accept all values.
+func TestUnionLeafRefVendorCycleMembers(t *testing.T) {
+	mods := vendorModules(t, `module m { yang-version 1.1; namespace "urn:m"; prefix m;
+      leaf-list x { ordered-by user; type union { type leafref { path "../y"; } type uint8; } }
+      leaf-list y { ordered-by user; type union { type leafref { path "../x"; } type uint8; } }
+    }`)
+	for doc, want := range map[string]string{
+		`{"m:x":["a"],"m:y":["a"]}`: "",
+		`{"m:x":["a"],"m:y":[7]}`:   "matches no union member type",
+		`{"m:x":["a"]}`:             "matches no union member type",
+		`{"m:x":[7]}`:               "",
+	} {
+		checkStable(t, mods, datatree.FormatJSONIETF, doc, doc, want)
+	}
+}
+
 func TestValidateLeafRefPredicatesDefaults(t *testing.T) {
 	const src = `module refs {
         namespace "urn:refs"; prefix r;
@@ -375,4 +408,25 @@ func TestValidateLeafRefPredicatesReusedGrouping(t *testing.T) {
 	if !ok || len(v.Violations) != 1 || !strings.Contains(v.Violations[0], `/right/ref: leafref value "A" has no matching instance`) {
 		t.Fatalf("right/ref must select in its own use of the grouping: %v", err)
 	}
+}
+
+// vendorModules loads a module that breaks a rule of YANG which the vendor mode allows.
+func vendorModules(t *testing.T, src string) []cambium.Module {
+	t.Helper()
+	b, err := cambium.NewContextBuilder(cambium.ContextFlags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SetValidationMode(cambium.ValidationVendorCompatible); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.LoadModuleStr(src); err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ctx.Close)
+	return ctx.Modules()
 }

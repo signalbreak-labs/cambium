@@ -6,15 +6,15 @@ package datatree
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/signalbreak-labs/cambium/go/cambium"
 	"github.com/signalbreak-labs/cambium/go/yangpattern"
 )
 
-// Core XPath 1.0 function library. Functions outside this set return an error so
-// the caller skips the check. deref() is intentionally not implemented yet and
-// therefore skips rather than mis-evaluates.
+// Core XPath 1.0 function library. Functions outside this set, such as deref(),
+// enum-value() and translate(), return an error so the caller skips the check.
 func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 	args := make([]xval, len(x.args))
 	for i, a := range x.args {
@@ -23,6 +23,21 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 			return xval{}, err
 		}
 		args[i] = v
+	}
+	if len(args) == 0 {
+		switch x.name {
+		case "string", "number", "string-length", "local-name":
+			args = []xval{{kind: kNodeset, ns: []*xnode{c.node}}}
+		}
+	}
+	for i := range args {
+		if takesScalar(x.name, i) {
+			v, err := ev.scalar(args[i])
+			if err != nil {
+				return xval{}, err
+			}
+			args[i] = v
+		}
 	}
 	arity := func(want int) error {
 		if len(args) != want {
@@ -36,25 +51,18 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		return boolVal(true), arity(0)
 	case "false":
 		return boolVal(false), arity(0)
-	case "not":
+	case "not", "boolean":
 		if err := arity(1); err != nil {
 			return xval{}, err
 		}
-		return boolVal(!args[0].toBool()), nil
-	case "boolean":
-		if err := arity(1); err != nil {
-			return xval{}, err
-		}
-		return boolVal(args[0].toBool()), nil
+		b, err := args[0].toBool()
+		return boolVal(b == (x.name == "boolean")), err
 	case "string":
-		if len(args) == 0 {
-			return strVal(stringValue(c.node)), nil
+		if err := arity(1); err != nil || args[0].kind == kStr {
+			return args[0], err
 		}
-		return strVal(args[0].toStr()), arity(1)
+		return joinText(args[0].textParts()), nil
 	case "number":
-		if len(args) == 0 {
-			return numVal(parseXPathNumber(stringValue(c.node))), nil
-		}
 		return numVal(args[0].toNum()), arity(1)
 	case "count":
 		if err := arity(1); err != nil {
@@ -62,6 +70,9 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		}
 		if args[0].kind != kNodeset {
 			return xval{}, fmt.Errorf("count() requires a node-set")
+		}
+		if args[0].more != 0 {
+			return xval{}, errUnknown
 		}
 		return numVal(float64(len(args[0].ns))), nil
 	case "sum":
@@ -71,15 +82,27 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		if args[0].kind != kNodeset {
 			return xval{}, fmt.Errorf("sum() requires a node-set")
 		}
+		if args[0].more != 0 {
+			return xval{}, errUnknown
+		}
 		total := 0.0
 		for _, n := range args[0].ns {
-			total += parseXPathNumber(stringValue(n))
+			v, err := ev.stringValue(n)
+			if err != nil {
+				return xval{}, err
+			}
+			total += v.toNum()
 		}
 		return numVal(total), nil
-	case "position":
-		return numVal(float64(c.pos)), arity(0)
-	case "last":
-		return numVal(float64(c.size)), arity(0)
+	case "position", "last":
+		n := c.pos
+		if x.name == "last" {
+			n = c.size
+		}
+		if n == 0 {
+			return xval{}, errUnknown
+		}
+		return numVal(float64(n)), arity(0)
 	case "contains":
 		if err := arity(2); err != nil {
 			return xval{}, err
@@ -91,27 +114,21 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		}
 		return boolVal(strings.HasPrefix(args[0].toStr(), args[1].toStr())), nil
 	case "string-length":
-		s := stringValue(c.node)
-		if len(args) == 1 {
-			s = args[0].toStr()
-		} else if len(args) > 1 {
-			return xval{}, fmt.Errorf("string-length() takes at most 1 argument")
-		}
-		return numVal(float64(len([]rune(s)))), nil
+		return numVal(float64(len([]rune(args[0].toStr())))), arity(1)
 	case "concat":
 		if len(args) < 2 {
 			return xval{}, fmt.Errorf("concat() needs at least 2 arguments")
 		}
-		var b strings.Builder
+		var parts []textPart
 		for _, a := range args {
-			b.WriteString(a.toStr())
+			parts = append(parts, a.textParts()...)
 		}
-		return strVal(b.String()), nil
+		return joinText(parts), nil
 	case "substring":
 		if len(args) < 2 || len(args) > 3 {
 			return xval{}, fmt.Errorf("substring() takes 2 or 3 arguments")
 		}
-		return strVal(xpathSubstring(args)), nil
+		return xpathSubstring(args), nil
 	case "floor":
 		if err := arity(1); err != nil {
 			return xval{}, err
@@ -136,20 +153,15 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		}
 		return xval{kind: kNodeset, ns: []*xnode{ev.current}}, nil
 	case "local-name":
-		if len(args) > 1 {
-			return xval{}, fmt.Errorf("local-name() takes at most 1 argument")
+		if err := arity(1); err != nil {
+			return xval{}, err
 		}
-		var n *xnode
-		switch {
-		case len(args) == 0:
-			n = c.node
-		case args[0].kind == kNodeset && len(args[0].ns) > 0:
-			n = args[0].ns[0]
-		case args[0].kind != kNodeset:
+		if args[0].kind != kNodeset {
 			return xval{}, fmt.Errorf("local-name() requires a node-set")
 		}
-		if n == nil {
-			return strVal(""), nil
+		n, err := args[0].first()
+		if n == nil || err != nil {
+			return strVal(""), err
 		}
 		return strVal(n.name), nil
 	case "re-match":
@@ -170,122 +182,114 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 		if err := arity(2); err != nil {
 			return xval{}, err
 		}
-		want := args[1].toStr()
-		for _, bit := range strings.Fields(args[0].toStr()) {
-			if bit == want {
-				return boolVal(true), nil
-			}
+		if args[0].kind != kNodeset {
+			return xval{}, fmt.Errorf("bit-is-set() requires a node-set")
 		}
-		return boolVal(false), nil
+		// The first node must be of type bits (RFC 7950 section 10.6.1).
+		n, err := args[0].first()
+		if n == nil || err != nil {
+			return boolVal(false), err
+		}
+		if n.open != nil {
+			return xval{}, ev.unknownUntil(&n.open.question)
+		}
+		_, isBits := n.valueType().(cambium.ResolvedBits)
+		return boolVal(isBits && slices.Contains(strings.Fields(n.value), args[1].toStr())), nil
 	case "derived-from":
 		if err := arity(2); err != nil {
 			return xval{}, err
 		}
-		return ev.evalDerivedFrom(args[0], args[1].toStr(), false)
+		return ev.evalDerivedFrom(args[0], args[1], false)
 	case "derived-from-or-self":
 		if err := arity(2); err != nil {
 			return xval{}, err
 		}
-		return ev.evalDerivedFrom(args[0], args[1].toStr(), true)
+		return ev.evalDerivedFrom(args[0], args[1], true)
 	default:
 		return xval{}, fmt.Errorf("unsupported function %q", x.name)
 	}
 }
 
-func (ev *evaluator) evalDerivedFrom(value xval, targetQName string, orSelf bool) (xval, error) {
+// takesScalar reports whether a node-set that is argument i of a function is
+// converted to its string-value.
+func takesScalar(function string, i int) bool {
+	switch function {
+	case "string", "number", "contains", "starts-with", "string-length", "concat", "substring", "floor", "ceiling", "round", "re-match":
+		return true
+	case "bit-is-set":
+		return i == 1
+	}
+	return false
+}
+
+func (ev *evaluator) evalDerivedFrom(value, name xval, orSelf bool) (xval, error) {
 	if value.kind != kNodeset {
 		return xval{}, fmt.Errorf("derived-from() requires a node-set")
 	}
-	target, ok, err := ev.identityForQName(targetQName)
+	target, ok, err := ev.identityOf(name)
 	if err != nil {
 		return xval{}, err
 	}
 	if !ok {
 		return boolVal(false), nil
 	}
+	var unknown error
+	if value.more != 0 {
+		unknown = errUnknown
+	}
 	for _, n := range value.ns {
-		actual, ok := identityRefIdentity(n)
-		if ok && identityDerivedFrom(actual, target, orSelf) {
+		if n.open != nil {
+			unknown = ev.unknownUntil(&n.open.question)
+		} else if id := n.details().identity; n.isIdentity() && (orSelf && id == target || derivedFrom(id, target)) {
 			return boolVal(true), nil
 		}
 	}
-	return boolVal(false), nil
+	return boolVal(false), unknown
 }
 
-func (ev *evaluator) identityForQName(qname string) (cambium.Identity, bool, error) {
-	prefix, local, prefixed := strings.Cut(qname, ":")
-	if !prefixed {
-		local = qname
-		prefix = ""
+// identityOf returns the identity that a string names. An identityref node stands for its
+// identity. In any string the prefix is one of the module that the expression is written
+// in, also if a node has the text (RFC 7950 section 10.4.1).
+func (ev *evaluator) identityOf(name xval) (cambium.Identity, bool, error) {
+	if name.kind == kNodeset {
+		n, err := name.first()
+		if n != nil && n.isText {
+			n = n.parent
+		}
+		if n != nil && n.inUse == nil && n.open == nil && n.isIdentity() {
+			return n.details().identity, true, nil
+		}
+		if err == nil {
+			name, err = ev.scalar(name)
+		}
+		if err != nil {
+			return cambium.Identity{}, false, err
+		}
 	}
-	mod, ok := ev.module.ResolvePrefix(prefix)
-	if !ok {
-		return cambium.Identity{}, false, fmt.Errorf("unknown identity prefix %q", prefix)
+	if slices.ContainsFunc(name.parts, textPart.named) {
+		return cambium.Identity{}, false, errUnknown
+	}
+	prefix, local, ok := cutQualifier(name.s)
+	mod, known := ev.prefixes.ResolvePrefix(prefix)
+	if !ok || !known {
+		return cambium.Identity{}, false, fmt.Errorf("unknown prefix in identity %q", name.s)
 	}
 	id, ok := mod.Identity(local)
 	return id, ok, nil
 }
 
-func identityRefIdentity(n *xnode) (cambium.Identity, bool) {
-	if n == nil || !n.hasSchema || !n.leaf {
-		return cambium.Identity{}, false
-	}
-	ti, ok := n.schema.LeafType()
-	if !ok {
-		return cambium.Identity{}, false
-	}
-	resolved, ok := identityRefType(ti)
-	if !ok {
-		return cambium.Identity{}, false
-	}
-	value := n.value
-	leafModule := n.schema.Module().Name()
-	for _, base := range resolved.Bases() {
-		if id, ok := findIdentityRefValue(base, value, leafModule); ok {
-			return id, true
-		}
-	}
-	return cambium.Identity{}, false
-}
-
-func identityRefType(ti cambium.TypeInfo) (cambium.ResolvedIdentityRef, bool) {
-	switch r := ti.Resolved().(type) {
-	case cambium.ResolvedIdentityRef:
-		return r, true
-	case cambium.ResolvedLeafRef:
-		if rt, ok := r.Realtype(); ok && rt != nil {
-			return identityRefType(*rt)
-		}
-	}
-	return cambium.ResolvedIdentityRef{}, false
-}
-
-func findIdentityRefValue(id cambium.Identity, value, leafModule string) (cambium.Identity, bool) {
-	if identityRefValueMatches(id, value, leafModule) {
-		return id, true
-	}
-	for _, derived := range id.Derived() {
-		if found, ok := findIdentityRefValue(derived, value, leafModule); ok {
-			return found, true
-		}
-	}
-	return cambium.Identity{}, false
-}
-
-func identityRefValueMatches(id cambium.Identity, value, leafModule string) bool {
-	if strings.Contains(value, ":") {
-		return value == identityQName(id)
-	}
-	return id.Module().Name() == leafModule && id.Name() == value
-}
-
-func identityDerivedFrom(actual, target cambium.Identity, orSelf bool) bool {
-	if identityQName(actual) == identityQName(target) {
-		return orSelf
-	}
-	for _, derived := range target.Derived() {
-		if identityQName(actual) == identityQName(derived) || identityDerivedFrom(actual, derived, true) {
+// derivedFrom goes from the identity to its bases, which are few. An identity can
+// have many that are derived from it. Two bases can share the bases above them.
+func derivedFrom(id, target cambium.Identity) bool {
+	found := id.Bases()
+	for i := 0; i < len(found); i++ {
+		if found[i] == target {
 			return true
+		}
+		for _, base := range found[i].Bases() {
+			if !slices.Contains(found, base) {
+				found = append(found, base)
+			}
 		}
 	}
 	return false
@@ -295,27 +299,34 @@ func identityQName(id cambium.Identity) string {
 	return id.Module().Name() + ":" + id.Name()
 }
 
-// xpathRound implements XPath round(): round half towards positive infinity.
+// xpathRound implements XPath round(): the closest integer, the larger one of
+// two, and negative zero from -0.5 up to zero. Adding 0.5 to x would round the
+// sum first.
 func xpathRound(x float64) float64 {
-	if math.IsNaN(x) || math.IsInf(x, 0) {
-		return x
+	f := math.Floor(x)
+	if x-f >= 0.5 {
+		f++
 	}
-	return math.Floor(x + 0.5)
+	return math.Copysign(f, x)
 }
 
-func xpathSubstring(args []xval) string {
-	rs := []rune(args[0].toStr())
+func xpathSubstring(args []xval) xval {
 	from := xpathRound(args[1].toNum())
 	to := math.Inf(1)
 	if len(args) == 3 {
-		to = xpathRound(args[1].toNum() + args[2].toNum())
+		to = from + xpathRound(args[2].toNum())
 	}
-	var b strings.Builder
-	for i, r := range rs {
-		pos := float64(i + 1)
-		if pos >= from && pos < to {
-			b.WriteRune(r)
+	var parts []textPart
+	pos := 0.0
+	for _, p := range args[0].textParts() {
+		var b strings.Builder
+		for _, r := range p.s {
+			pos++
+			if pos >= from && pos < to {
+				b.WriteRune(r)
+			}
 		}
+		parts = append(parts, textPart{s: b.String(), leaf: p.leaf})
 	}
-	return b.String()
+	return joinText(parts)
 }

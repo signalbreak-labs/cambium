@@ -290,7 +290,7 @@ func TestInstanceIdentifierJSONCanonicalAndToXML(t *testing.T) {
 	mod := loadMultiModSrc(t, "iid", iidSchema, iidAug)
 	cases := []struct{ in, wantJSON, wantXML string }{
 		{
-			`{"iid:ref2":"/iid:vlan[iid:id=\"7\"][ name = 'a' ]/iid:member[port='p']"}`,
+			`{"iid:ref2":"/iid:vlan[id=\"7\"][ name = 'a' ]/member[port='p']"}`,
 			`{"iid:ref2":"/iid:vlan[id='7'][name='a']/member[port='p']"}`,
 			`<ref2 xmlns="urn:iid" xmlns:ip="urn:iid">/ip:vlan[ip:id='7'][ip:name='a']/ip:member[ip:port='p']</ref2>`,
 		},

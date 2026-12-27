@@ -278,17 +278,18 @@ func classifyName(name string, rs []rune, i int, operandPos bool) token {
 	for k < len(rs) && (rs[k] == ' ' || rs[k] == '\t' || rs[k] == '\n' || rs[k] == '\r') {
 		k++
 	}
+	switch name {
+	case "and", "or", "div", "mod":
+		// Also before a parenthesis (XPath 1.0 §3.7), so this comes first.
+		if !operandPos {
+			return token{tkOpName, name}
+		}
+	}
 	if k < len(rs) && rs[k] == '(' {
 		return token{tkFunc, name}
 	}
 	if k+1 < len(rs) && rs[k] == ':' && rs[k+1] == ':' {
 		return token{tkAxis, name}
-	}
-	if !operandPos {
-		switch name {
-		case "and", "or", "div", "mod":
-			return token{tkOpName, name}
-		}
 	}
 	return token{tkName, name}
 }
@@ -455,6 +456,9 @@ func (p *xparser) parseUnion() (xExpr, error) {
 }
 
 func (p *xparser) parsePath() (xExpr, error) {
+	if p.cur() == (token{tkFunc, "node"}) {
+		return p.parseLocationPath() // a node test, not a function
+	}
 	switch p.cur().kind {
 	case tkNumber, tkLiteral, tkFunc, tkLParen:
 		primary, err := p.parsePrimary()
