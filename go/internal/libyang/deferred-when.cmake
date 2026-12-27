@@ -1047,7 +1047,11 @@ LY_ERR cam_adopt_keys(struct ly_path *path, const struct lyd_node *node, const s
 
 /* Whether the node or an ancestor is hidden. */
 ly_bool cam_is_hidden(const struct lyd_node *node);
-ly_bool cam_is_gone(const struct lyd_node *node);")
+ly_bool cam_is_gone(const struct lyd_node *node);
+
+/* Find a data node by its module and name. */
+const struct lysc_node *cam_find_schema(const struct lysc_node *parent, const struct lys_module *mod, const char *name,
+        uint32_t name_len, uint32_t options);")
 # XPath numbers have the precision of a double. More makes other results.
 replace_once("        long double num;                /**< Object of the floating-point number. */"
              "        double num;                     /**< Object of the floating-point number. */")
@@ -4827,6 +4831,36 @@ replace_once([=[
 ]=] [=[
         new = malloc(strlen(set->val.str) + 1);
 ]=])
+
+# A node that another module adds to a top-level choice is not one of the nodes of
+# its own module.
+string(REPLACE "scnode->module->compiled" "lysc_owner_module(scnode)->compiled" source "${source}")
+string(REPLACE "(*iter)->module->compiled" "lysc_owner_module(*iter)->compiled" source "${source}")
+replace_once([=[
+    const struct lysc_node *node = NULL;
+
+    assert(mod && mod->implemented);
+
+    while ((node = lys_getnext(node, parent, mod->compiled, options))) {
+        /* check module */
+        if (node->module != mod) {
+            continue;
+        }
+
+        /* check name */
+        if (!ly_strncmp(node->name, name, name_len)) {
+            return node;
+        }
+    }
+
+    return NULL;
+}
+]=] [=[
+    assert(mod && mod->implemented);
+
+    return cam_find_schema(parent, mod, name, name_len, options);
+}
+]=])
 file(WRITE "${xpath}" "${source}")
 
 # Implicit nodes were added, and their conditions resolved, for each module and
@@ -5307,6 +5341,19 @@ replace_once([=[
             /* no matching nodes */
             break;
         }
+]=])
+replace_once([=[
+    while ((node = lys_getnext(node, sparent, mod->compiled, getnext_opts))) {
+        if (node->module != mod) {
+            continue;
+        }
+
+        if (!ly_strncmp(node->name, name, name_len)) {
+            break;
+        }
+    }
+]=] [=[
+    node = cam_find_schema(sparent, mod, name, name_len, getnext_opts);
 ]=])
 file(WRITE "${path}" "${source}")
 
@@ -5933,6 +5980,9 @@ replace_once([=[
         }
         LY_CHECK_ERR_GOTO(r, rc = r, cleanup);
 ]=])
+# The place of a node in a top-level choice is among the nodes of the module that
+# has the choice.
+string(REPLACE "new_node->schema->module->compiled" "lysc_owner_module(new_node->schema)->compiled" source "${source}")
 file(WRITE "${parser}" "${source}")
 
 # The size of a leafref value in LYB comes from its target. Without one, the
@@ -6011,3 +6061,106 @@ replace_once([=[
     LY_CHECK_RET(cam_add_prefixes(ctx->ctx, must_p->arg.mod, must_p->arg.str, &must->prefixes));
 ]=])
 file(WRITE "${nodes}" "${source}")
+
+# Another module can add cases to a choice at the top of a module. Their nodes are
+# top-level nodes as well, but were only searched for in the module that adds them.
+set(schema "${directory}/tree_schema.c")
+file(SHA256 "${schema}" digest)
+if(NOT digest STREQUAL "3de350ae2679913acb576f8fe4d20ae323fee4d5775fe4471430b72996d53499")
+    message(FATAL_ERROR "Review the libyang schema search workaround for this version")
+endif()
+file(READ "${schema}" source)
+replace_once([=[
+LY_ERR
+lys_find_child_node(const struct ly_ctx *ctx, const struct lysc_node *parent, const struct lys_module *mod,
+]=] [=[
+static ly_bool
+cam_augments(const struct lys_module *mod, const struct lys_module *target)
+{
+    LY_ARRAY_COUNT_TYPE u;
+
+    LY_ARRAY_FOR(target->augmented_by, u) {
+        if (target->augmented_by[u] == mod) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+const struct lysc_node *
+cam_find_schema(const struct lysc_node *parent, const struct lys_module *mod, const char *name, uint32_t name_len,
+        uint32_t options)
+{
+    const struct lysc_node *node = NULL;
+    const struct lys_module *owner = mod;
+    uint32_t i = 0;
+
+    do {
+        while ((node = lys_getnext(node, parent, owner->compiled, options))) {
+            if ((node->module == mod) && !ly_strncmp(node->name, name, name_len)) {
+                return node;
+            }
+        }
+        LY_CHECK_RET(parent, NULL);
+
+        /* it can be in a choice of a module that this one augments */
+        while ((owner = ly_ctx_get_module_iter(mod->ctx, &i)) &&
+                ((owner == mod) || !owner->compiled || !cam_augments(mod, owner))) {}
+    } while (owner);
+    return NULL;
+}
+
+LY_ERR
+lys_find_child_node(const struct ly_ctx *ctx, const struct lysc_node *parent, const struct lys_module *mod,
+]=])
+replace_once([=[
+    const struct lysc_node *node = NULL;
+
+    assert(name);
+]=] [=[
+    assert(name);
+]=])
+replace_once([=[
+    if (mod && mod->implemented) {
+        while ((node = lys_getnext(node, parent, mod->compiled, options))) {
+            /* check module */
+            if (node->module != mod) {
+                continue;
+            }
+
+            /* check name */
+            if (!ly_strncmp(node->name, name, name_len)) {
+                *snode = node;
+                return LY_SUCCESS;
+            }
+        }
+    }
+]=] [=[
+    if (mod && mod->implemented) {
+        *snode = cam_find_schema(parent, mod, name, name_len, options);
+        LY_CHECK_RET(*snode, LY_SUCCESS);
+    }
+]=])
+file(WRITE "${schema}" "${source}")
+
+# LYB finds a top-level node among those of the module that is written with it.
+set(printer "${directory}/printer_lyb.c")
+file(SHA256 "${printer}" digest)
+if(NOT digest STREQUAL "520aed614cd05131dd32d344a7f87d4e8a49f14c25905f46c7d5b373bcefe951")
+    message(FATAL_ERROR "Review the libyang LYB module workaround for this version")
+endif()
+file(READ "${printer}" source)
+replace_once("    mod = sibling->module;" "    mod = lysc_owner_module(sibling);")
+replace_once("lysc_data_parent(schema), schema->module->compiled," "lysc_data_parent(schema), lysc_owner_module(schema)->compiled,")
+replace_once("lyb_print_module_idx(node->schema->module, lybctx->print_ctx)"
+             "lyb_print_module_idx(lysc_owner_module(node->schema), lybctx->print_ctx)")
+replace_once([=[
+            /* write full module info in non-shrink mode */
+            LY_CHECK_RET(lyb_print_module(node->schema->module, lybctx->print_ctx));
+]=] [=[
+            /* write full module info in non-shrink mode */
+            LY_CHECK_RET(lyb_print_module(lysc_owner_module(node->schema), lybctx->print_ctx));
+]=])
+replace_once("(node->schema->module != prev_mod)" "(lysc_owner_module(node->schema) != prev_mod)")
+replace_once("prev_mod = node->schema ? node->schema->module : NULL;" "prev_mod = lysc_owner_module(node->schema);")
+file(WRITE "${printer}" "${source}")

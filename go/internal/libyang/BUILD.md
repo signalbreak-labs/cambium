@@ -36,7 +36,9 @@ which it has a checksum, such as `validation.c`, `xpath.c`, `path.c`,
 `plugins_types.c` and the plugins for the types `leafref`, `union` and
 `instance-identifier`. It resolves conditions once all selected modules have
 added their defaults, hides the nodes a condition controls while evaluating it,
-and keeps earlier diagnostics when a condition cannot be resolved. Parsing with validation parses first, then runs standalone
+and keeps earlier diagnostics when a condition cannot be resolved. It finds the
+nodes that a module adds to a choice at the top of another one. Parsing with
+validation parses first, then runs standalone
 validation, so errors for duplicate nodes and choices carry no input line
 number. The edits also fix memory errors in XPath evaluation, for example when
 sorting nodes or reading metadata, compare metadata by the type of its

@@ -146,6 +146,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `instance-identifier` if the module imports another one with a prefix that is
   the name of the module in the value.
 
+- The native backend accepts data for a case that another module adds to a choice
+  at the top of a module. It rejected such nodes as unknown, also in a path.
+  Their defaults were added, but not in schema order, and the output with
+  defaults could not be parsed again.
+
 - XPath in the native backend now selects the nodes that XPath 1.0 defines in
   more cases. Existing `must` and `when` expressions and `Select` queries can
   give a different result:
