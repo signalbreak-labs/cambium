@@ -194,3 +194,53 @@ func TestDefaultCaseOfModuleWithoutData(t *testing.T) {
 		}
 	}
 }
+
+// A node that is given selects its case, also if it has the default value.
+func TestGivenDefaultSelectsCase(t *testing.T) {
+	const other = `case old {leaf backup {type string; default OLD;} container settings {leaf v {type string; default V;}}}`
+	for rule, module := range map[string]string{
+		"default":   `choice ch {default old; ` + other + ` case alt {leaf x {type string; default X;} container box {leaf y {type string; default Y;}} leaf-list n {type string; default one;}}}`,
+		"mandatory": `choice ch {mandatory true; ` + other + ` case alt {leaf x {type string; default X;} container box {leaf y {type string; default Y;}} leaf-list n {type string; default one;}}}`,
+	} {
+		ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m; `+module+` container c {`+module+`}}`)
+		const all = `"x":"X","box":{"y":"Y"},"n":["one"]`
+		for _, given := range []string{`"x":"X"`, `"box":{"y":"Y"}`, `"n":["one"]`} {
+			for doc, want := range map[string]string{
+				`{"m:c":{` + given + `},"m:` + given[1:] + `}`: `{"m:x":"X","m:box":{"y":"Y"},"m:n":["one"],"m:c":{` + all + `}}`,
+			} {
+				for _, format := range []b.Format{b.FormatXML, b.FormatJSONIETF, b.FormatLYB} {
+					for _, shrink := range []bool{false, true} {
+						t.Run(fmt.Sprintf("%s %s format %v shrink %v", rule, given, format, shrink), func(t *testing.T) {
+							tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
+							if err != nil {
+								t.Fatalf("%v %+v", err, diagnosticsOf(err))
+							}
+							defer tree.Close()
+							explicit := b.SerializeFlags{Siblings: true, Shrink: true}
+							before, err := tree.Serialize(b.FormatJSONIETF, explicit)
+							if err != nil {
+								t.Fatal(err)
+							}
+							out, err := tree.Serialize(format, b.SerializeFlags{Siblings: true, Shrink: shrink})
+							if err != nil {
+								t.Fatal(err)
+							}
+							again, err := ctx.Parse(format, b.ParseMode{Strict: true}, out)
+							if err != nil {
+								t.Fatalf("%v %+v", err, diagnosticsOf(err))
+							}
+							defer again.Close()
+							if got := dataWithDefaults(t, again, b.FormatJSONIETF); got != want {
+								t.Errorf("got %s, want %s", got, want)
+							}
+							// a given node is still one that was given
+							if after, err := again.Serialize(b.FormatJSONIETF, explicit); err != nil || string(after) != string(before) {
+								t.Errorf("got %s %v, want %s", after, err, before)
+							}
+						})
+					}
+				}
+			}
+		}
+	}
+}

@@ -352,9 +352,17 @@ Use `DefaultSerializeFlags()` for the conformance-golden profile. The Go zero
 value of `SerializeFlags` is **not** that default — in particular its `Siblings`
 field is `false`, which serializes only the first root and its descendants. Call
 `DefaultSerializeFlags()` (which sets `Siblings: true`) or set `Siblings`
-explicitly. The other fields are `Shrink` (drop insignificant whitespace),
-`KeepEmptyContainers`, and `WithDefaults` — one of `WithDefaultsExplicit`
-(the default), `WithDefaultsTrim`, `WithDefaultsAll`, or `WithDefaultsAllTagged`.
+explicitly. The other fields are `Shrink` (drop insignificant whitespace, and
+in LYB the defaults that validation adds again), `KeepEmptyContainers`, and
+`WithDefaults` — one of `WithDefaultsExplicit` (the default), `WithDefaultsTrim`,
+`WithDefaultsAll`, or `WithDefaultsAllTagged`. The tags need the module
+`ietf-netconf-with-defaults` in the context.
+
+`WithDefaultsTrim` also leaves out leaves and leaf-list entries that were given
+with the default value, also inside `anydata`, and with their annotations. This can
+lose information: if such a leaf was the only node of a case in a choice, reading the
+output gives the default case or an error, and a `must` can have another result.
+
 You can also start from the default and adjust a field:
 
 ```go
@@ -365,7 +373,12 @@ out, err := tree.Serialize(cambium.FormatXML, flags)
 ```
 
 `FormatLYB` serializes to libyang's compact binary format, which round-trips
-through `Parse(cambium.FormatLYB, ...)` with a compatible build.
+through `Parse(cambium.FormatLYB, ...)` with a compatible build, except for what
+`WithDefaultsTrim` leaves out. LYB does not tell a JSON string such as `"1"` in a union
+from the number `1`. For a `leafref` with `require-instance false`, validation after reading
+can turn one into the other if its target is the number. Only read LYB
+that a compatible build wrote with the same schemas and that is not damaged:
+the reader does not check it completely, and wrong data can end the process.
 
 **Persisted LYB data depends on the build.** As in v0.8.1, libyang selects
 its hash based on the available XXHash library and features. The static Go

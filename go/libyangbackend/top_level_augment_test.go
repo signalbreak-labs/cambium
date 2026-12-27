@@ -122,3 +122,62 @@ func TestTopLevelAugment(t *testing.T) {
 		})
 	}
 }
+
+// A default at the end of its module comes after the given nodes of the module, not after
+// those of the module before.
+func TestDefaultsAfterNodesOfOtherModule(t *testing.T) {
+	const (
+		first = `module a {yang-version 1.1; namespace "urn:a"; prefix a; leaf first {type string;} choice ch {mandatory true; leaf old {type string;}}}`
+		added = `module n {yang-version 1.1; namespace "urn:n"; prefix n; import a {prefix up;} import z {prefix down;} leaf own {type string;}
+ augment "/up:ch" {case branch {leaf x {type string;} leaf d {type string; default A;}}}
+ augment "/down:ch" {case branch {leaf y {type string;} leaf-list e {type string; ordered-by user; default 2; default 1;} leaf-list s {type string; default 2; default 1; default 3;}}}}`
+		end = ` choice ch {default none; case none {} case own {leaf x {type string;} leaf d {type string; default D;} container e {leaf v {type string; default V;}} leaf-list s {type string; default 2; default 1; default 3;}}}}`
+	)
+	for _, tc := range []struct {
+		name, last, doc, want string
+	}{
+		{"own choice", end, `{"a:old":"O","z:x":"X"}`, `{"a:old":"O","z:x":"X","z:d":"D","z:e":{"v":"V"},"z:s":["1","2","3"]}`},
+		{"several modules", end, `{"a:first":"F","a:old":"O","n:own":"N","z:x":"X"}`, `{"a:first":"F","a:old":"O","n:own":"N","z:x":"X","z:d":"D","z:e":{"v":"V"},"z:s":["1","2","3"]}`},
+		{"no nodes of the module", ` leaf d {type string; default D;} leaf-list s {type string; default 2; default 1;}}`, `{"a:old":"O"}`, `{"a:old":"O","z:d":"D","z:s":["1","2"]}`},
+		{"no choice", ` leaf x {type string;} leaf d {type string; default D;} leaf-list s {type string; default 2; default 1;}}`, `{"a:old":"O","z:x":"X"}`, `{"a:old":"O","z:x":"X","z:d":"D","z:s":["1","2"]}`},
+		{"list", ` list l {key k; leaf k {type string;}} leaf d {type string; default D;}}`, `{"a:old":"O","z:l":[{"k":"2"},{"k":"1"}]}`, `{"a:old":"O","z:l":[{"k":"1"},{"k":"2"}],"z:d":"D"}`},
+		{"choices of two modules", ` choice ch {mandatory true; leaf old {type string;}} leaf end {type string;}}`,
+			`{"n:y":"Y","n:x":"X"}`, `{"n:x":"X","n:d":"A","n:y":"Y","n:e":["2","1"],"n:s":["1","2","3"]}`},
+		{"node after the choice", ` choice ch {mandatory true; leaf old {type string;}} leaf end {type string;}}`,
+			`{"z:end":"E","n:y":"Y","n:x":"X"}`, `{"n:x":"X","n:d":"A","n:y":"Y","n:e":["2","1"],"n:s":["1","2","3"],"z:end":"E"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sources := []string{"z", `module z {yang-version 1.1; namespace "urn:z"; prefix z;` + tc.last, "a", first}
+			if strings.Contains(tc.doc, "n:") {
+				sources = append(sources, "n", added)
+			}
+			ctx := constraintContext(t, sources...)
+			check := func(tree *b.DataTree, err error) *b.DataTree {
+				t.Helper()
+				if err != nil {
+					t.Fatalf("%v %+v", err, diagnosticsOf(err))
+				}
+				t.Cleanup(tree.Close)
+				if got := dataWithDefaults(t, tree, b.FormatJSONIETF); got != tc.want {
+					t.Errorf("got %s, want %s", got, tc.want)
+				}
+				return tree
+			}
+			tree := check(ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(tc.doc)))
+			check(tree, tree.Validate(b.ValidateMode{}))
+			for _, format := range []b.Format{b.FormatXML, b.FormatJSONIETF, b.FormatLYB} {
+				out, err := tree.Serialize(format, b.SerializeFlags{Siblings: true, WithDefaults: b.WithDefaultsAll})
+				if err != nil {
+					t.Fatal(err)
+				}
+				check(ctx.Parse(format, b.ParseMode{Strict: true}, out))
+			}
+			parsed, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(tc.doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Present skips a module without data
+			check(parsed, parsed.Validate(b.ValidateMode{Present: strings.Contains(tc.doc, "z:") || strings.Contains(tc.doc, "n:")}))
+		})
+	}
+}
