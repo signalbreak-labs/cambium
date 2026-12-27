@@ -2468,7 +2468,7 @@ cleanup:
 
 /* Whether the keys of the wanted entry have the same values in the place of the entry.
  * Validation has settled the values of the entry, but not inside anydata, where the text
- * can also change with the type. */
+ * can also change with the type. A value that is not valid there counts as it is. */
 static LY_ERR
 cam_compare_wanted(const struct lyd_node *wanted, const struct lyd_node *entry, const struct lyd_node *tree,
         ly_bool *equal)
@@ -2476,31 +2476,35 @@ cam_compare_wanted(const struct lyd_node *wanted, const struct lyd_node *entry, 
     const struct ly_ctx *ctx = LYD_CTX(entry);
     const ly_bool inside = cam_top_node(entry)->parent ? 1 : 0;
     const struct lyd_node *key1, *key2;
-    const struct lyd_value *value, *other;
-    struct lyd_value read, settled;
-    ly_bool settles;
+    const struct lyd_value *value1, *value2;
+    struct lyd_value read1, read2;
+    ly_bool valid1, valid2;
     LY_ERR rc;
 
     *equal = 1;
     for (key1 = cam_first_key(wanted), key2 = cam_first_key(entry); *equal && key1 && key2;
             key1 = cam_next_key(key1), key2 = cam_next_key(key2)) {
-        value = &((const struct lyd_node_term *)key1)->value;
-        other = &((const struct lyd_node_term *)key2)->value;
-        LY_CHECK_RET(inside ? cam_settle_at(value, key2, tree, &read, equal) :
-                cam_read_at(value, key2, tree, &read, equal));
-        if (!*equal) {
-            break;
+        value1 = &((const struct lyd_node_term *)key1)->value;
+        value2 = &((const struct lyd_node_term *)key2)->value;
+        valid2 = 0;
+        if (inside) {
+            LY_CHECK_RET(cam_settle_at(value1, key2, tree, &read1, &valid1));
+            rc = cam_settle_at(value2, key2, tree, &read2, &valid2);
+        } else {
+            rc = cam_read_at(value1, key2, tree, &read1, &valid1);
+            *equal = valid1;
         }
-        settles = 0;
-        rc = inside ? cam_settle_at(other, key2, tree, &settled, &settles) : LY_SUCCESS;
-        if (!rc) {
-            other = settles ? &settled : other;
+        value1 = valid1 ? &read1 : value1;
+        value2 = valid2 ? &read2 : value2;
+        if (!rc && *equal) {
             /* the text of values of two types can be the same */
-            *equal = !LYSC_GET_TYPE_PLG(other->realtype->plugin_ref)->compare(ctx, &read, other);
+            *equal = !LYSC_GET_TYPE_PLG(value2->realtype->plugin_ref)->compare(ctx, value1, value2);
         }
-        LYSC_GET_TYPE_PLG(read.realtype->plugin_ref)->free(ctx, &read);
-        if (settles) {
-            LYSC_GET_TYPE_PLG(settled.realtype->plugin_ref)->free(ctx, &settled);
+        if (valid1) {
+            LYSC_GET_TYPE_PLG(read1.realtype->plugin_ref)->free(ctx, &read1);
+        }
+        if (valid2) {
+            LYSC_GET_TYPE_PLG(read2.realtype->plugin_ref)->free(ctx, &read2);
         }
         LY_CHECK_RET(rc);
     }

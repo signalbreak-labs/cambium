@@ -1021,33 +1021,40 @@ func TestDerefKeyInAnydata(t *testing.T) {
 	}
 }
 
-// The text of a key inside anydata can be another one as soon as its type is known.
+// The text of a key inside anydata can be another one as soon as its type is known, and a
+// key can have no type at all there, as nothing checks its leafref.
 func TestDerefKeyWithOtherTextInAnydata(t *testing.T) {
 	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
- leaf n {type string;}
+ leaf n {type string;} leaf u {type union {type leafref {path "/m:n";} type uint8;}}
  list row {key "k j"; leaf k {type union {type leafref {path "/m:n";} type uint8;}} leaf j {type string;} leaf v {type string;}}
+ list ref {key k; leaf k {type leafref {path "/m:u";}} leaf v {type string;}}
+ leaf-list tag {type leafref {path "/m:u";}}
  leaf p {type instance-identifier;} anydata a;
- leaf gate {type string; must "deref(/m:a/m:p) = 'in'";}
+ leaf gate {type string; must "count(deref(/m:a/m:p)) = 1";}
 }`)
-	doc := `<row xmlns="urn:m"><k>1</k><j>x</j><v>in</v></row>` +
-		`<a xmlns="urn:m" xmlns:m="urn:m"><row><k>+1</k><j>y</j><v>no</v></row><row><k>+2</k><j>x</j><v>no</v></row>` +
-		`<row><k>+1</k><j>x</j><v>in</v></row><p>/m:row[m:k='1'][m:j='x']/m:v</p></a><gate xmlns="urn:m">go</gate>`
-	tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(doc))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tree.Close()
-	set, err := tree.Select("deref(/m:a/m:p)/../m:k")
-	if err != nil {
-		t.Fatal(err)
-	}
-	nodes := set.Iter()
-	if len(nodes) != 1 {
-		t.Fatalf("got %d nodes, want 1", len(nodes))
-	}
-	path, err := nodes[0].Path()
-	if want := "/m:a/row[k='+1'][j='x']/k"; err != nil || path != want {
-		t.Errorf("got %s, %v, want %s", path, err, want)
+	for _, tc := range []struct{ path, want string }{
+		{"/m:row[m:k='1'][m:j='x']/m:v", "/m:a/row[k='+1'][j='x']/v"},
+		{"/m:ref[m:k='1']/m:v", "/m:a/ref[k='1']/v"},
+		{"/m:tag[.='1']", "/m:a/tag[.='1']"},
+	} {
+		doc := `<u xmlns="urn:m">1</u><row xmlns="urn:m"><k>1</k><j>x</j></row><ref xmlns="urn:m"><k>1</k></ref><tag xmlns="urn:m">1</tag>` +
+			`<a xmlns="urn:m" xmlns:m="urn:m"><u>+1</u><row><k>+1</k><j>y</j><v/></row><row><k>+2</k><j>x</j><v/></row><row><k>+1</k><j>x</j><v/></row>` +
+			`<ref><k>2</k><v/></ref><ref><k>1</k><v/></ref><tag>2</tag><tag>1</tag><p>` + tc.path + `</p></a><gate xmlns="urn:m">go</gate>`
+		tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(doc))
+		if err != nil {
+			t.Errorf("%s: %v", tc.path, err)
+			continue
+		}
+		set, err := tree.Select("deref(/m:a/m:p)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, node := range set.Iter() {
+			if path, err := node.Path(); err != nil || path != tc.want {
+				t.Errorf("%s: got %s, %v, want %s", tc.path, path, err, tc.want)
+			}
+		}
+		tree.Close()
 	}
 }
 
