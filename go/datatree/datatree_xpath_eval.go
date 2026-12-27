@@ -30,8 +30,10 @@ import (
 // xnode is an XML-data-model view of a data node, with parent links for the
 // parent/ancestor axes.
 type xnode struct {
-	leafValue            // of a leaf or leaf-list instance; token is also the content of anydata
-	open      *openValue // nil once the value has been decided (see dataView.settle)
+	leafValue              // of a leaf or leaf-list instance; token is also the content of anydata
+	open      *openValue   // nil once the value has been decided (see dataView.settle)
+	inUse     *openDefault // for a default, nil once it has been decided whether it is in use
+	absent    bool         // a default that is not in use
 
 	name      string
 	ns        string // namespace URI
@@ -118,9 +120,19 @@ func (n *xnode) ownText() *xnode {
 		return nil
 	}
 	if n.textNode == nil {
-		n.textNode = &xnode{value: n.value, leaf: true, isText: true, parent: n, order: n.order + 1}
+		n.textNode = &xnode{leaf: true, isText: true, parent: n, order: n.order + 1}
 	}
 	return n.textNode
+}
+
+// mayBeEmpty reports whether n is a leaf with an open value that has no characters in one
+// of its types, but some in another one.
+func (n *xnode) mayBeEmpty() bool {
+	if n.open == nil {
+		return false
+	}
+	first := n.open.readings[0].text() == ""
+	return slices.ContainsFunc(n.open.readings, func(r leafValue) bool { return (r.text() == "") != first })
 }
 
 // valueType returns the type of the value of a leaf or leaf-list instance: that
@@ -175,19 +187,33 @@ type dataView struct {
 	paths  map[writtenPath]*operandText // paths that the constraints are written with
 	sets   map[setStart]*nodeSet
 
-	open []*xnode // the leaves with a value that settle decides
+	spelt []spelling // the values that spell looks at
 
 	// The state of settle.
-	pass, depth int
-	progress    bool // the pass has ruled out some reading
+	filling  bool        // the tree has all defaults, also those that may not be in use
+	open     []*xnode    // the leaves with a value that is a question
+	defaults []*xnode    // those that may not be in use
+	queue    []*question // to try
+	waits    []*question // that the current result depends on
+	marks    int         // see keepWaits
 }
 
-func (t *Tree) view() (*dataView, error) {
-	v := &dataView{root: &xnode{}, schema: t.schema, paths: make(map[writtenPath]*operandText), sets: make(map[setStart]*nodeSet)}
+// view returns the view of a tree in which everything is settled. filling tells that
+// ApplyDefaults has added all defaults, and still has to decide which ones are in use.
+func (t *Tree) view(filling bool) (*dataView, error) {
+	v := &dataView{root: &xnode{}, schema: t.schema, paths: make(map[writtenPath]*operandText), sets: make(map[setStart]*nodeSet), filling: filling}
 	v.root.kids = v.build(t.schema.level(cambium.SchemaNodeRef{}), t.roots, v.root)
 	v.root.setOrder(orderGap)
-	if err := v.settle(v.open); err != nil {
+	if err := v.settle(); err != nil {
 		return nil, err
+	}
+	for _, s := range v.spelt {
+		if s.leaf.absent {
+			continue
+		}
+		if err := v.spell(s.leaf, s.stored); err != nil {
+			return nil, err
+		}
 	}
 	return v, nil
 }
@@ -207,11 +233,16 @@ func (v *dataView) build(level *schemaLevel, data []*node, parent *xnode) []*xno
 			continue
 		}
 		switch {
-		case sn.IsLeaf():
-			out = append(out, v.newLeaf(sn, &dn.value, parent, i))
-		case sn.IsLeafList():
+		case sn.IsLeaf(), sn.IsLeafList():
+			first := len(out)
+			if sn.IsLeaf() {
+				out = append(out, v.newLeaf(sn, &dn.value, parent, i))
+			}
 			for j := range dn.values {
 				out = append(out, v.newLeaf(sn, &dn.values[j], parent, i))
+			}
+			if v.filling && dn.added {
+				v.addDefaults(sn, dn, out[first:])
 			}
 		case sn.IsContainer():
 			xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i}
@@ -235,17 +266,22 @@ func (v *dataView) build(level *schemaLevel, data []*node, parent *xnode) []*xno
 func (v *dataView) newLeaf(sn cambium.SchemaNodeRef, value *leafValue, parent *xnode, at int) *xnode {
 	n := &xnode{name: sn.Name(), ns: sn.Namespace(), leaf: true, schema: sn, hasSchema: true, parent: parent, at: at}
 	n.setValue(*value)
-	if r := value.details().readings; r != nil {
-		n.open = &openValue{readings: r, stored: value}
+	about := value.details()
+	if about.readings != nil {
+		try := func() error { return v.tryValue(n) }
+		n.open = &openValue{question: question{try: try, leaf: n}, readings: about.readings, stored: value}
 		v.open = append(v.open, n)
+	}
+	if slices.ContainsFunc(value.allReadings(), isWritten) {
+		v.spelt = append(v.spelt, spelling{leaf: n, stored: value})
 	}
 	return n
 }
 
 func (n *xnode) setValue(v leafValue) {
-	n.leafValue, n.value = v, xmlTextFromToken(v.token)
-	if id := v.details().identity; v.isIdentity() && id.Module() == n.schema.Module() {
-		n.value = id.Name() // whatever form the token has (see distinctName)
+	n.leafValue, n.value = v, v.text()
+	if v.isIdentity() {
+		n.value = identityText(v.details().identity, n.schema.Module())
 	}
 }
 
@@ -278,28 +314,96 @@ const (
 )
 
 type xval struct {
-	kind xkind
-	ns   []*xnode
-	s    string
-	from *xnode // that has the text s, or nil
-	n    float64
-	b    bool
-	more bool // the node-set can have other nodes too, in the content of anydata
-	part bool // s has a part of the text of an identityref or instance-identifier
+	kind  xkind
+	ns    []*xnode
+	more  int64 // place of the first node that the node-set can have besides ns, or 0
+	s     string
+	parts []textPart // of s, which is text of the expression if it has none
+	n     float64
+	b     bool
 }
 
 func boolVal(b bool) xval   { return xval{kind: kBool, b: b} }
 func numVal(n float64) xval { return xval{kind: kNum, n: n} }
 func strVal(s string) xval  { return xval{kind: kStr, s: s} }
 
+// textPart is a part of a string from one place, which tells what the names in it mean
+// (see operandText).
+type textPart struct {
+	s    string
+	leaf *xnode // that has the text, or nil if the expression has it
+}
+
+// whole reports whether the part of a leaf is all of its text.
+func (p textPart) whole() bool { return p.s == p.leaf.value }
+
+// named reports whether the part is from an identityref or instance-identifier.
+func (p textPart) named() bool {
+	return p.leaf != nil && (p.leaf.isIdentity() || p.leaf.details().path != nil)
+}
+
+// isCut reports whether a function has left out some of a text with names. How much there
+// is of it depends on the names.
+func (p textPart) isCut() bool { return p.named() && !p.whole() }
+
+// joinText returns the string that consists of the parts.
+func joinText(parts []textPart) xval {
+	parts = slices.DeleteFunc(parts, func(p textPart) bool { return p.s == "" && !p.isCut() })
+	switch len(parts) {
+	case 0:
+		return strVal("")
+	case 1:
+		return xval{kind: kStr, s: parts[0].s, parts: parts}
+	}
+	var b strings.Builder
+	for _, p := range parts {
+		b.WriteString(p.s)
+	}
+	return xval{kind: kStr, s: b.String(), parts: parts}
+}
+
+// textParts returns the parts of a value other than a node-set as a string.
+func (v xval) textParts() []textPart {
+	if v.parts != nil {
+		return v.parts
+	}
+	return []textPart{{s: v.toStr()}}
+}
+
+// earlier returns the first one of two places, of which 0 is none.
+func earlier(a, b int64) int64 {
+	if a == 0 || b != 0 && b < a {
+		return b
+	}
+	return a
+}
+
+// first returns the first node of a node-set, or nil. Nodes that are not known make no
+// difference if they can only come after it.
+func (v xval) first() (*xnode, error) {
+	switch {
+	case v.more != 0 && (len(v.ns) == 0 || v.more < v.ns[0].place()):
+		return nil, errUnknown
+	case len(v.ns) == 0:
+		return nil, nil
+	}
+	return v.ns[0], nil
+}
+
 func (v xval) toBool() (bool, error) {
 	switch v.kind {
 	case kNodeset:
-		if len(v.ns) == 0 && v.more {
+		if len(v.ns) == 0 && v.more != 0 {
 			return false, errUnknown
 		}
 		return len(v.ns) > 0, nil
 	case kStr:
+		if slices.ContainsFunc(v.parts, func(p textPart) bool { return p.s != "" && !p.isCut() }) {
+			return true, nil
+		}
+		if slices.ContainsFunc(v.parts, textPart.isCut) {
+			return false, errUnknown
+		}
 		return v.s != "", nil
 	case kNum:
 		return v.n != 0 && !math.IsNaN(v.n), nil
@@ -386,8 +490,8 @@ type evaluator struct {
 
 type ectx struct {
 	node *xnode
-	pos  int // 0 if it is not known, nor is size
-	size int
+	pos  int // 0 if it is not known
+	size int // 0 if it is not known
 }
 
 func (ev *evaluator) resolveName(qname string) (ns, local string, err error) {
@@ -432,7 +536,7 @@ func (ev *evaluator) kids(n *xnode) iter.Seq[*xnode] {
 // hides reports whether the expression does not see a node of the tree, nor what
 // is below it.
 func (ev *evaluator) hides(n *xnode) bool {
-	return ev.configOnly && n.schema.ReadOnly() ||
+	return n.absent || ev.configOnly && n.schema.ReadOnly() ||
 		ev.dummy != nil && ev.dummy.schema == n.schema ||
 		len(ev.excluded) > 0 && ev.isExcluded(n.schema)
 }
@@ -530,23 +634,42 @@ func addMembers(members map[string][]string, dec *json.Decoder, parent string) e
 	return err
 }
 
+// unknownUntil returns the error for a result that depends on the answer to q.
+func (ev *evaluator) unknownUntil(q *question) error {
+	ev.wait(q)
+	return errUnknown
+}
+
 // stringValue returns the string-value of n (XPath 1.0 §5).
-func (ev *evaluator) stringValue(n *xnode) (string, error) {
-	if n.leaf {
-		return n.value, nil
+func (ev *evaluator) stringValue(n *xnode) (xval, error) {
+	parts, err := ev.appendText(nil, n)
+	if err != nil {
+		return xval{}, err
 	}
-	if n.hasContent() {
-		return "", errUnknown
+	return joinText(parts), nil
+}
+
+func (ev *evaluator) appendText(parts []textPart, n *xnode) ([]textPart, error) {
+	if n.isText {
+		n = n.parent
 	}
-	var b strings.Builder
+	switch {
+	case n.inUse != nil:
+		return nil, ev.unknownUntil(&n.inUse.question)
+	case n.open != nil:
+		return nil, ev.unknownUntil(&n.open.question)
+	case n.leaf:
+		return append(parts, textPart{s: n.value, leaf: n}), nil
+	case n.hasContent():
+		return nil, errUnknown
+	}
+	var err error
 	for k := range ev.kids(n) {
-		s, err := ev.stringValue(k)
-		if err != nil {
-			return "", err
+		if parts, err = ev.appendText(parts, k); err != nil {
+			return nil, err
 		}
-		b.WriteString(s)
 	}
-	return b.String(), nil
+	return parts, nil
 }
 
 // scalar returns v, or for a node-set its string-value: that of the first node
@@ -555,18 +678,11 @@ func (ev *evaluator) scalar(v xval) (xval, error) {
 	if v.kind != kNodeset {
 		return v, nil
 	}
-	if v.more {
-		return xval{}, errUnknown // which node is the first one
+	n, err := v.first()
+	if n == nil {
+		return strVal(""), err
 	}
-	if len(v.ns) == 0 {
-		return strVal(""), nil
-	}
-	n := v.ns[0]
-	if n.isText {
-		n = n.parent
-	}
-	s, err := ev.stringValue(n)
-	return xval{kind: kStr, s: s, from: n}, err
+	return ev.stringValue(n)
 }
 
 func (ev *evaluator) matchTest(n *xnode, test string) (bool, error) {
@@ -650,7 +766,7 @@ func (ev *evaluator) evalBinary(x *xBinary, c ectx) (xval, error) {
 		if l.kind != kNodeset || r.kind != kNodeset {
 			return xval{}, fmt.Errorf("union of non-node-sets")
 		}
-		return xval{kind: kNodeset, ns: unionNodes(l.ns, r.ns), more: l.more || r.more}, nil
+		return xval{kind: kNodeset, ns: unionNodes(l.ns, r.ns), more: earlier(l.more, r.more)}, nil
 	case "=", "!=", "<", "<=", ">", ">=":
 		l, err := ev.eval(x.lhs, c)
 		if err != nil {
@@ -721,37 +837,20 @@ func (ev *evaluator) compareValues(op string, a, b xval) (bool, error) {
 		}
 		a, b = boolVal(l), boolVal(r)
 	}
-	switch {
-	case a.kind == kNodeset || b.kind == kNodeset:
-		return ev.compareNodeset(op, a, b)
-	case equality && a.kind == kBool:
-		return (a.b == b.b) == (op == "="), nil
-	case !equality || a.kind == kNum || b.kind == kNum:
-		return applyNumOp(op, a.toNum(), b.toNum()), nil
-	default:
-		return (a.s == b.s) == (op == "="), nil
-	}
+	return ev.compareOperands(op, a, b)
 }
 
-// nameKind tells how the text of an operand names schema nodes or identities.
-type nameKind uint8
-
-const (
-	noNames      nameKind = iota
-	identityName          // "module:identity"
-	pathName              // an instance-identifier
-	nameKinds
-)
-
-// operand is one operand of a pair in a comparison: a number, a string, or a
-// node of a node-set as its string-value.
+// operand is one operand of a pair in a comparison: a number or boolean, a string, or
+// a node of a node-set as its string-value.
 type operand struct {
 	operandText
-	kind   nameKind
-	isNum  bool // a number, not a text
-	num    float64
-	hasNum bool // num is the number that the text means
-	opaque bool // the string-value is not known
+	kind    nameKind
+	leaf    *xnode // that the operand is, or nil
+	literal bool   // the text is from nodes only
+	isNum   bool   // not a text
+	num     float64
+	hasNum  bool // num is the number that the text means
+	opaque  bool // the text is not known
 }
 
 func (o *operand) toNum() float64 {
@@ -766,51 +865,48 @@ func (o *operand) toNum() float64 {
 type operands struct {
 	ev     *evaluator
 	count  int
-	nodes  []*xnode
+	value  xval
 	ready  []*operand              // of nodes that do not keep it themselves
-	scalar operand                 // the only operand if there are no nodes
-	from   *xnode                  // see xval
-	part   bool                    // see xval
+	scalar *operand                // the only operand if value is not a node-set
 	texts  [nameKinds]*operandText // the meanings of scalar, see textAs
 }
 
 func (ev *evaluator) operands(v xval) operands {
-	s := operands{ev: ev, count: 1, from: v.from, part: v.part}
+	s := operands{ev: ev, count: 1, value: v}
 	switch v.kind {
 	case kNodeset:
-		s.nodes, s.count = v.ns, len(v.ns)
-	case kNum:
-		s.scalar.num, s.scalar.isNum = v.n, true
-	default:
-		s.scalar.text = v.toStr()
-		if v.from != nil && v.from.leaf {
-			o := leafOperand(v.from)
-			s.texts[o.kind] = &o.operandText
-		}
+		s.count = len(v.ns)
+	case kStr:
+		s.scalar = ev.textOperand(v)
+	default: // a boolean is only compared with a boolean, or as a number
+		s.scalar = &operand{num: v.toNum(), isNum: true}
 	}
 	return s
 }
 
 func (s *operands) at(i int) *operand {
-	if s.nodes == nil {
-		return &s.scalar
+	if s.scalar != nil {
+		return s.scalar
 	}
 	if i < len(s.ready) && s.ready[i] != nil {
 		return s.ready[i]
 	}
-	n := s.nodes[i]
+	n := s.value.ns[i]
 	if n.isText {
 		n = n.parent
 	}
+	if n.open != nil {
+		return &operand{leaf: n} // see compareOpen
+	}
 	if n.leaf {
-		if n.operand == nil {
-			n.operand = leafOperand(n)
-		}
-		return n.operand
+		return n.asOperand()
 	}
 	// The string-value of any other node depends on the evaluator.
-	text, err := s.ev.stringValue(n)
-	o := &operand{operandText: operandText{text: text}, opaque: err != nil}
+	o := &operand{opaque: true}
+	if v, err := s.ev.stringValue(n); err == nil {
+		o = s.ev.textOperand(v)
+		o.literal = true // also if it is empty
+	}
 	if s.ready == nil {
 		s.ready = make([]*operand, s.count)
 	}
@@ -819,21 +915,13 @@ func (s *operands) at(i int) *operand {
 }
 
 // textAs returns the text of o, which is one of the operands, for a comparison with a
-// value of the given kind (see resolveNames). Only the expression has names that need
-// a meaning: the text of a node is literal, whatever it looks like. The string of an
-// identityref or instance-identifier node means what the node means.
+// value of the given kind (see operandText).
 func (s *operands) textAs(o *operand, kind nameKind) (*operandText, error) {
-	if kind == noNames || s.nodes != nil {
+	if kind == noNames || o.literal {
 		return &o.operandText, nil
 	}
-	if s.texts[kind] == nil {
-		if s.part {
-			return nil, errUnknown // the names in it are not those of the expression
-		}
-		if s.from != nil {
-			return &o.operandText, nil
-		}
-		t, err := s.ev.resolveNames(o.text, kind)
+	if s.texts[kind] == nil { // o is the scalar, as text of the expression is no node
+		t, err := s.ev.resolveNames(s.value, kind)
 		if err != nil {
 			return nil, err
 		}
@@ -842,39 +930,22 @@ func (s *operands) textAs(o *operand, kind nameKind) (*operandText, error) {
 	return s.texts[kind], nil
 }
 
-func (ev *evaluator) compareNodeset(op string, a, b xval) (bool, error) {
+func (ev *evaluator) compareOperands(op string, a, b xval) (bool, error) {
 	left, right := ev.operands(a), ev.operands(b)
-	if left.count == 0 && !a.more || right.count == 0 && !b.more {
+	if left.count == 0 && a.more == 0 || right.count == 0 && b.more == 0 {
 		return false, nil // before the work to prepare the other side
 	}
-	wantEqual, numbers := op == "=", op != "=" && op != "!="
 	var unknown error // unless a known pair decides
-	if a.more || b.more {
+	if a.more != 0 || b.more != 0 {
 		unknown = errUnknown
 	}
 	for i := range left.count {
 		l := left.at(i)
 		for j := range right.count {
 			r := right.at(j)
-			if l.opaque || r.opaque {
-				unknown = errUnknown
-				continue
-			}
-			if numbers || l.isNum || r.isNum {
-				if applyNumOp(op, l.toNum(), r.toNum()) {
-					return true, nil
-				}
-				continue
-			}
-			if l.kind == noNames && r.kind == noNames {
-				if (l.text == r.text) == wantEqual { // the usual case
-					return true, nil
-				}
-				continue
-			}
-			equal, err := comparePair(&left, &right, l, r)
+			result, err := left.compare(op, l, &right, r)
 			switch {
-			case err == nil && equal == wantEqual:
+			case err == nil && result:
 				return true, nil
 			case err == nil:
 			case errors.Is(err, errUnknown):
@@ -887,9 +958,76 @@ func (ev *evaluator) compareNodeset(op string, a, b xval) (bool, error) {
 	return false, unknown
 }
 
-// comparePair compares the texts of two operands of which one has names.
-func comparePair(left, right *operands, l, r *operand) (bool, error) {
-	lt, err := left.textAs(l, r.kind)
+// compare compares l with an operand of the other side.
+func (s *operands) compare(op string, l *operand, right *operands, r *operand) (bool, error) {
+	switch {
+	case l.opaque || r.opaque:
+		return false, errUnknown
+	case l.isOpen() || r.isOpen():
+		return s.compareOpen(op, l, right, r)
+	case op != "=" && op != "!=" || l.isNum || r.isNum:
+		return applyNumOp(op, l.toNum(), r.toNum()), nil
+	case l.kind == noNames && r.kind == noNames:
+		return (l.text == r.text) == (op == "="), nil // the usual case
+	}
+	equal, err := s.equal(l, right, r)
+	return equal == (op == "="), err
+}
+
+// compareOpen compares two operands of which one is a leaf with an open value. The result
+// is only known if it is the same for all values that the leaf can still have.
+func (s *operands) compareOpen(op string, l *operand, right *operands, r *operand) (bool, error) {
+	var results [2]bool // whether there is a false one, and a true one
+	start := len(s.ev.waits)
+	for _, x := range l.possible() {
+		for _, y := range r.possible() {
+			result, err := s.compare(op, x, right, y)
+			switch {
+			case errors.Is(err, errUnknown):
+				results = [2]bool{true, true}
+			case err != nil:
+				return false, err
+			case result:
+				results[1] = true
+			default:
+				results[0] = true
+			}
+		}
+	}
+	if results[0] != results[1] {
+		s.ev.waits = s.ev.waits[:start]
+		return results[1], nil
+	}
+	for _, o := range []*operand{l, r} {
+		if o.isOpen() {
+			s.ev.wait(&o.leaf.open.question)
+		}
+	}
+	return false, errUnknown
+}
+
+func (o *operand) isOpen() bool { return o.leaf != nil && o.leaf.open != nil }
+
+// possible returns the operands that o can still be.
+func (o *operand) possible() []*operand {
+	if !o.isOpen() {
+		return []*operand{o}
+	}
+	var out []*operand
+	for value := range o.leaf.possible {
+		n := &xnode{schema: o.leaf.schema, hasSchema: true, leaf: true}
+		n.setValue(value)
+		out = append(out, n.asOperand())
+	}
+	return out
+}
+
+// equal compares the texts of two operands of which one has names.
+func (s *operands) equal(l *operand, right *operands, r *operand) (bool, error) {
+	if l.kind == otherNames || r.kind == otherNames {
+		return s.ev.compareForms(l, r)
+	}
+	lt, err := s.textAs(l, r.kind)
 	if err != nil {
 		return false, err
 	}
@@ -897,7 +1035,7 @@ func comparePair(left, right *operands, l, r *operand) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	equal, known, err := lt.equals(rt)
+	equal, known, err := s.ev.equalTexts(lt, rt)
 	if err == nil && !known {
 		err = errUnknown
 	}
@@ -964,24 +1102,45 @@ func (ev *evaluator) evalPath(loc *xLocation, c ectx) (xval, error) {
 // to the caller.
 func (ev *evaluator) evalStep(step *xStep, cur xval, texts bool) (xval, error) {
 	out := xval{kind: kNodeset, more: cur.more}
+	if cur.more != 0 && step.axis == "parent" {
+		out.more = ev.root.place() // it is not known which nodes these are
+	}
 	var cand []*xnode
 	var seen map[*xnode]bool // only these axes can select a node from two others
 	if len(cur.ns) > 1 && (step.axis == "parent" || step.axis == "descendant-or-self") {
 		seen = make(map[*xnode]bool)
 	}
+	more := int64(0) // like out.more, for one node in cur
 	add := func(n *xnode) error {
 		if n == nil {
 			return nil
 		}
 		ok, err := ev.matchTest(n, step.test)
-		if ok {
+		switch {
+		case ok && n.inUse != nil:
+			ev.wait(&n.inUse.question)
+			more = earlier(more, n.place())
+		case ok:
 			cand = append(cand, n)
 		}
 		return err
 	}
+	addText := func(n *xnode) error {
+		var waits *question
+		if n.inUse != nil {
+			waits = &n.inUse.question
+		} else if n.mayBeEmpty() {
+			waits = &n.open.question
+		}
+		if waits == nil {
+			return add(n.ownText())
+		}
+		ev.wait(waits)
+		more = earlier(more, n.place())
+		return nil
+	}
 	for _, ctxn := range cur.ns {
-		cand = cand[:0]
-		more := false
+		cand, more = cand[:0], 0
 		switch step.axis {
 		case "self":
 			if err := add(ctxn); err != nil {
@@ -992,14 +1151,16 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, texts bool) (xval, error) {
 				return xval{}, err
 			}
 		case "child":
-			more = ev.mayHold(ctxn, step.test)
+			if ev.mayHold(ctxn, step.test) {
+				more = ctxn.place() // or later
+			}
 			for k := range ev.kids(ctxn) {
 				if err := add(k); err != nil {
 					return xval{}, err
 				}
 			}
 			if step.test == "node()" {
-				if err := add(ctxn.ownText()); err != nil {
+				if err := addText(ctxn); err != nil {
 					return xval{}, err
 				}
 			}
@@ -1013,8 +1174,10 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, texts bool) (xval, error) {
 					return err
 				}
 				if texts {
-					more = more || n.hasContent()
-					if err := add(n.ownText()); err != nil {
+					if n.hasContent() {
+						more = earlier(more, n.place())
+					}
+					if err := addText(n); err != nil {
 						return err
 					}
 				}
@@ -1036,7 +1199,7 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, texts bool) (xval, error) {
 		if err != nil {
 			return xval{}, err
 		}
-		out.more = out.more || more
+		out.more = earlier(out.more, more)
 		for _, n := range kept {
 			if seen[n] {
 				continue
@@ -1053,27 +1216,33 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, texts bool) (xval, error) {
 	return out, nil
 }
 
-// applyPredicates returns the nodes for which the predicates hold. more tells whether
-// there can be others: nodes that are not known, and known ones for which it is not
-// known whether a predicate holds. The positions are not known then.
-func (ev *evaluator) applyPredicates(nodes []*xnode, more bool, preds []xExpr) ([]*xnode, bool, error) {
+// applyPredicates returns the nodes for which the predicates hold. more is the place of
+// the first other node that there can be: one that is not known, or one for which it is
+// not known whether a predicate holds. It leaves the positions before it as they are.
+func (ev *evaluator) applyPredicates(nodes []*xnode, more int64, preds []xExpr) ([]*xnode, int64, error) {
 	for _, pred := range preds {
 		var kept []*xnode
 		unknown := more
 		for i, n := range nodes {
 			c := ectx{node: n, pos: i + 1, size: len(nodes)}
-			if more {
-				c.pos, c.size = 0, 0
+			if more != 0 {
+				c.size = 0
+				if more < n.place() {
+					c.pos = 0
+				}
 			}
 			keep, err := ev.holds(pred, c)
 			switch {
 			case errors.Is(err, errUnknown):
-				unknown = true
+				unknown = earlier(unknown, n.place())
 			case err != nil:
-				return nil, false, err
+				return nil, 0, err
 			case keep:
 				kept = append(kept, n)
 			}
+		}
+		if _, position := pred.(*xNumber); position && len(kept) > 0 {
+			unknown = 0 // no other node has this position
 		}
 		nodes, more = kept, unknown
 	}

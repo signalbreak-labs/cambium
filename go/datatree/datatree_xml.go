@@ -451,18 +451,16 @@ type xmlNSDecl struct{ prefix, uri string }
 
 // xmlLeafText renders a value of a leaf or leaf-list as XML text. Values that name
 // identities or data nodes of another module are written with each such module's own
-// prefix, declared on the value's element, as libyang prints them; an identity of the
-// leaf's own module needs a prefix only where its token has a module name (see
-// valueReader.distinctName).
+// prefix, declared on the value's element, as libyang prints them. An identity of the
+// leaf's own module needs none.
 func xmlLeafText(v leafValue) (string, []xmlNSDecl) {
 	about := v.details()
-	if v.isIdentity() && bytes.ContainsRune(v.token, ':') {
-		m := about.identity.Module()
-		return m.Prefix() + ":" + about.identity.Name(), []xmlNSDecl{{prefix: m.Prefix(), uri: m.Namespace()}}
+	if about.xml != nil {
+		return about.xml.text, about.xml.declarations
 	}
-	if about.path != nil && about.path.nodes != nil {
-		if text, decls, ok := about.path.xmlText(); ok {
-			return text, decls
+	if v.isIdentity() && bytes.ContainsRune(v.token, ':') || about.path != nil {
+		if form, ok := v.xmlForm(""); ok {
+			return form.text, form.declarations
 		}
 	}
 	return xmlTextFromToken(v.token), nil

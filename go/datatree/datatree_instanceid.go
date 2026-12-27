@@ -25,50 +25,55 @@ func (v *dataView) checkInstanceIdentifier(n *xnode, out *[]string) error {
 	if t := v.schema.leafType(n.schema); t.members != nil || !t.needsNode {
 		return nil
 	}
-	found, err := v.instanceExists(path)
+	found, _, err := v.locate(v.root, path.nodes)
 	if err == nil && found == missing {
 		*out = append(*out, fmt.Sprintf("%s: instance-identifier %q references a non-existent instance", xnodePath(n), n.value))
 	}
 	return err
 }
 
-// instanceExists reports whether there is, or may be, an instance of the path.
-func (v *dataView) instanceExists(p *instancePath) (existence, error) {
-	if p.nodes == nil {
-		return exists, nil
-	}
-	return v.instanceBelow(v.root, p.nodes)
-}
-
-func (v *dataView) instanceBelow(parent *xnode, path []iidNode) (existence, error) {
+// locate reports whether there is, or may be, an instance of the path below parent. at
+// is that instance or, if there is none, the last node on the way to it. It is nil if
+// open values decide which one that is.
+func (v *dataView) locate(parent *xnode, path []iidNode) (found existence, at *xnode, err error) {
 	if len(path) == 0 {
-		return exists, nil
+		return exists, parent, nil
 	}
-	found := missing
+	at = parent
 	for _, n := range v.candidates(parent, path[0]) {
+		start := len(v.waits)
 		selected, err := v.selects(path[0].preds, n)
 		if err != nil {
-			return missing, err
+			return missing, nil, err
 		}
+		selected = min(selected, v.presence(n))
 		if selected == missing {
+			v.waits = v.waits[:start]
 			continue
 		}
-		below, err := v.instanceBelow(n, path[1:])
+		below, last, err := v.locate(n, path[1:])
 		if err != nil {
-			return missing, err
+			return missing, nil, err
 		}
-		if found = max(found, min(selected, below)); found == exists {
+		is := min(selected, below)
+		switch {
+		case selected == undecided || is == undecided:
+			at = nil
+		case at == parent || at != nil && is > found:
+			at = last
+		}
+		if found = max(found, is); found == exists {
 			break
 		}
 	}
-	return found, nil
+	return found, at, nil
 }
 
 // candidates returns the instances below parent that a step of a path can select. There
-// can be others, except for a position.
+// can be others, except for a position. Only state data has one, where all defaults of a
+// leaf-list are in use or none.
 func (v *dataView) candidates(parent *xnode, step iidNode) []*xnode {
-	name := schemaNodeKey(step.node)
-	nodes := parent.childrenNamed(name)
+	nodes := parent.childrenNamed(schemaNodeKey(step.node))
 	if len(step.preds) == 1 && step.preds[0].kind == iidPredPos {
 		pos, err := strconv.Atoi(step.preds[0].pos)
 		if err != nil || pos > len(nodes) {
@@ -82,13 +87,24 @@ func (v *dataView) candidates(parent *xnode, step iidNode) []*xnode {
 	key := setStart{start: parent, node: step.node}
 	set := v.sets[key]
 	if set == nil {
-		set = &nodeSet{nodes: nodes}
+		set = &nodeSet{nodes: nodes, places: []leafPlace{{}}}
+		if step.node.IsList() {
+			set.places = nil
+			for _, k := range childRefs(step.node.ListKeys()) {
+				set.places = append(set.places, leafPlace{name: schemaNodeKey(k)})
+			}
+		}
 		v.sets[key] = set
 	}
-	for _, pred := range step.preds {
-		set = pred.narrow(set)
+	texts := make([][]string, len(set.places))
+	for i, place := range set.places {
+		for _, pred := range step.preds {
+			if pred.leafName() == place.name {
+				texts[i] = appendTexts(nil, slices.Values(pred.value.allReadings()))
+			}
+		}
 	}
-	return set.nodes
+	return v.withTexts(set, texts)
 }
 
 // selects reports whether the predicates hold, or may hold, for one of the candidates.
@@ -103,7 +119,7 @@ func (v *dataView) selects(preds []iidValuePred, n *xnode) (existence, error) {
 			return missing, nil
 		}
 		is, err := v.hasKeyValue(l, pred.value)
-		if err != nil {
+		if err != nil || is == missing {
 			return missing, err
 		}
 		selected = min(selected, is)
@@ -112,23 +128,143 @@ func (v *dataView) selects(preds []iidValuePred, n *xnode) (existence, error) {
 }
 
 // hasKeyValue reports whether the key l has, or may have, the value in a path. That one
-// means what it would mean in l.
+// means what it would mean in l. If no member type accepts it there, it is no key.
 func (v *dataView) hasKeyValue(l *xnode, value leafValue) (existence, error) {
-	if equal, known, err := l.sameReadings(value); known || err != nil {
-		return existsIf(equal), err
+	readings := value.allReadings()
+	if l.open != nil && l.canBeAll(readings) {
+		return exists, nil // whatever the tree decides, it does so for both
 	}
-	if err := v.decide(l); err != nil {
-		return missing, err
+	open := value.details().readings != nil
+	if open {
+		var err error
+		if readings, err = v.read(l, readings); err != nil {
+			return missing, err
+		}
 	}
-	readings, err := v.readings(l, value.allReadings())
-	if err != nil {
-		return missing, err
+	return forAll(readings, func(r leafValue) (existence, error) {
+		if open && !r.isAccepted() {
+			return missing, nil
+		}
+		return v.matches(l, r, v.sameValue)
+	})
+}
+
+// isAccepted reports whether a member type accepts a reading of a value.
+func (v leafValue) isAccepted() bool {
+	about := v.details()
+	return about.member != nil || about.path != nil
+}
+
+// canBeAll reports whether the tree has to select one of the readings for the open leaf l
+// too, and one of them is valid in any case.
+func (n *xnode) canBeAll(readings []leafValue) bool {
+	all := n.details().readings
+	if len(readings) > len(all) || !readings[len(readings)-1].isAccepted() {
+		return false
 	}
-	if l.open != nil || len(readings) > 1 {
-		return undecided, nil
+	return slices.EqualFunc(all[len(all)-len(readings):], readings, func(a, b leafValue) bool {
+		return a.details().path == nil && a.details().member == b.details().member && a.text() == b.text()
+	})
+}
+
+// readKeys returns the value with the readings that the keys can still have in the entries
+// that the path selects, or in new ones where there are none. It returns the value as it
+// is if the tree has decided nothing about them.
+func (v *dataView) readKeys(value leafValue) (leafValue, error) {
+	if !value.hasOpenKeys() {
+		return value, nil
 	}
-	equal, known, err := l.same(readings[0])
-	return existsIf(equal || !known), err
+	path, start := value.details().path, len(v.waits)
+	_, at, err := v.locate(v.root, path.nodes)
+	if err != nil || at == nil {
+		return value, err
+	}
+	v.waits = v.waits[:start]
+	var on []*xnode // the nodes on the way
+	for n := at; n.parent != nil; n = n.parent {
+		on = append(on, n)
+	}
+	slices.Reverse(on)
+	for _, step := range path.nodes[len(on):] {
+		parent := v.root
+		if len(on) > 0 {
+			parent = on[len(on)-1]
+		}
+		on = append(on, dummyMissingNode(parent, step.node))
+	}
+	changed := false
+	read, err := value.withKeys(func(step int, key iidValuePred) (leafValue, error) {
+		l := on[step].leafNamed(key.leafName())
+		if l == nil {
+			l = dummyMissingNode(on[step], key.leaf)
+		}
+		readings := key.value.allReadings()
+		left, err := v.read(l, readings)
+		if err != nil {
+			return leafValue{}, err
+		}
+		if len(left) > 1 || left[0].hasOpenKeys() {
+			changed = changed || len(left) < len(readings) || left[0].about != readings[0].about
+			return left[0].withReadings(left), nil
+		}
+		changed = true
+		if !left[0].isAccepted() {
+			// There is no such entry, but the path can still be valid if it needs no
+			// instance. Like in libyang, the key has the first of all its meanings.
+			return left[0].details().readings[0].withFirstKeys().withReadings(nil), nil
+		}
+		return left[0].withReadings(nil), nil
+	})
+	if err != nil || !changed {
+		return value, err
+	}
+	return read, nil
+}
+
+// hasOpenKeys reports whether v is a path with a key that the tree has not decided yet.
+func (v leafValue) hasOpenKeys() bool {
+	path := v.details().path
+	return path != nil && path.openKeys
+}
+
+// withFirstKeys returns the value with the first reading of each key that is open.
+func (v leafValue) withFirstKeys() leafValue {
+	if !v.hasOpenKeys() {
+		return v
+	}
+	first, _ := v.withKeys(func(_ int, key iidValuePred) (leafValue, error) {
+		return key.value.withFirstKeys().withReadings(nil), nil
+	})
+	return first
+}
+
+// withKeys returns the value of a path with other values for the keys that are open.
+func (v leafValue) withKeys(read func(step int, key iidValuePred) (leafValue, error)) (leafValue, error) {
+	old := v.details().path
+	path := &instancePath{nodes: slices.Clone(old.nodes), names: old.names}
+	for i := range path.nodes {
+		preds := slices.Clone(path.nodes[i].preds)
+		for j := range preds {
+			key := &preds[j]
+			if key.value.details().readings != nil {
+				value, err := read(i, *key)
+				if err != nil {
+					return leafValue{}, err
+				}
+				key.value = value
+				path.openKeys = path.openKeys || value.details().readings != nil
+			}
+			path.open = path.open || key.value.isUnknownPath()
+		}
+		path.nodes[i].preds = preds
+	}
+	var ok bool
+	if path.text, ok = jsonPath(path.nodes); !ok {
+		path.text = old.text // both quotes are in the new value
+	}
+	about := *v.details()
+	about.path, about.readings = path, nil
+	return leafValue{token: jsonStringToken(path.text), about: &about}, nil
 }
 
 // Instance-identifier values (RFC 7950 §9.13) are paths to data nodes, and
@@ -146,9 +282,8 @@ type instancePath struct {
 	nodes []iidNode // the path, or nil if it needs a module that is not known
 	names valueNames
 
-	// open tells that the meaning is not fully known: there are no nodes, the value
-	// of a key is such a path itself, or the tree decides about that value.
-	open bool
+	open     bool // it needs a module that is not known, maybe only in the value of a key
+	openKeys bool // the tree decides what the value of a key means
 
 	steps []iidStep                               // the path as written, if there are no nodes
 	loose string                                  // see looseText
@@ -268,12 +403,13 @@ func (p *iidParser) qname() (qual, name string, ok bool) {
 	return qual, name, true
 }
 
-// ident reads a YANG identifier: [A-Za-z_][A-Za-z0-9_.-]*.
+// ident reads a YANG identifier: [A-Za-z_][A-Za-z0-9_.-]*, maybe with a mark (see
+// mixedScope).
 func (p *iidParser) ident() (string, bool) {
 	start := p.i
 	for p.i < len(p.s) {
 		c := p.s[p.i]
-		letter := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
+		letter := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == ofNode[0] && p.i > start
 		if !letter && (p.i == start || (c < '0' || c > '9') && c != '-' && c != '.') {
 			break
 		}
@@ -330,18 +466,6 @@ type iidValuePred struct {
 	leaf  cambium.SchemaNodeRef // the key leaf, or the leaf-list itself
 	value leafValue
 	pos   string
-}
-
-// narrow leaves out nodes for which the predicate does not hold.
-func (p iidValuePred) narrow(nodes *nodeSet) *nodeSet {
-	if len(nodes.nodes) <= fewNodes {
-		return nodes
-	}
-	leaf, readings := p.leafName(), p.value.allReadings()
-	if slices.ContainsFunc(readings, leafValue.hasOpenPath) || nodes.index(leaf).paths != nil {
-		return nodes // such a path can be the same as one with another text
-	}
-	return nodes.having(leaf, appendTexts(nil, slices.Values(readings))...)
 }
 
 // leafName returns the name of the key, or no name for the value of a leaf-list.
@@ -421,11 +545,15 @@ func (n valueNames) qualify(steps []iidStep) bool {
 // name lacks its qualifier, if the schema cannot have such a node, or if a key has a
 // value that is not valid for its type.
 func (n valueNames) path(text string) (p *instancePath, valid bool, err error) {
+	if _, mixed := n.scope.(mixedScope); !mixed && strings.Contains(text, ofNode) {
+		return nil, false, nil // no name can have this character
+	}
 	steps, ok := parseInstanceIdentifier(text)
 	if !ok || !n.qualify(steps) {
 		return nil, false, nil
 	}
-	unresolved := &instancePath{text: strings.TrimRight(text, " \t\n\r"), names: n, open: true, steps: steps}
+	written := strings.ReplaceAll(strings.TrimRight(text, " \t\n\r"), ofNode, "")
+	unresolved := &instancePath{text: written, names: n, open: true, steps: steps}
 	first, ok := n.moduleOf(steps[0].qual)
 	if !ok {
 		return unresolved, true, nil
@@ -441,14 +569,14 @@ func (n valueNames) path(text string) (p *instancePath, valid bool, err error) {
 	if !ok {
 		return unresolved, true, nil
 	}
-	return &instancePath{text: canonical, nodes: r.nodes, names: n, open: r.open}, true, nil
+	return &instancePath{text: canonical, nodes: r.nodes, names: n, open: r.open, openKeys: r.openKeys}, true, nil
 }
 
 // resolvedPath is a path that valueNames.resolve has looked up in the schema.
 type resolvedPath struct {
-	nodes []iidNode // nil if the schema has no such path
-	known bool      // whether that is certain, as all modules it needs are known
-	open  bool      // see instancePath
+	nodes          []iidNode // nil if the schema has no such path
+	known          bool      // whether that is certain, as all modules it needs are known
+	open, openKeys bool      // see instancePath
 }
 
 // resolve resolves parsed steps against the schema: the given nodes for the first
@@ -481,7 +609,7 @@ func (n valueNames) resolve(steps []iidStep, candidates []cambium.SchemaNodeRef)
 				continue
 			}
 			pred := &resolved.preds[i]
-			r := valueReader{module: pred.leaf.Module(), names: n, text: p.value}
+			r := valueReader{module: pred.leaf.Module(), names: n, text: p.value, isKey: true}
 			value, valid, err := r.read(n.schema.leafType(pred.leaf), true)
 			if err != nil {
 				return resolvedPath{}, fmt.Errorf("%s: predicate: %w", pred.leaf.Path(), err)
@@ -489,13 +617,8 @@ func (n valueNames) resolve(steps []iidStep, candidates []cambium.SchemaNodeRef)
 			if !valid {
 				return invalid, nil
 			}
-			if about := value.details(); about.readings != nil {
-				out.open = true
-				if !value.isIdentity() && about.path == nil && !value.readsAlike() {
-					value.token = jsonStringToken(p.value) // the canonical form is not known
-				}
-			}
-			out.open = out.open || value.hasOpenPath()
+			out.openKeys = out.openKeys || value.details().readings != nil
+			out.open = out.open || value.isUnknownPath()
 			pred.value = value
 		}
 		out.nodes = append(out.nodes, resolved)
@@ -535,64 +658,78 @@ func (n valueNames) find(candidates []cambium.SchemaNodeRef, name, qualifier str
 	return cambium.SchemaNodeRef{}, false
 }
 
-// same compares two paths. known is false if they can be two forms of one path.
-func (p *instancePath) same(q *instancePath) (equal, known bool, err error) {
+// isUnknownPath reports whether v is a path that can be the same as one with another
+// text, as it needs a module that is not known.
+func (v leafValue) isUnknownPath() bool {
+	path := v.details().path
+	return path != nil && path.open
+}
+
+// samePath compares two paths.
+func (v *dataView) samePath(p, q *instancePath) (same existence, err error) {
 	if p.nodes == nil && q.nodes == nil {
-		if (p.names.scope == nil) != (q.names.scope == nil) {
-			return false, false, nil // namespaces and names of modules
+		equal := p.text == q.text
+		if (p.names.scope == nil) != (q.names.scope == nil) || equal != (p.looseText() == q.looseText()) {
+			return unknown, nil // they have namespaces and names of modules, or two forms
 		}
-		equal = p.text == q.text
-		return equal, equal == (p.looseText() == q.looseText()), nil
+		if !equal {
+			return missing, nil
+		}
+		return exists, nil
 	}
 	// The module that one path needs is known where the other one is.
 	if p.nodes == nil {
-		p, err = p.startingAt(q.nodes[0].node)
+		p, err = v.startingAt(p, q.nodes[0].node)
 	} else if q.nodes == nil {
-		q, err = q.startingAt(p.nodes[0].node)
+		q, err = v.startingAt(q, p.nodes[0].node)
 	}
-	if err != nil || p.nodes == nil || q.nodes == nil || len(p.nodes) != len(q.nodes) {
-		return false, true, err
+	if err != nil || len(p.nodes) != len(q.nodes) {
+		return missing, err
 	}
-	known = true
+	same = exists
 	for i, a := range p.nodes {
 		b := q.nodes[i]
 		if a.node != b.node || len(a.preds) != len(b.preds) {
-			return false, true, nil
+			return missing, nil
 		}
 		for j, x := range a.preds {
 			y := b.preds[j]
 			if x.kind != y.kind || x.leaf != y.leaf || x.pos != y.pos && x.kind == iidPredPos {
-				return false, true, nil
+				return missing, nil
 			}
 			if x.kind == iidPredPos {
 				continue
 			}
-			equal, certain, err := x.value.sameReadings(y.value)
-			if err != nil || certain && !equal {
-				return false, true, err
+			is := maybeSame(x.value, y.value)
+			if x.value.details().readings == nil && y.value.details().readings == nil {
+				is, err = v.sameValue(x.value, y.value)
 			}
-			known = known && certain
+			if err != nil || is == missing {
+				return missing, err
+			}
+			same = min(same, is)
 		}
 	}
-	return known, known, nil
+	return same, nil
 }
 
 // startingAt returns what a path without nodes means if its first step is the node
 // first. The result has no nodes if it cannot be.
-func (p *instancePath) startingAt(first cambium.SchemaNodeRef) (*instancePath, error) {
-	if q, ok := p.from[first]; ok {
-		return q, nil
+func (v *dataView) startingAt(p *instancePath, first cambium.SchemaNodeRef) (*instancePath, error) {
+	q, ok := p.from[first]
+	if !ok {
+		r, err := p.names.resolve(p.steps, []cambium.SchemaNodeRef{first})
+		if err != nil {
+			return nil, err
+		}
+		q = &instancePath{nodes: r.nodes, openKeys: r.openKeys}
+		if p.from == nil {
+			p.from = make(map[cambium.SchemaNodeRef]*instancePath)
+		}
+		p.from[first] = q
 	}
-	r, err := p.names.resolve(p.steps, []cambium.SchemaNodeRef{first})
-	if err != nil {
-		return nil, err
-	}
-	q := &instancePath{nodes: r.nodes}
-	if p.from == nil {
-		p.from = make(map[cambium.SchemaNodeRef]*instancePath)
-	}
-	p.from[first] = q
-	return q, nil
+	read, err := v.readKeys(leafValue{about: &valueDetails{path: q}})
+	return read.details().path, err
 }
 
 // key returns what the text of a path does not tell about it (see leafValue.key).
@@ -604,9 +741,7 @@ func (p *instancePath) key() string {
 	for _, n := range p.nodes {
 		for _, pred := range n.preds {
 			if pred.kind != iidPredPos {
-				for _, r := range pred.value.allReadings() {
-					b.WriteString(" " + r.key())
-				}
+				b.WriteString(" " + pred.value.key())
 			}
 		}
 	}
@@ -617,6 +752,11 @@ func (p *instancePath) key() string {
 // and wherever it changes, bare key names, values single-quoted unless they contain
 // a single quote. ok is false if a value has both quotes, which no form can have.
 func jsonPath(nodes []iidNode) (text string, ok bool) {
+	return writeJSONPath(nodes, leafValue.text)
+}
+
+// writeJSONPath does the same with another text for the values of the keys.
+func writeJSONPath(nodes []iidNode, key func(leafValue) string) (text string, ok bool) {
 	var b strings.Builder
 	prev := ""
 	for _, n := range nodes {
@@ -628,7 +768,7 @@ func jsonPath(nodes []iidNode) (text string, ok bool) {
 		}
 		b.WriteString(n.node.Name())
 		for _, p := range n.preds {
-			if !writeIIDPred(&b, p, "", p.value.text()) {
+			if !writeIIDPred(&b, p, "", key(p.value)) {
 				return "", false
 			}
 		}
@@ -636,30 +776,19 @@ func jsonPath(nodes []iidNode) (text string, ok bool) {
 	return b.String(), true
 }
 
-// xmlText writes the XML form of a path that has nodes, and returns the prefix
-// declarations that it uses.
-func (p *instancePath) xmlText() (text string, declarations []xmlNSDecl, ok bool) {
-	prefix := func(m cambium.Module) string {
-		for _, d := range declarations {
-			if d.uri == m.Namespace() {
-				return d.prefix
-			}
-		}
-		d := xmlNSDecl{prefix: m.Prefix(), uri: m.Namespace()}
-		taken := func(other xmlNSDecl) bool { return other.prefix == d.prefix }
-		for i := 1; slices.ContainsFunc(declarations, taken); i++ {
-			d.prefix = m.Prefix() + strconv.Itoa(i) // two modules can have one prefix
-		}
-		declarations = append(declarations, d)
-		return d.prefix
+// prefixedText returns the text of a value with prefixes in place of the names of
+// modules, as XML and expressions have them. A path that needs a module which is not known
+// keeps the names that it has. ok is false if a key has both quotes, which no form can have.
+func (v leafValue) prefixedText(prefix func(cambium.Module) string) (text string, ok bool) {
+	about := v.details()
+	switch {
+	case v.isIdentity():
+		return prefix(about.identity.Module()) + ":" + about.identity.Name(), true
+	case about.path == nil || about.path.nodes == nil:
+		return v.text(), true
 	}
-	text, ok = prefixedPath(p.nodes, prefix)
-	return text, declarations, ok
-}
-
-func prefixedPath(nodes []iidNode, prefix func(cambium.Module) string) (text string, ok bool) {
 	var b strings.Builder
-	for _, n := range nodes {
+	for _, n := range about.path.nodes {
 		b.WriteByte('/')
 		b.WriteString(prefix(n.node.Module()))
 		b.WriteByte(':')
@@ -669,15 +798,8 @@ func prefixedPath(nodes []iidNode, prefix func(cambium.Module) string) (text str
 			if p.kind == iidPredKey {
 				keyPrefix = prefix(p.leaf.Module())
 			}
-			value, about := p.value.text(), p.value.details()
-			if p.value.isIdentity() {
-				value = prefix(about.identity.Module()) + ":" + about.identity.Name()
-			} else if about.path != nil && about.path.nodes != nil {
-				if value, ok = prefixedPath(about.path.nodes, prefix); !ok {
-					return "", false
-				}
-			}
-			if !writeIIDPred(&b, p, keyPrefix, value) {
+			value, ok := p.value.prefixedText(prefix)
+			if !ok || !writeIIDPred(&b, p, keyPrefix, value) {
 				return "", false
 			}
 		}

@@ -86,6 +86,7 @@ type node struct {
 	values   []leafValue // kindLeafList: ordered values
 	children []*node     // kindContainer: ordered children
 	entries  [][]*node   // kindList: each entry is its ordered child nodes
+	added    bool        // by ApplyDefaults, which decides about it again in the next call
 
 	// anydata/anyxml opaque payload: the inner content captured in the format it
 	// was parsed (compact JSON value bytes for FormatJSONIETF). The
@@ -110,11 +111,18 @@ type valueDetails struct {
 	identity cambium.Identity // that the value names, or the zero Identity
 	path     *instancePath    // of an instance-identifier, or nil
 
-	// readings has the values that the text can mean in a union with a type that
-	// needs an instance, in the order of the members. The tree decides which one
-	// counts (see Tree.settle). The last one does if no other does. Each of them has
-	// all readings too, so that the next validation can decide again.
+	// readings has the values that the text can mean if the tree decides which one
+	// counts (see dataView.settle), in the order of the members of the union. The last one
+	// does if no other does. Each of them has all readings too, so that the next
+	// validation can decide again.
 	readings []leafValue
+
+	// written is the value as it was written, or nil if the usual form of the value is
+	// surely read as the same value. Else xml is the form in XML that is, and the token
+	// has the one in JSON_IETF (see spell). It is also nil once no change of the tree can
+	// make a difference to these forms.
+	written *valueReader
+	xml     *xmlForm
 }
 
 var noDetails valueDetails

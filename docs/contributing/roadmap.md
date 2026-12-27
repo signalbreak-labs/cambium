@@ -64,8 +64,9 @@ lands rather than adding another dated file.
     engine now covers the YANG functions `re-match`, `bit-is-set`, `derived-from`,
     and `derived-from-or-self`; it still **skips** functions and axes it does not
     implement, such as `deref()`, `enum-value()`, `translate()`, and explicit axes,
-    rather than mis-evaluating them. `must`/`when` do not yet see default values or
-    absent non-presence containers, which libyang instantiates before validating.
+    rather than mis-evaluating them. In `Validate`, `must`/`when` do not yet see
+    default values or absent non-presence containers, which libyang instantiates
+    before validating.
 
   The goal is a complete, stable pure-Go data tier so that the full
   parse → validate → serialize path can run with the same portability the schema

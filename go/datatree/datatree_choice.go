@@ -160,7 +160,7 @@ func choiceActive(view *dataView, parent *xnode, choice cambium.SchemaNodeRef) (
 		}
 	}
 	for _, w := range whens {
-		contextNode := missingConstraintContext(parent, nil, max(w.depth, 1))
+		contextNode := missingConstraintContext(parent, nil, w.depth)
 		if contextNode == nil {
 			return false, nil
 		}

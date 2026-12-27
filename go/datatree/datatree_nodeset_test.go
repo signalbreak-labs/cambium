@@ -11,8 +11,8 @@ import (
 	"github.com/signalbreak-labs/cambium/go/cambium"
 )
 
-// The keys of a path must select the entries without a look at each of them. A path in
-// a key can have several forms, so it can need more.
+// The keys of a path must select the entries without a look at each of them, also where
+// a key has a path that has several forms, or that needs a module that is not known.
 func TestInstanceIdentifierCandidates(t *testing.T) {
 	const src = `module m {
  yang-version 1.1; namespace "urn:m"; prefix m;
@@ -59,17 +59,17 @@ func TestInstanceIdentifierCandidates(t *testing.T) {
 		{"/m:state[51]", 0, missing},
 		{"/m:state[99999999999999999999]", 0, missing},
 		{"/m:open[k=\"/m:one[k='7']\"]", 1, exists},
-		{"/m:open[k=\"/far:one[k='7']\"]", n, missing},
+		{"/m:open[k=\"/far:one[k='7']\"]", 1, missing},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			doc := fmt.Sprintf(`{"m:one":[%s],"m:two":[%s],"m:ll":[%s],"m:open":[%s],"m:state":[%s],"m:ref":[%q]}`,
 				entries(`{"k":"%d"}`), entries(`{"j":"j","k":"%d"}`), entries(`"%d"`),
-				entries(`{"k":"/m:one[k='%d']"}`), entries(`{"x":"%d"}`), tc.path)
+				`{"k":"/far:x"},`+entries(`{"k":"/m:one[k='%d']"}`), entries(`{"x":"%d"}`), tc.path)
 			tree, err := ParseModules(ctx.Modules(), FormatJSONIETF, []byte(doc))
 			if err != nil {
 				t.Fatal(err)
 			}
-			v, err := tree.view()
+			v, err := tree.view(false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -81,7 +81,7 @@ func TestInstanceIdentifierCandidates(t *testing.T) {
 			if got := len(v.candidates(v.root, path.nodes[0])); got != tc.candidates {
 				t.Errorf("got %d candidates, want %d", got, tc.candidates)
 			}
-			if got, err := v.instanceExists(path); err != nil || got != tc.found {
+			if got, _, err := v.locate(v.root, path.nodes); err != nil || got != tc.found {
 				t.Errorf("got %d, %v, want %d", got, err, tc.found)
 			}
 		})

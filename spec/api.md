@@ -1027,7 +1027,11 @@ Backend/data-tier fixtures where both sides have a comparable backend.
     `Tree.ApplyDefaults() error` is transactional: failure leaves all original
     nodes, nested values and ordering unchanged. Successful application preserves
     schema order, keys-first order, user order, canonical system order and
-    idempotence. Guards see the initial tree view, without fixed-point reevaluation.
+    idempotence. Guards see the other defaults, and the result satisfies the guard of
+    every default in it. Defaults whose guards cannot be decided, because each of them
+    needs the result of another one in a circle, are omitted, and so are those whose
+    guards need to know about them. The result depends only on the data that was given,
+    not on schema order or on earlier calls.
     Callers must handle the returned error. Ordinary Go call statements remain
     legal, but method values typed `func()` and interfaces declaring
     `ApplyDefaults()` must migrate to the error-returning signature; this is a real

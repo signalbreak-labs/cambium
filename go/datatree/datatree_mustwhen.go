@@ -18,6 +18,7 @@ import (
 // returned.
 func walkMustWhen(view *dataView, n *xnode, out *[]string) error {
 	if n.hasSchema {
+		before := len(*out)
 		for _, w := range conditions(n.schema) {
 			contextNode := constraintContextNode(n, w.depth)
 			if contextNode == nil {
@@ -36,7 +37,10 @@ func walkMustWhen(view *dataView, n *xnode, out *[]string) error {
 				return fmt.Errorf("%s: when %q: %w", xnodePath(n), w.Expression(), err)
 			}
 			if disposition == predicateFalse {
-				*out = append(*out, fmt.Sprintf("%s: when condition %q is not satisfied", xnodePath(n), w.Expression()))
+				violation := fmt.Sprintf("%s: when condition %q is not satisfied", xnodePath(n), w.Expression())
+				if !slices.Contains((*out)[before:], violation) { // two conditions can have one text
+					*out = append(*out, violation)
+				}
 			}
 		}
 		c := ectx{node: n, pos: 1, size: 1}
@@ -81,6 +85,9 @@ type condition struct {
 func conditions(sn cambium.SchemaNodeRef) []condition {
 	var out []condition
 	for _, w := range sn.Whens() {
+		if sn.IsChoice() && w.ContextAncestorDepth() == 0 {
+			continue // its own one, see below
+		}
 		c := condition{WhenConstraint: w, depth: w.ContextAncestorDepth(), excluded: w.ExcludedSubtreeRoots(), holder: sn}
 		for _, a := range sn.Ancestors() {
 			if slices.Contains(c.excluded, a) {
@@ -91,20 +98,34 @@ func conditions(sn cambium.SchemaNodeRef) []condition {
 	}
 	// The schema passes on the statement of a choice or case, but not at the top
 	// level of a module, nor to what an augment adds to the choice.
-	for {
-		parent, ok := sn.Parent()
-		if !ok || !parent.IsChoice() && !parent.IsCase() {
-			return out
-		}
-		for _, w := range parent.Whens() {
-			if w.ContextAncestorDepth() == 0 && !slices.ContainsFunc(out, func(c condition) bool {
-				return c.depth == 1 && c.Expression() == w.Expression() && c.SourceModule() == w.SourceModule()
-			}) {
-				out = append(out, condition{WhenConstraint: w, depth: 1, excluded: []cambium.SchemaNodeRef{parent}, holder: parent})
+	around := sn
+	if !sn.IsChoice() {
+		around, _ = sn.Parent()
+	}
+	for around.IsChoice() || around.IsCase() {
+		for _, w := range around.Whens() {
+			if w.ContextAncestorDepth() != 0 {
+				continue // passed on
+			}
+			c := condition{WhenConstraint: w, depth: 1, excluded: []cambium.SchemaNodeRef{around}, holder: around}
+			if around.IsChoice() {
+				c.excluded = choiceCases(around) // as the schema has it
+			}
+			if !slices.ContainsFunc(out, c.same) {
+				out = append(out, c)
 			}
 		}
-		sn = parent
+		around, _ = around.Parent()
 	}
+	return out
+}
+
+// same reports whether two conditions of one node have the same result in any tree.
+// Two statements with the same text need not: each one hides other nodes, and only one
+// may see state data.
+func (c condition) same(d condition) bool {
+	return c.Expression() == d.Expression() && c.SourceModule() == d.SourceModule() && c.depth == d.depth &&
+		c.holder.RepresentsConfigurationData() == d.holder.RepresentsConfigurationData() && slices.Equal(c.excluded, d.excluded)
 }
 
 func constraintContextNode(n *xnode, ancestorDepth int) *xnode {
@@ -195,19 +216,25 @@ const (
 	predicateFalse predicateResult = iota
 	predicateTrue
 	legacyUnsupported
+	predicateUndecided // only while the tree is being settled
 )
 
 // constraintDisposition is the sole compatibility boundary for predicates.
 // Only matcher-origin errors escape; unrelated unsupported XPath keeps its
 // historical present-node skip / absent-node inactive disposition.
 func constraintDisposition(ev *evaluator, expr string, c ectx) (predicateResult, error) {
+	start := len(ev.waits)
 	ok, err := evalConstraint(ev, expr, c)
 	if err != nil {
-		if isMatcherError(err) {
+		switch {
+		case len(ev.waits) > start:
+			return predicateUndecided, nil // the error may not come back
+		case isMatcherError(err):
 			return predicateFalse, err
 		}
 		return legacyUnsupported, nil
 	}
+	ev.waits = ev.waits[:start]
 	if ok {
 		return predicateTrue, nil
 	}

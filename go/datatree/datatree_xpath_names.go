@@ -15,39 +15,53 @@ import (
 // Names in comparisons. The names in the value of an identityref or
 // instance-identifier are module names, as in JSON_IETF, but those in an
 // expression are prefixes of the module that it is written in (RFC 7950 §6.4.1,
-// §9.10.3). Text is therefore resolved for a comparison with such a value.
+// §9.10.3). What a name in a string means depends on where it comes from:
+//   - Text of the expression is resolved for a comparison with such a value.
+//   - Text of nodes is literal, whatever it looks like.
+//   - The text of an identityref or instance-identifier means what the node means.
+//
+// It makes no difference whether a function has made the string, as long as it has
+// not changed the text. A function can also put together text from several places, or
+// leave out some of it. Then the string can have more than one meaning, and only a
+// result that is the same for all of them is known.
+
+// nameKind tells how the text of an operand names schema nodes or identities.
+type nameKind uint8
+
+const (
+	noNames      nameKind = iota
+	identityName          // "module:identity"
+	pathName              // an instance-identifier
+	otherNames            // in a string with such a text and more
+	nameKinds
+)
 
 // operandText is the text of an operand, as it is or for a comparison with a
 // value of some nameKind.
 type operandText struct {
-	text string
-	path *instancePath // that the text means, or nil
-
-	// other is the meaning of the text if a prefix in it that does not resolve is
-	// that of the belongs-to statement of a submodule.
-	other *operandText
+	text  string
+	path  *instancePath // that the text means, or nil
+	other *operandText  // what the text can mean instead, or nil
 }
 
-// equals compares two texts. known is false if the result can be wrong because a
+// equalTexts compares two texts. known is false if the result can be wrong because a
 // prefix or the type of a key is not known.
-func (t *operandText) equals(u *operandText) (equal, known bool, err error) {
-	equal, known, err = t.equalAsRead(u)
-	if err != nil || t.other == nil && u.other == nil {
-		return equal, known, err
+func (ev *evaluator) equalTexts(t, u *operandText) (equal, known bool, err error) {
+	equal, known, err = ev.equalAsRead(t, u)
+	for known && err == nil && (t.other != nil || u.other != nil) {
+		// Two texts that both have another meaning have it for the same reason.
+		t, u = cmp.Or(t.other, t), cmp.Or(u.other, u)
+		var same bool
+		same, known, err = ev.equalAsRead(t, u)
+		known = known && same == equal
 	}
-	if t.other != nil {
-		t = t.other
-	}
-	if u.other != nil {
-		u = u.other
-	}
-	otherEqual, otherKnown, err := t.equalAsRead(u)
-	return equal, known && otherKnown && equal == otherEqual, err
+	return equal, known, err
 }
 
-func (t *operandText) equalAsRead(u *operandText) (equal, known bool, err error) {
+func (ev *evaluator) equalAsRead(t, u *operandText) (equal, known bool, err error) {
 	if t.path != nil && u.path != nil {
-		return t.path.same(u.path)
+		same, err := ev.samePath(t.path, u.path)
+		return same == exists, same == exists || same == missing, err
 	}
 	equal = t.text == u.text
 	if t.path == nil && u.path == nil {
@@ -56,12 +70,34 @@ func (t *operandText) equalAsRead(u *operandText) (equal, known bool, err error)
 	// The other text names no node. It can be the same by chance if the path has
 	// the prefixes of a document.
 	p := cmp.Or(t.path, u.path)
+	if p.openKeys {
+		return equal, looseKey(t.text) != looseKey(u.text), nil
+	}
 	return equal, !equal || !p.open || p.names.scope == nil, nil
 }
 
-// resolveNames returns the meaning of text in an expression for a comparison with
-// a value of the given kind. A name that does not resolve stays as written.
-func (ev *evaluator) resolveNames(text string, kind nameKind) (*operandText, error) {
+// resolveNames returns the meaning of a string for a comparison with a value of the
+// given kind, if some of its text is from the expression. A name that does not resolve
+// stays as written.
+func (ev *evaluator) resolveNames(v xval, kind nameKind) (*operandText, error) {
+	t, err := ev.resolveText(v.s, kind)
+	marked := v.markNames()
+	if err != nil || marked == v.s {
+		return t, err
+	}
+	// Such a name can be one of a module, like in text that is only from nodes.
+	u := &operandText{text: v.s}
+	if kind == pathName {
+		if u, err = ev.readPath(marked, mixedScope{ev: ev}); err != nil {
+			return nil, err
+		}
+	}
+	u.other = t
+	return u, nil
+}
+
+// resolveText does the same for text of the expression.
+func (ev *evaluator) resolveText(text string, kind nameKind) (*operandText, error) {
 	if kind == pathName {
 		return ev.resolvePath(text)
 	}
@@ -74,9 +110,57 @@ func (ev *evaluator) resolveNames(text string, kind nameKind) (*operandText, err
 	if mod, ok := ev.module.ResolvePrefix(prefix); ok {
 		t.text = mod.Name() + ":" + local
 	} else if ev.hasSubmodules() {
+		// The prefix can be that of the belongs-to statement of a submodule.
 		t.other = &operandText{text: ev.module.Name() + ":" + local}
 	}
 	return t, nil
+}
+
+// ofNode is the mark for a name in front of a colon that a node has in its text. The same
+// word can be a prefix of the expression at another place. No value can have this
+// character.
+const ofNode = "\x00"
+
+// markNames returns the string with a mark after each word in front of a colon that nodes
+// have at least a part of.
+func (v xval) markNames() string {
+	if strings.Contains(v.s, ofNode) {
+		return v.s // not valid in any case
+	}
+	var b strings.Builder
+	marked := false // the word, if there is a colon now
+	for _, p := range v.parts {
+		for _, c := range []byte(p.s) {
+			switch {
+			case isNameChar(rune(c)):
+				marked = marked || p.leaf != nil
+			case c == ':' && marked:
+				b.WriteString(ofNode)
+				fallthrough
+			default:
+				marked = false
+			}
+			b.WriteByte(c)
+		}
+	}
+	return cmp.Or(b.String(), v.s)
+}
+
+// mixedScope resolves the prefixes of the expression, but takes a name with the mark
+// ofNode for the name of a module.
+type mixedScope struct{ ev *evaluator }
+
+func (s mixedScope) namespace(prefix string) (string, bool) {
+	name, marked := strings.CutSuffix(prefix, ofNode)
+	if !marked {
+		return schemaScope{module: s.ev.module}.namespace(prefix)
+	}
+	for _, m := range s.ev.schema.knownTo(s.ev.module) {
+		if m.Name() == name {
+			return m.Namespace(), true
+		}
+	}
+	return "", false
 }
 
 // hasSubmodules reports whether the expression may be written in a submodule,
@@ -100,7 +184,8 @@ type writtenPath struct {
 	text   string
 }
 
-// resolvePath finds the node that an instance-identifier in an expression names.
+// resolvePath finds the node that an instance-identifier in an expression names. The
+// values of its keys mean what they would mean in a leaf of the tree.
 // Any other text is returned as it is, also a path in which a name has no prefix
 // (RFC 7950 §9.13.2).
 func (ev *evaluator) resolvePath(text string) (*operandText, error) {
@@ -119,29 +204,109 @@ func (ev *evaluator) resolvePath(text string) (*operandText, error) {
 		}
 		t.other = other
 	}
-	ev.paths[key] = t
+	if t.path == nil || !t.path.openKeys {
+		ev.paths[key] = t
+	}
 	return t, nil
 }
 
 func (ev *evaluator) readPath(text string, scope valueScope) (*operandText, error) {
-	t := &operandText{text: text}
+	t := &operandText{text: strings.ReplaceAll(text, ofNode, "")}
 	p, _, err := ev.schema.names(ev.module, scope).path(text)
-	if p != nil && p.nodes != nil {
-		t.path = p
+	if err != nil || p == nil || p.nodes == nil {
+		return t, err
 	}
+	value, err := ev.readKeys(leafValue{about: &valueDetails{path: p}})
+	t.path = value.details().path
 	return t, err
 }
 
-// leafOperand returns a leaf or leaf-list instance as an operand.
-func leafOperand(n *xnode) *operand {
-	o := &operand{operandText: operandText{text: n.value, path: n.details().path}}
+// asOperand returns a leaf or leaf-list instance as an operand.
+func (n *xnode) asOperand() *operand {
+	if n.operand != nil {
+		return n.operand
+	}
+	o := &operand{operandText: operandText{text: n.value, path: n.details().path}, leaf: n, literal: true}
 	switch {
 	case n.isIdentity():
 		o.kind, o.text = identityName, n.text()
 	case o.path != nil:
 		o.kind = pathName
 	}
+	n.operand = o
 	return o
+}
+
+// textOperand returns a string as an operand.
+func (ev *evaluator) textOperand(v xval) *operand {
+	if len(v.parts) == 1 && v.parts[0].leaf != nil && v.parts[0].whole() {
+		return v.parts[0].leaf.asOperand()
+	}
+	if slices.ContainsFunc(v.parts, textPart.named) {
+		t, known := ev.forms(v.parts)
+		return &operand{operandText: t, kind: otherNames, opaque: !known}
+	}
+	ofExpression := v.parts == nil || slices.ContainsFunc(v.parts, func(p textPart) bool { return p.leaf == nil })
+	return &operand{operandText: operandText{text: v.s}, literal: !ofExpression}
+}
+
+// compareForms compares two operands of which one is a string that has the text of an
+// identityref or instance-identifier and more.
+func (ev *evaluator) compareForms(l, r *operand) (bool, error) {
+	var texts [2]operandText
+	for i, o := range []*operand{l, r} {
+		texts[i] = o.operandText
+		if o.kind == identityName || o.kind == pathName {
+			t, known := ev.forms([]textPart{{s: o.leaf.value, leaf: o.leaf}})
+			if !known {
+				return false, errUnknown
+			}
+			texts[i] = t
+		}
+	}
+	equal, known, err := ev.equalTexts(&texts[0], &texts[1])
+	if err == nil && !known {
+		err = errUnknown
+	}
+	return equal, err
+}
+
+// forms returns a string that has the text of an identityref or instance-identifier in
+// it. The names in that are prefixes of the expression in RFC 7950 (§9.10.3, §9.13.2),
+// but names of modules in libyang. known is false if a function has cut such a text, as
+// it depends on the names where that would be, or if one of the modules is not known.
+func (ev *evaluator) forms(parts []textPart) (t operandText, known bool) {
+	if ev.hasSubmodules() {
+		return t, false // the prefixes are not known
+	}
+	var modules, prefixes strings.Builder
+	for _, p := range parts {
+		module, prefix := p.s, p.s
+		if p.named() {
+			prefix, known = p.leaf.prefixedText(ev.prefixOf)
+			if !known || p.isCut() || p.leaf.isUnknownPath() || p.leaf.hasOpenKeys() {
+				return t, false
+			}
+			module = p.leaf.text()
+		}
+		modules.WriteString(module)
+		prefixes.WriteString(prefix)
+	}
+	return operandText{text: modules.String(), other: &operandText{text: prefixes.String()}}, true
+}
+
+// prefixOf returns the prefix that the expression has for a module, or the name of the
+// module if it has none, which the RFC does not provide for.
+func (ev *evaluator) prefixOf(m cambium.Module) string {
+	if m == ev.module {
+		return m.Prefix()
+	}
+	for _, imp := range ev.module.Imports() {
+		if dep, ok := ev.module.ResolvePrefix(imp.Prefix); ok && dep == m {
+			return imp.Prefix
+		}
+	}
+	return m.Name()
 }
 
 // looseText writes a path without nodes so that all forms of one path give the same
@@ -149,21 +314,27 @@ func leafOperand(n *xnode) *operand {
 // be the same.
 func (p *instancePath) looseText() string {
 	if p.loose == "" {
-		p.loose = p.names.looseText(p.steps)
+		p.loose = looseText(p.steps, p.names.looseModule)
 	}
 	return p.loose
 }
 
-func (n valueNames) looseText(steps []iidStep) string {
+// looseKey returns a text that is the same for all forms of one value, in whatever type
+// and encoding. Two values with the same one need not be the same.
+func looseKey(text string) string {
+	return looseValue(text, "", func(string, string) string { return "" })
+}
+
+func looseText(steps []iidStep, moduleOf func(qualifier, parent string) string) string {
 	var b strings.Builder
 	module := ""
 	for _, s := range steps {
-		module = n.looseModule(s.qual, module)
+		module = moduleOf(s.qual, module)
 		fmt.Fprintf(&b, "/%s:%s", module, s.name)
 		for _, pred := range s.preds {
 			value := pred.value
 			if pred.kind != iidPredPos {
-				value = n.looseValue(value, module)
+				value = looseValue(value, module, moduleOf)
 			}
 			fmt.Fprintf(&b, "[%d %s=%q]", pred.kind, pred.name, value)
 		}
@@ -188,17 +359,17 @@ func (n valueNames) looseModule(qualifier, parent string) string {
 
 // looseValue does the same as looseText for the value of a key: a path, a number,
 // the name of an identity, or bits.
-func (n valueNames) looseValue(value, module string) string {
+func looseValue(value, module string, moduleOf func(qualifier, parent string) string) string {
 	trimmed := strings.TrimSpace(value)
 	if steps, ok := parseInstanceIdentifier(trimmed); ok {
-		return n.looseText(steps)
+		return looseText(steps, moduleOf)
 	}
 	if decimal64Lexical.MatchString(trimmed) {
 		return looseNumber(trimmed)
 	}
 	name := iidParser{s: trimmed}
 	if qual, local, ok := name.qname(); ok && name.i == len(trimmed) {
-		return n.looseModule(qual, module) + ":" + local
+		return moduleOf(qual, module) + ":" + local
 	}
 	bits := strings.Fields(value)
 	for _, bit := range bits {

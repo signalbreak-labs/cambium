@@ -70,7 +70,7 @@ type schemaSet struct {
 	types  map[cambium.SchemaNodeRef]*leafType
 	levels map[cambium.SchemaNodeRef]*schemaLevel // the zero node has the top level
 
-	unsettled bool // some value has readings (see valueDetails)
+	unsettled bool // some value has readings, or a form to select (see valueDetails)
 }
 
 func newSchemaSet(mods []cambium.Module) *schemaSet {

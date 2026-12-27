@@ -32,12 +32,17 @@ type leafType struct {
 
 	// A value of these types needs an instance in the tree.
 	leafRef   *leafRef
+	target    int  // place of the member that the value has there, if that one needs an instance
 	needsNode bool // an instance-identifier
+
+	loose bool // different texts can be the same value (see looseKey)
 
 	// For a member of a union.
 	place int          // among the members, from 1
 	next  int          // index of the next member that can have a value that this one accepts
 	value valueDetails // of a value that only has a member
+
+	ambiguous map[cambium.Identity]bool // lookup cache, see valueReader.isAmbiguous
 }
 
 func (t *leafType) needsInstance() bool { return t.leafRef != nil || t.needsNode }
@@ -56,8 +61,10 @@ func realType(ti cambium.TypeInfo) cambium.TypeInfo {
 
 // newLeafType returns the type ti of a leaf or leaf-list in module m.
 func newLeafType(ti cambium.TypeInfo, m cambium.Module) leafType {
-	t := leafType{TypeInfo: realType(ti)}
-	switch r := t.Resolved().(type) {
+	t := leafType{TypeInfo: ti}
+	switch r := ti.Resolved().(type) {
+	case cambium.ResolvedLeafRef:
+		return leafRefType(ti, r, m)
 	case cambium.ResolvedUnion:
 		t.members = unionMembers(r, m)
 	case cambium.ResolvedIdentityRef:
@@ -65,15 +72,30 @@ func newLeafType(ti cambium.TypeInfo, m cambium.Module) leafType {
 			t.identities = append(t.identities, valueDetails{identity: id})
 		}
 	case cambium.ResolvedInstanceIdentifier:
-		t.needsNode = r.RequireInstance
+		t.needsNode, t.loose = r.RequireInstance, true
 	}
-	if lr, ok := ti.Resolved().(cambium.ResolvedLeafRef); ok {
-		t.leafRef, t.needsNode = newLeafRef(lr, m), false
-		// The value has the member that it has in the leaf that the leafref refers to.
-		// So what a member needs there only tells which ones can follow it.
-		for i := range t.members {
-			t.members[i].leafRef, t.members[i].needsNode = t.leafRef, false
+	t.loose = t.loose || slices.ContainsFunc(t.members, func(m leafType) bool { return m.loose || m.needsInstance() })
+	return t
+}
+
+// leafRefType returns the type of a leafref ti in module m: that of the leaf that it
+// refers to, but a value needs an instance there. If that is a union, a value belongs to
+// a member that needs an instance itself only if it does so in the other leaf.
+func leafRefType(ti cambium.TypeInfo, lr cambium.ResolvedLeafRef, m cambium.Module) leafType {
+	t := leafType{TypeInfo: ti}
+	if rt, ok := lr.Realtype(); ok && rt != nil {
+		if target, ok := lr.Target(); ok {
+			t = newLeafType(*rt, target.Module())
 		}
+	}
+	t.leafRef, t.target, t.needsNode = newLeafRef(lr, m), 0, false
+	for i := range t.members {
+		member := &t.members[i]
+		member.target = 0
+		if t.leafRef != nil && member.needsInstance() {
+			member.target = i + 1
+		}
+		member.leafRef, member.needsNode = t.leafRef, false
 	}
 	return t
 }
@@ -137,6 +159,7 @@ type valueReader struct {
 	raw       json.RawMessage
 	text      string
 	isDefault bool // the text is a default in a schema
+	isKey     bool // the text is the value of a key in an instance-identifier
 }
 
 // token returns the value as the JSON_IETF token of a type that is not a union or
@@ -144,6 +167,9 @@ type valueReader struct {
 func (r *valueReader) token(ti cambium.TypeInfo) json.RawMessage {
 	if r.raw != nil {
 		return r.raw
+	}
+	if base := ti.Base(); base != cambium.BaseTypeIdentityRef && base != cambium.BaseTypeInstanceIdentifier {
+		r = r.withoutMarks()
 	}
 	if r.isDefault {
 		// Unlike an XML value, it may use hexadecimal or octal notation (RFC 7950 §9.2.1).
@@ -153,7 +179,20 @@ func (r *valueReader) token(ti cambium.TypeInfo) json.RawMessage {
 			}
 		}
 	}
+	if base := ti.Base(); r.isKey && (base == cambium.BaseTypeBoolean || base == cambium.BaseTypeEmpty) && strings.TrimSpace(r.text) != r.text {
+		return jsonStringToken(r.text) // not valid, as white space counts between quotes
+	}
 	return tokenFromText(ti, r.text)
+}
+
+// withoutMarks returns the reader for a type that has no names (see mixedScope).
+func (r *valueReader) withoutMarks() *valueReader {
+	if !strings.Contains(r.text, ofNode) {
+		return r // the usual case
+	}
+	plain := *r
+	plain.text = strings.ReplaceAll(r.text, ofNode, "")
+	return &plain
 }
 
 // readToken returns the canonical value of the leaf or leaf-list sn that has the
@@ -174,7 +213,7 @@ func (s *schemaSet) readLeaf(sn cambium.SchemaNodeRef, r valueReader) (leafValue
 	if err != nil {
 		return leafValue{}, fmt.Errorf("%s: value: %w", sn.Path(), err)
 	}
-	s.unsettled = s.unsettled || v.details().readings != nil
+	s.unsettled = s.unsettled || v.details().readings != nil || v.details().written != nil
 	return v, nil
 }
 
@@ -186,9 +225,13 @@ func (s *schemaSet) readLeaf(sn cambium.SchemaNodeRef, r valueReader) (leafValue
 // identityref, instance-identifier and union.
 func (r *valueReader) read(t *leafType, check bool) (v leafValue, valid bool, err error) {
 	if t.members == nil {
-		return r.readAs(t, check)
+		v, valid, err := r.readAs(t, check)
+		if v.hasOpenKeys() {
+			v = firstReading([]leafValue{v})
+		}
+		return v, valid, err
 	}
-	written := leafValue{token: r.token(t.TypeInfo)}
+	last := leafValue{token: r.token(t.TypeInfo)} // as it is written
 	var readings []leafValue
 	for i := 0; i < len(t.members); {
 		m := &t.members[i]
@@ -200,48 +243,40 @@ func (r *valueReader) read(t *leafType, check bool) (v leafValue, valid bool, er
 			i++
 			continue
 		}
-		// The earlier members have seen the value as it is written.
-		if v.isIdentity() && (readings != nil || !bytes.Equal(v.token, written.token)) {
-			v.token = r.distinctName(v, t.members[:i])
+		if (v.isIdentity() || v.details().path != nil) && v.details().written == nil && r.isAmbiguous(v, m, t.members[:i]) {
+			v = r.keep(v)
 		}
 		if !m.needsInstance() {
-			if readings == nil {
+			if readings == nil && !v.hasOpenKeys() {
 				return v, true, nil // the usual case
 			}
-			written = v
+			last = v
 			break
 		}
 		readings = append(readings, v)
 		i = m.next
 	}
-	if readings == nil {
-		return written, false, nil
+	if readings == nil && !last.hasOpenKeys() {
+		return last, false, nil
 	}
-	if t.leafRef == nil { // else the last member stays, and the leafref is not valid
-		readings = append(readings, written)
+	if t.leafRef == nil || readings == nil { // else the last member stays, and the leafref is not valid
+		readings = append(readings, last)
 	}
-	if len(readings) == 1 {
-		return readings[0], true, nil
+	return firstReading(readings), true, nil
+}
+
+// firstReading returns the first reading of a value that the tree decides, with all of
+// them. Each has the others too, so that the next validation can decide again.
+func firstReading(readings []leafValue) leafValue {
+	if len(readings) == 1 && !readings[0].hasOpenKeys() {
+		return readings[0]
 	}
 	for i := range readings {
 		about := *readings[i].details()
 		about.readings = readings
 		readings[i].about = &about
 	}
-	return readings[0], true, nil
-}
-
-// distinctName returns the token of an identity in a union. For an identity of the own
-// module, it has the name of the module only if one of the earlier members accepts the
-// value without it, or cannot tell. RFC 7951 §6.8 allows both forms.
-func (r *valueReader) distinctName(v leafValue, earlier []leafType) json.RawMessage {
-	bare := valueReader{module: r.module, names: r.names.schema.names(r.module, nil), raw: v.token}
-	for i := range earlier {
-		if _, valid, err := bare.readAs(&earlier[i], true); valid || err != nil {
-			return jsonStringToken(identityQName(v.details().identity))
-		}
-	}
-	return v.token
+	return readings[0]
 }
 
 // readAs does the same as read for a type that is not a union, but can be in one.
@@ -252,11 +287,7 @@ func (r *valueReader) readAs(t *leafType, check bool) (v leafValue, valid bool, 
 		if v.about = r.identity(t, v.token); v.about == nil {
 			return v, false, nil
 		}
-		id := v.about.identity
-		v.token = jsonStringToken(id.Name())
-		if id.Module() != r.module { // RFC 7951 §6.8
-			v.token = jsonStringToken(identityQName(id))
-		}
+		v.token = jsonStringToken(identityText(v.about.identity, r.module))
 		return v, true, nil
 	case cambium.BaseTypeInstanceIdentifier:
 		text, ok := jsonStringValue(v.token)
@@ -266,6 +297,9 @@ func (r *valueReader) readAs(t *leafType, check bool) (v leafValue, valid bool, 
 		path, valid, err := r.names.path(text)
 		if valid {
 			v = leafValue{token: jsonStringToken(path.text), about: &valueDetails{member: t.value.member, path: path}}
+			if _, isXML := r.names.scope.(*xmlNSScope); path.hasAmbiguousKeys() || isXML && path.open {
+				v = r.keep(v) // only the document tells what the prefixes of an unknown path mean
+			}
 		}
 		return v, valid, err
 	}
@@ -353,47 +387,41 @@ func canonicalToken(ti cambium.TypeInfo, raw json.RawMessage) json.RawMessage {
 	return raw
 }
 
-func (v leafValue) isIdentity() bool { return v.details().identity != cambium.Identity{} }
-
-// text returns the lexical form of a value, with the module name also for an
-// identity of the module that the leaf is in, as libyang keeps it.
-func (v leafValue) text() string {
-	if v.isIdentity() {
-		return identityQName(v.details().identity)
+// identityText returns the name of an identity in the value of a leaf in module m, which
+// needs the name of the module only if it is another one (RFC 7951 §6.8).
+func identityText(id cambium.Identity, m cambium.Module) string {
+	if id.Module() == m {
+		return id.Name()
 	}
-	return xmlTextFromToken(v.token)
+	return identityQName(id)
 }
 
-// same reports whether v and w, of one leaf or leaf-list, are the same value. In a
-// union the same text can be a value of two member types. known is false if the
-// schema does not tell enough about a path in the values.
-func (v leafValue) same(w leafValue) (equal, known bool, err error) {
-	a, b := v.details(), w.details()
-	switch {
-	case a.member != b.member:
-		return false, true, nil
-	case a.path != nil && b.path != nil:
-		return a.path.same(b.path)
-	case !bytes.ContainsRune(v.token, '\\') && !bytes.ContainsRune(w.token, '\\'):
-		return string(v.token) == string(w.token), true, nil // the usual case, without a copy
+func (v leafValue) isIdentity() bool { return v.details().identity != cambium.Identity{} }
+
+// text returns the canonical form of a value, with the module name also for an identity
+// of the module that the leaf is in, as libyang keeps it. The token can have another
+// form (see spell).
+func (v leafValue) text() string {
+	switch about := v.details(); {
+	case v.isIdentity():
+		return identityQName(about.identity)
+	case about.path != nil:
+		return about.path.text
 	}
-	return v.text() == w.text(), true, nil
+	return xmlTextFromToken(v.token)
 }
 
 // key returns a text that is only the same for two values of one leaf or leaf-list
 // that are surely the same value.
 func (v leafValue) key() string {
-	token := v.token
-	if bytes.ContainsRune(token, '\\') {
-		if s, ok := jsonStringValue(token); ok {
-			token = jsonStringToken(s) // one text can have several escapes
-		}
+	place := strconv.Itoa(v.memberPlace()) + ":"
+	switch path := v.details().path; {
+	case path != nil:
+		return place + path.text + path.key()
+	case bytes.HasPrefix(v.token, []byte(`"`)):
+		return place + `"` + v.text() // one text can have several tokens
 	}
-	key := strconv.Itoa(v.memberPlace()) + ":" + string(token)
-	if path := v.details().path; path != nil {
-		key += path.key()
-	}
-	return key
+	return place + string(v.token)
 }
 
 // memberPlace returns the place of the member type among those of the union, from 1,

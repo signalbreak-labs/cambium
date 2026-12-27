@@ -6,7 +6,6 @@ package datatree_test
 import (
 	"cmp"
 	"encoding/json"
-	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -103,6 +102,22 @@ func permutations(statements []string, f func([]string)) {
 	}
 }
 
+// sortedMembers returns a JSON object with its members in the order of their names.
+func sortedMembers(t *testing.T, object string) string {
+	t.Helper()
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(object), &members); err != nil {
+		t.Fatal(err)
+	}
+	var sorted strings.Builder
+	enc := json.NewEncoder(&sorted)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(members); err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(sorted.String())
+}
+
 // Values that need an instance can depend on each other. The result does not depend on
 // the order of the nodes, nor on how often they have been validated.
 func TestUnionMembersThatDependOnEachOther(t *testing.T) {
@@ -144,7 +159,7 @@ func TestUnionMembersThatDependOnEachOther(t *testing.T) {
 			[]string{`list l {key k; ordered-by user; leaf k {type union {type instance-identifier; type string;}}}`},
 			datatree.FormatXML,
 			xml("l", "<k>/m:l[m:k='x']</k>") + xml("l", `<k>/m:l[m:k="/m:l[m:k='x']"]</k>`),
-			`{"m:l":[{"k":"/m:l[m:k='x']"},{"k":"/m:l[k=\"/m:l[k='x']\"]"}]}`,
+			`{"m:l":[{"k":"/m:l[m:k='x']"},{"k":"/m:l[k=\"/m:l[m:k='x']\"]"}]}`,
 			"",
 		},
 		// The value of u is a decimal64 if id is a string, and id is a string if u is
@@ -168,27 +183,13 @@ func TestUnionMembersThatDependOnEachOther(t *testing.T) {
 				check := func(when string) {
 					t.Helper()
 					got, _ := serializeTree(t, tree)
-					var members map[string]json.RawMessage
-					if err := json.Unmarshal([]byte(got), &members); err != nil {
-						t.Fatal(err)
-					}
-					var sorted strings.Builder
-					enc := json.NewEncoder(&sorted)
-					enc.SetEscapeHTML(false)
-					if err := enc.Encode(members); err != nil {
-						t.Fatal(err)
-					}
-					if got := strings.TrimSpace(sorted.String()); got != tc.out {
+					if got = sortedMembers(t, got); got != tc.out {
 						t.Errorf("%s: %s: got %s, want %s", body, when, got, tc.out)
 					}
 				}
 				check("Parse")
 				for _, when := range []string{"first Validate", "second Validate"} {
-					err := tree.Validate()
-					v, ok := errors.AsType[*datatree.ValidationError](err)
-					if tc.want == "" && err != nil || tc.want != "" && (!ok || len(v.Violations) != 1 || !strings.Contains(v.Violations[0], tc.want)) {
-						t.Errorf("%s: %s: got %v, want %q", body, when, err, tc.want)
-					}
+					checkTree(t, tree, tc.want)
 					check(when)
 				}
 			})

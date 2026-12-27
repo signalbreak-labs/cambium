@@ -152,6 +152,110 @@ var wideCases = map[string]func(n int) (schema, doc string){
   leaf r {type union {type leafref {path "/m:a[m:j=current()/../m:j][m:k=current()/../m:k]/m:v";} type string;}}}
 }`, fmt.Sprintf(`{"m:a":[%s],"m:l":[%s]}`, repeated(`{"j":"j","k":"v%04d","v":"x"}`, n/6), repeated(`{"j":"j","k":"v%04d","r":"x"}`, n/6))
 	},
+	// All references select the same entries, and only the value tells which one it is.
+	"leafref with some of the keys": func(n int) (schema, doc string) {
+		return `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ list l {key "j k"; leaf j {type string;} leaf k {type string;} leaf v {type string;}}
+ leaf j {type string;}
+ leaf-list r {ordered-by user; type union {type leafref {path "/m:l[m:j=current()/../m:j]/m:v";} type string;}}
+}`, fmt.Sprintf(`{"m:l":[%s],"m:j":"a","m:r":[%s]}`, repeated(`{"j":"a","k":"k%04d","v":"v%[1]04d"}`, n/6), repeated(`"v%04d"`, n/6))
+	},
+	"leafref with many selectors": func(n int) (schema, doc string) {
+		return `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ list l {key k; leaf k {type string;} leaf v {type string;}}
+ list s {key k; leaf k {type string;}}
+ leaf-list r {ordered-by user; type union {type leafref {path "/m:l[m:k=current()/../m:s/m:k]/m:v";} type string;}}
+}`, fmt.Sprintf(`{"m:l":[%s],"m:s":[%s],"m:r":[%s]}`, repeated(`{"k":"k%04d","v":"v%[1]04d"}`, n/6), repeated(`{"k":"k%04d"}`, n/6), repeated(`"v%04d"`, n/6))
+	},
+	// The first member of r does not have the value, as no entry has the leaf d.
+	"leafref to a union": func(n int) (schema, doc string) {
+		return `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ list l {key k; leaf k {type uint32;} leaf d {type bits {bit up;}} leaf v {type union {type leafref {path "../m:d";} type string;}}}
+ list r {key k; leaf k {type uint32;} leaf v {type union {type leafref {path "/m:l/m:v";} type string;} must "not(bit-is-set(., 'up'))";}}
+}`, fmt.Sprintf(`{"m:l":[%s],"m:r":[%[1]s]}`, repeated(`{"k":%d,"v":"up"}`, n/6))
+	},
+	"leafref with a predicate to a union": func(n int) (schema, doc string) {
+		return `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ list l {key "j k"; leaf j {type string;} leaf k {type uint32;} leaf d {type bits {bit up;}} leaf v {type union {type leafref {path "../m:d";} type string;}}}
+ list r {key k; leaf j {type string;} leaf k {type uint32;} leaf v {type union {type leafref {path "/m:l[m:j=current()/../m:j]/m:v";} type string;}}}
+}`, fmt.Sprintf(`{"m:l":[%s],"m:r":[%[1]s]}`, repeated(`{"j":"j","k":%d,"v":"up"}`, n/8))
+	},
+	"instance-identifiers with one unresolved": func(n int) (schema, doc string) {
+		return `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ list x {key i; leaf i {type string;}}
+ list l {key k; leaf k {type instance-identifier {require-instance false;}}}
+ leaf-list r {ordered-by user; type union {type instance-identifier; type string;}}
+}`, fmt.Sprintf(`{"m:l":[{"k":"/other:x"},%s],"m:r":[%s]}`, repeated(`{"k":"/m:x[i='%04d']"}`, n/3), repeated(`"/m:l[k=\"/m:x[i='%04d']\"]"`, n/3))
+	},
+	"instance-identifiers, all unresolved": func(n int) (schema, doc string) {
+		return `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ list l {key k; leaf k {type instance-identifier {require-instance false;}}}
+ leaf-list r {ordered-by user; type union {type instance-identifier; type string;}}
+}`, fmt.Sprintf(`{"m:l":[%s],"m:r":[%s]}`, repeated(`{"k":"/other:x[i='%04d']"}`, n/3), repeated(`"/m:l[k=\"/other:x[i='%04d']\"]"`, n/3))
+	},
+	// ApplyDefaults has to look at the conditions more than once.
+	"conditions on defaults": func(n int) (schema, doc string) {
+		return `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ list l {key k; leaf k {type uint32;}
+  leaf c {type string; default c; when "not(../m:b)";} leaf b {type string; default b; when "../m:a";} leaf a {type string; default a;}}
+}`, fmt.Sprintf(`{"m:l":[%s]}`, repeated(`{"k":%d}`, n/4))
+	},
+	// Each key depends on the one before it and on the next one. Only the first one is certain.
+	"keys that both neighbours decide": func(n int) (schema, doc string) {
+		entries := []string{
+			`{"k":"seed","d":["0.0"]}`,
+			`{"k":"0.00","p":[{"n":"1.0"},{"n":"seed"}],"d":["1.0"]}`, `{"k":"1.00","p":[{"n":"2.0"},{"n":"0.0"}],"d":["0.0","2.0"]}`,
+		}
+		for i := 2; i < n/8; i++ {
+			entries = append(entries, fmt.Sprintf(`{"k":"%d.00","p":[{"n":"%d.0"},{"n":"%d.0"}],"d":["%[3]d.0","%[2]d.0"]}`, i, i+1, i-1))
+		}
+		return `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ list l {key k; ordered-by user; list p {key n; ordered-by user; leaf n {type string;}} leaf-list d {type decimal64 {fraction-digits 2;}}
+  leaf k {type union {type leafref {path "/m:l[m:k=current()/../m:p/m:n]/m:d";} type string;}}}
+}`, `{"m:l":[` + strings.Join(entries, ",") + `]}`
+	},
+	// The tree has to decide each selector, and all of them have the same text.
+	"leafref with open selectors": func(n int) (schema, doc string) {
+		return `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf dec {type decimal64 {fraction-digits 2;}}
+ leaf-list r {ordered-by user; type union {type leafref {path "/m:l[m:j=current()/../m:s/m:v]/m:x";} type string;}}
+ list s {key i; leaf i {type string;} leaf v {type union {type leafref {path "/m:dec";} type string;}}}
+ list l {key "j k"; leaf k {type string;} leaf j {type string;} leaf x {type string;}}
+}`, fmt.Sprintf(`{"m:s":[%s],"m:l":[%s],"m:r":["x"]}`, repeated(`{"i":"%d","v":"5.00"}`, n/4), repeated(`{"k":"%d","j":"5.0","x":"x"}`, n/4))
+	},
+	"leafrefs with settled selectors": func(n int) (schema, doc string) {
+		return `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf dec {type decimal64 {fraction-digits 2;}}
+ list s {key i; leaf i {type string;} leaf v {type union {type leafref {path "/m:dec";} type string;}}}
+ list l {key "j k"; leaf k {type string;} leaf j {type string;} leaf x {type string;}}
+ leaf-list r {ordered-by user; type union {type leafref {path "/m:l[m:j=current()/../m:s/m:v]/m:x";} type string;}}
+}`, fmt.Sprintf(`{"m:s":[%s],"m:l":[%s],"m:r":[%s]}`, repeated(`{"i":"%d","v":"5.00"}`, n/6), repeated(`{"k":"%d","j":"5.0","x":"x%[1]d"}`, n/6), repeated(`"x%d"`, n/6))
+	},
+	"identities in a union": func(n int) (schema, doc string) {
+		return `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ identity base; identity i1 {base base;} identity i2 {base base;}
+ leaf-list l {type union {type enumeration {enum i1;} type identityref {base base;} type string;}}
+}`, `{"m:l":[` + repeated(`"m:i1"`, n) + `]}`
+	},
+	"open keys": func(n int) (schema, doc string) {
+		return `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf-list d {type decimal64 {fraction-digits 2;}}
+ list l {key k; leaf k {type union {type leafref {path /m:d;} type string;}}}
+ leaf-list r {ordered-by user; type instance-identifier;}
+}`, fmt.Sprintf(`{"m:d":[%s],"m:l":[%s],"m:r":[%s]}`, repeated(`"%d.0"`, n/6), repeated(`{"k":"%d.00"}`, n/6), repeated(`"/m:l[k='%d']"`, n/6))
+	},
 	"instance-identifiers in a union": func(n int) (schema, doc string) {
 		return `module m {
  yang-version 1.1; namespace "urn:m"; prefix m;
@@ -253,7 +357,10 @@ func wideList(must string, n int) (schema, doc string) {
 func TestValidateWideAllocations(t *testing.T) {
 	for _, name := range []string{
 		"empty operand", "unknown function", "unresolved paths", "paths in strings", "leafref", "leafref leaves",
-		"leafref with predicates in a union", "instance-identifiers", "instance-identifiers in a union", "names in anydata", "identities",
+		"leafref with predicates in a union", "leafref with some of the keys", "leafref with many selectors", "leafref to a union", "leafref with a predicate to a union",
+		"keys that both neighbours decide", "leafref with open selectors", "leafrefs with settled selectors",
+		"instance-identifiers", "instance-identifiers in a union", "instance-identifiers with one unresolved", "instance-identifiers, all unresolved",
+		"conditions on defaults", "open keys", "names in anydata", "identities",
 	} {
 		allocs := func(n int) map[string]float64 {
 			schema, doc := wideCases[name](n)
@@ -282,6 +389,72 @@ func TestValidateWideAllocations(t *testing.T) {
 				t.Errorf("%s: %s has %.0f allocations for 200 nodes, %.0f for 1600", name, step, few[step], many[step])
 			}
 		}
+	}
+}
+
+// A condition that looks for an entry by its key takes time for each entry of the list. But
+// no condition may be evaluated again and again because it depends on a long chain of
+// other ones, or because some of them form circles.
+func TestApplyDefaultsAllocations(t *testing.T) {
+	for name, tc := range map[string]struct {
+		leaves  string
+		entries func(n int) []string
+	}{
+		"chain": {
+			`leaf a {type decimal64 {fraction-digits 2;} default 2.5; when "../m:on or ../../m:l[m:k=current()/../m:next]/m:w = '2.5'";}
+ leaf w {type union {type leafref {path "../m:a";} type string;}}`,
+			func(n int) []string {
+				out := []string{`{"k":"0","on":"x","w":"2.50"}`}
+				for i := 1; i < n; i++ {
+					out = append(out, fmt.Sprintf(`{"k":"%d","next":"%d","w":"2.50"}`, i, i-1))
+				}
+				return out
+			},
+		},
+		"circles": {
+			`leaf a {type string; default x; when "boolean(../m:on) != boolean(../../m:l[m:k=current()/../m:next]/m:b)";} leaf b {type string; default x; when "../m:a";}`,
+			func(n int) (out []string) {
+				for size := 3; len(out) < n; size += 2 {
+					first := len(out)
+					out = append(out, fmt.Sprintf(`{"k":"%d","next":"%d","on":"x"}`, first, first+1))
+					for i := 1; i < size; i++ {
+						out = append(out, fmt.Sprintf(`{"k":"%d","next":"%d"}`, first+i, first+(i+1)%size))
+					}
+				}
+				return out
+			},
+		},
+	} {
+		mods := unionModule(t, `list l {key k; ordered-by user; leaf k {type string;} leaf next {type string;} leaf on {type string;} `+tc.leaves+`}`)
+		allocs := func(n int) float64 {
+			tree := parseModules(t, mods, datatree.FormatJSONIETF, `{"m:l":[`+strings.Join(tc.entries(n), ",")+`]}`)
+			return testing.AllocsPerRun(1, func() {
+				if err := tree.ApplyDefaults(); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+		few, many := allocs(30), allocs(120)
+		if many > 16*few {
+			t.Errorf("%s: %.0f allocations for 30 entries, %.0f for 120", name, few, many)
+		}
+	}
+}
+
+// A value of an identityref has a usual form, and it must not cost much to see that an
+// earlier type of the union does not accept it.
+func TestIdentityInUnionAllocations(t *testing.T) {
+	allocs := func(first string) float64 {
+		mod := unionModule(t, `identity base; identity i1 {base base;} list l {key k; leaf k {type string;} leaf v {type union {`+first+` type identityref {base base;} type string;}}}`)[0]
+		doc := []byte(`{"m:l":[` + repeated(`{"k":"%d","v":"m:i1"}`, 1000) + `]}`)
+		return testing.AllocsPerRun(1, func() {
+			if _, err := datatree.Parse(mod, datatree.FormatJSONIETF, doc); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	if few, many := allocs(""), allocs("type enumeration {enum i2;}"); many > 1.5*few {
+		t.Errorf("%.0f allocations, %.0f with an enumeration before it", few, many)
 	}
 }
 

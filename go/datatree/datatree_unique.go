@@ -115,7 +115,7 @@ func (v *validator) entryLeafValue(list, leaf cambium.SchemaNodeRef, entry []*no
 			if err != nil {
 				return "", false, err
 			}
-			readings, err := v.view.readings(dummyMissingNode(parent, sn), value.allReadings())
+			readings, err := v.view.read(dummyMissingNode(parent, sn), value.allReadings())
 			if err != nil {
 				return "", false, err
 			}

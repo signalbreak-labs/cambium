@@ -72,15 +72,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Literals in a comparison with an `identityref` or `instance-identifier` use
     the prefixes of the module that has the expression, also for a union. A
     name without a prefix belongs to that module. The text of a node has no such
-    prefixes and is compared as it is.
+    prefixes and is compared as it is, also if `string()`, `concat()` or `substring()`
+    returns it unchanged. A comparison is skipped if a function has put together a
+    text in which a name can have two meanings.
   - Numbers become strings without an exponent, and text such as `1e3` or `+1`
     is not a number. `round()` and `substring()` follow the rules for fractions.
   - `<` and `>` work between nodes and a boolean, `node()` selects text nodes,
-    `derived-from()` accepts an identity in a union, and `bit-is-set()` is false
-    for a leaf that is not of type `bits`.
+    `derived-from()` accepts an identity in a union, also a node with one as the second
+    argument, and `bit-is-set()` is false for a leaf that is not of type `bits`.
   - The `when` of a node sees one node without a value in place of all its
     instances, also of those below other parents and if there is none.
     `ApplyDefaults` no longer adds a default that makes its own condition false.
+  - The conditions of defaults see the other defaults and the values that they change.
+    `ApplyDefaults` decides again about the defaults of an earlier call, so a second
+    call changes nothing. Defaults whose conditions cannot be decided, because they
+    depend on each other in a circle, are left out. Two defaults of a leaf-list that
+    become the same value are added once.
   - A `must` or `when` on configuration data does not see state data.
   - The keys of a list come before its other nodes in document order.
   - A value in a union belongs to the first type that accepts it as it is
@@ -91,21 +98,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     accepts a value only if the tree has the node. Otherwise the next type is
     tried, and a value that no type accepts is an error. This includes the list-key
     predicates of a leafref path, which `Validate` still skips outside of a union.
-    The result does not depend on the order of the nodes in the schema.
-  - A local identity in a union keeps its module name in the output, or a prefix in
-    XML, if an earlier type would accept the value without it.
+    The result does not depend on the order of the nodes in the schema. A leafref to a
+    union has the type of the value there, and a key in an `instance-identifier` that
+    of the entry which the path selects.
+  - An identity or `instance-identifier` in a union is written in a form that is read as
+    the same type again, if it has one: with or without the module name, with another
+    prefix in XML, or as it was written.
   - An `instance-identifier` must have the qualifiers that the encoding demands
     (RFC 7951 section 6.11, RFC 7950 section 9.13.2) and name a node that the schema
     can have, with all keys of a list. `Validate` reports any other value, such as
     `/m:c/m:x` or `/m:l[m:k='1']` in JSON, also with `require-instance false`. In a
     union, such text and text such as `/var/log` belongs to another type. This
     changes the order of an `ordered-by system` leaf-list or list that has such
-    values, to the order of libyang.
+    values, to the order of libyang. White space around a `boolean` or `empty` key
+    is an error.
   - An `instance-identifier` in XML output has different prefixes for two modules
-    that have the same one.
+    that have the same one, and keeps those of the document if a module is not known.
   - An identity with an empty prefix, such as `:up`, is not a valid value.
   - JSON strings that differ only in escapes, such as `"x"` and `"\u0078"`, are
-    duplicates.
+    duplicates, for all characters.
   - The `require-instance` check takes the names in a JSON value for module names,
     never for prefixes. It now also checks a value from XML that names a missing
     node of a known module, or that has another path in a key.
@@ -113,14 +124,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     another module, is an error, also if a module has that name.
   - The `when` of a top-level `choice` or `case`, and of a `case` that an augment
     adds, is no longer ignored. A `when` on several nodes, such as that of a
-    `uses`, gives one answer for configuration data and state data below it.
+    `uses`, gives one answer for configuration data and state data below it. Two
+    `when` statements with the same text on nested choices must both hold.
   - An empty JSON array has no instances for `Validate`, for a `when`, and for the
     choice of a case, and a leaf-list with one gets its defaults. An array that
     stays empty is still in the output.
   - An expression whose result depends on the content of an `anydata` or `anyxml`
-    node is skipped. Before, the content was read as empty.
+    node is skipped. Before, the content was read as empty. A result that needs only
+    the first node does not depend on content after it.
   - The nodes that a leafref or instance-identifier can refer to are looked up once
-    for each parent, with an index of their values, also for list-key predicates.
+    for each parent, with an index of their values, also for list-key predicates that
+    select many entries, and next to values that name a module which is not known.
     Many references to a long list take much less time.
 
 - Native validation now resolves `when` conditions after adding defaults in

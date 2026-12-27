@@ -17,7 +17,14 @@ import (
 // empty if the document is valid.
 func checkViolation(t *testing.T, mods []cambium.Module, f datatree.Format, doc, want string) {
 	t.Helper()
-	err := parseModules(t, mods, f, doc).Validate()
+	checkTree(t, parseModules(t, mods, f, doc), want)
+}
+
+// checkTree does the same for a tree.
+func checkTree(t *testing.T, tree *datatree.Tree, want string) {
+	t.Helper()
+	doc, _ := tree.Serialize(datatree.FormatJSONIETF) // only for the messages
+	err := tree.Validate()
 	if want == "" {
 		if err != nil {
 			t.Errorf("%s: %v", doc, err)
@@ -274,11 +281,16 @@ func TestDuplicateValues(t *testing.T) {
 }`
 	mods := []cambium.Module{loadModSrc(t, module, "m")}
 	for doc, want := range map[string]string{
-		`{"m:a":[23,3]}`:                                    "", // in the first and the twelfth member
-		`{"m:l":[{"k":23},{"k":3}]}`:                        "",
-		`{"m:q":[{"id":"1","v":23},{"id":"2","v":3}]}`:      "",
-		`{"m:a":[3,3]}`:                                     "duplicate leaf-list value",
-		`{"m:as":["x","\u0078"]}`:                           "duplicate leaf-list value",
+		`{"m:a":[23,3]}`:                                      "", // in the first and the twelfth member
+		`{"m:l":[{"k":23},{"k":3}]}`:                          "",
+		`{"m:q":[{"id":"1","v":23},{"id":"2","v":3}]}`:        "",
+		`{"m:a":[3,3]}`:                                       "duplicate leaf-list value",
+		`{"m:as":["x","\u0078"]}`:                             "duplicate leaf-list value",
+		"{\"m:as\":[\"\\u2028\",\"\u2028\"]}":                 "duplicate leaf-list value",
+		"{\"m:as\":[\"\\u003c\",\"<\"]}":                      "duplicate leaf-list value",
+		"{\"m:ls\":[{\"k\":\"\\u2028\"},{\"k\":\"\u2028\"}]}": "duplicate key",
+		"{\"m:qs\":[{\"id\":\"1\",\"v\":\"\\u2029\"},{\"id\":\"2\",\"v\":\"\u2029\"}]}": "unique constraint",
+		`{"m:au":["1",1]}`:                                  "", // a string and a number
 		`{"m:au":["x","\u0078"]}`:                           "duplicate leaf-list value",
 		`{"m:ls":[{"k":"x"},{"k":"\u0078"}]}`:               "duplicate key",
 		`{"m:qs":[{"id":"1","v":"/"},{"id":"2","v":"\/"}]}`: "unique constraint",
@@ -369,12 +381,13 @@ func TestApplyDefaultsUnionMemberNeedsInstance(t *testing.T) {
  leaf e {type union {type leafref {path /p:dec;} type string;} default "1.50";}
 }`
 	for in, want := range map[string]string{
-		`{"m:w":"2.50"}`:               `{"m:dec":"2.5","m:after":"2.50","m:w":"2.5","m:d":"2.5","m:e":"1.50"}`,
+		`{"m:w":"2.50"}`:               `{"m:dec":"2.5","m:before":"2.5","m:w":"2.5","m:d":"2.5","m:e":"1.50"}`,
 		`{"m:dec":"1.5","m:w":"1.50"}`: `{"m:dec":"1.5","m:w":"1.5","m:d":"2.50","m:e":"1.5"}`,
 	} {
 		if got := applyDefaultsJSON(t, module, "m", in); got != want {
 			t.Errorf("got %s, want %s", got, want)
 		}
+		checkViolation(t, []cambium.Module{loadModSrc(t, module, "m")}, datatree.FormatJSONIETF, want, "")
 	}
 }
 
@@ -511,6 +524,37 @@ func TestInstanceIdentifierForm(t *testing.T) {
 		check(datatree.FormatXML, text, "", false)
 	}
 	checkViolation(t, mods, datatree.FormatJSONIETF, `{"m:ii":1}`, "expected a JSON string")
+}
+
+// RFC 7950 section 9.13: the value of a key must be valid for its type. White space in
+// it counts. yanglint 5.4.9 gives the same verdicts.
+func TestInstanceIdentifierKeyWhiteSpace(t *testing.T) {
+	const invalid = "not a valid instance-identifier"
+	for _, tc := range []struct{ typ, value, want string }{
+		{`boolean;`, "true", ""},
+		{`boolean;`, " true", invalid},
+		{`boolean;`, "true ", invalid},
+		{`boolean;`, "\ttrue", invalid},
+		{`empty;`, "", ""},
+		{`empty;`, " ", invalid},
+		{`enumeration {enum a;}`, "a", ""},
+		{`enumeration {enum a;}`, " a", invalid},
+		{`uint8;`, " 7 ", ""},
+		{`uint8;`, "07", ""},
+		{`bits {bit a; bit b;}`, "b  a ", ""},
+		{`string;`, " a ", ""},
+		{`union {type boolean; type empty;}`, "", ""},
+		{`union {type boolean; type empty;}`, " ", invalid},
+		{`union {type boolean; type empty;}`, " true ", invalid},
+		{`union {type boolean; type string;}`, " true ", ""},
+		{`instance-identifier {require-instance false;}`, "/m:r", ""},
+		{`instance-identifier {require-instance false;}`, " /m:r", invalid},
+	} {
+		mods := unionModule(t, `list l {config false; key k; leaf k {type `+tc.typ+`}} leaf-list ll {type `+tc.typ+`} leaf r {type instance-identifier {require-instance false;}}`)
+		for _, path := range []string{"/m:l[k='" + tc.value + "']", "/m:ll[.='" + tc.value + "']"} {
+			checkViolation(t, mods, datatree.FormatJSONIETF, fmt.Sprintf(`{"m:r":%q}`, path), tc.want)
+		}
+	}
 }
 
 // An empty qualifier is not a name in any encoding.

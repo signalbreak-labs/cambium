@@ -13,7 +13,9 @@ import (
 // default with that default value, in effective schema declaration order (RFC
 // 6243 report-all, scoped to subtrees that are present). It recurses into
 // present containers and list entries; absent containers and lists are not
-// materialized. Existing values are never overwritten, and it is idempotent.
+// materialized, and it is idempotent. Values that are present stay. But a default can
+// decide which member type a value in a union, or in a key of a path, belongs to, and then
+// the value gets the canonical form of that type.
 // At the top level it fills the defaults of every module the tree is bound to
 // (see ParseModules).
 //
@@ -27,36 +29,46 @@ import (
 // entries keep their keys-first ordering (I3), and ordered-by system
 // leaf-list defaults are put in canonical order (I2).
 //
+// A default whose when condition is false is not filled in, nor is one with a condition
+// that uses unsupported XPath. The conditions see the other defaults. RFC 7950 section
+// 7.21.5 does not allow conditions that depend on each other in a circle. If none of them
+// can be decided before another one, their defaults are left out, and so are those whose
+// conditions need to know about them. The result depends only on the data that was given:
+// defaults of an earlier call are decided again.
+//
+// The added defaults satisfy their own conditions, but they can violate a constraint of
+// the given data, which Validate then reports.
+//
 // Matcher operational errors are returned with their original typed cause. On
-// error the tree, including nested values and ordering, is unchanged. Predicates
-// see the same initial data view as before default application; defaults are not
-// reevaluated to a fixed point. Unsupported XPath guards still omit defaults.
+// error the tree, including nested values and ordering, is unchanged.
 func (t *Tree) ApplyDefaults() error {
-	candidate := *t
-	candidate.roots = cloneNodes(t.roots)
-	view, err := candidate.view()
-	if err != nil {
+	filled := *t
+	d := defaulter{schema: t.schema}
+	var err error
+	if filled.roots, err = d.level(topLevelSchema(t.schema.bound...), cloneNodes(t.roots)); err != nil {
 		return err
 	}
-	d := defaulter{schema: t.schema, view: view}
-	candidate.roots, err = d.level(d.view.root, topLevelSchema(t.schema.bound...), candidate.roots)
-	if err != nil {
-		return err
-	}
-	if d.filled { // else the view has settled everything
-		if err := candidate.settle(); err != nil {
+	if t.schema.unsettled || d.open {
+		if _, err := filled.view(true); err != nil {
 			return err
 		}
 	}
-	t.roots = candidate.roots
+	if d.open {
+		filled.roots = d.prune(filled.roots)
+	}
+	t.roots = filled.roots
 	return nil
 }
 
-// Clone all mutable structure; token byte slices are immutable and every value
-// update replaces the token. No candidate mutation can alter the original tree.
+// Clone all mutable structure, without the defaults that ApplyDefaults has added; token
+// byte slices are immutable and every value update replaces the token. No candidate
+// mutation can alter the original tree.
 func cloneNodes(nodes []*node) []*node {
-	out := make([]*node, len(nodes))
-	for i, original := range nodes {
+	out := make([]*node, 0, len(nodes))
+	for _, original := range nodes {
+		if original.added {
+			continue
+		}
 		n := *original
 		n.children = cloneNodes(original.children)
 		n.values = slices.Clone(original.values)
@@ -64,33 +76,34 @@ func cloneNodes(nodes []*node) []*node {
 		for j, entry := range original.entries {
 			n.entries[j] = cloneNodes(entry)
 		}
-		out[i] = &n
+		out = append(out, &n)
 	}
 	return out
 }
 
-// defaulter fills the defaults of a tree. view is the tree as it was before.
+// defaulter adds all defaults to a tree that may be in use. Then dataView.settle decides
+// about them, and prune drops the others.
 type defaulter struct {
 	schema *schemaSet
-	view   *dataView
-	filled bool // some default has been added
+	open   bool            // some may not be in use
+	empty  map[*node]*node // given leaf-lists without values, by the default in their place
 }
 
-func (d *defaulter) level(parent *xnode, schema []cambium.SchemaNodeRef, data []*node) ([]*node, error) {
-	return d.appendDefaults(nil, parent, schema, indexLevel(data))
+func (d *defaulter) level(schema []cambium.SchemaNodeRef, data []*node) ([]*node, error) {
+	return d.appendDefaults(nil, schema, indexLevel(data))
 }
 
 // appendDefaults appends to out, in schema declaration order, the data present
 // at this level with defaults filled below it, plus the absent leaves and
-// leaf-lists whose defaults are in use.
-func (d *defaulter) appendDefaults(out []*node, parent *xnode, schema []cambium.SchemaNodeRef, present levelIndex) ([]*node, error) {
+// leaf-lists whose defaults may be in use.
+func (d *defaulter) appendDefaults(out []*node, schema []cambium.SchemaNodeRef, present levelIndex) ([]*node, error) {
 	for _, sn := range schema {
 		if sn.IsChoice() {
 			effective, ok := effectiveCase(sn, present)
 			for _, c := range choiceCases(sn) {
 				if ok && c == effective {
 					var err error
-					out, err = d.appendDefaults(out, parent, caseSchema(c), present)
+					out, err = d.appendDefaults(out, caseSchema(c), present)
 					if err != nil {
 						return nil, err
 					}
@@ -102,49 +115,28 @@ func (d *defaulter) appendDefaults(out []*node, parent *xnode, schema []cambium.
 		}
 		dn := present.node(sn)
 		if dn != nil && instantiated(dn) {
-			if err := d.below(parent, sn, dn); err != nil {
+			if err := d.below(sn, dn); err != nil {
 				return nil, err
 			}
 			out = append(out, dn)
 			continue
 		}
-		var added *node
+		added, err := d.defaultNode(sn)
+		if err != nil {
+			return nil, err
+		}
 		switch {
-		case sn.IsLeaf():
-			if def, ok := sn.DefaultEntry(); ok {
-				active, err := schemaNodeActiveForMissing(d.view, parent, sn)
-				if err != nil {
-					return nil, err
-				}
-				if active {
-					added, err = d.leafNode(sn, def)
-					if err != nil {
-						return nil, err
-					}
-				}
+		case added == nil && dn == nil:
+			continue
+		case added == nil:
+			added = dn
+		case dn != nil:
+			if d.empty == nil {
+				d.empty = make(map[*node]*node)
 			}
-		case sn.IsLeafList():
-			if defs := sn.DefaultEntries(); len(defs) > 0 {
-				active, err := schemaNodeActiveForMissing(d.view, parent, sn)
-				if err != nil {
-					return nil, err
-				}
-				if active {
-					added, err = d.leafListNode(sn, defs)
-					if err != nil {
-						return nil, err
-					}
-				}
-			}
+			d.empty[added] = dn
 		}
-		if added != nil {
-			d.filled = true
-		} else {
-			added = dn // an empty array, or nil
-		}
-		if added != nil {
-			out = append(out, added)
-		}
+		out = append(out, added)
 	}
 	return out, nil
 }
@@ -163,22 +155,17 @@ func appendCaseData(out []*node, c cambium.SchemaNodeRef, present levelIndex, dr
 
 // below fills defaults inside a present container or in each
 // entry of a present list.
-func (d *defaulter) below(parent *xnode, sn cambium.SchemaNodeRef, dn *node) error {
+func (d *defaulter) below(sn cambium.SchemaNodeRef, dn *node) error {
 	switch {
 	case sn.IsContainer():
-		children, err := d.level(firstMatchingChildXNode(parent, sn), levelSchema(sn), dn.children)
+		children, err := d.level(levelSchema(sn), dn.children)
 		if err != nil {
 			return err
 		}
 		dn.children = children
 	case sn.IsList():
-		listNodes := matchingChildXNodes(parent, sn)
 		for i := range dn.entries {
-			var listParent *xnode
-			if i < len(listNodes) {
-				listParent = listNodes[i]
-			}
-			filled, err := d.level(listParent, levelSchema(sn), dn.entries[i])
+			filled, err := d.level(levelSchema(sn), dn.entries[i])
 			if err != nil {
 				return err
 			}
@@ -188,29 +175,120 @@ func (d *defaulter) below(parent *xnode, sn cambium.SchemaNodeRef, dn *node) err
 	return nil
 }
 
-func (d *defaulter) leafNode(sn cambium.SchemaNodeRef, def cambium.DefaultValue) (*node, error) {
+// defaultNode returns a node with the default of an absent leaf or leaf-list, or nil if
+// it has none.
+func (d *defaulter) defaultNode(sn cambium.SchemaNodeRef) (*node, error) {
 	n := newNode(sn)
-	n.kind = kindLeaf
-	value, err := d.schema.defaultValue(sn, def)
-	if err != nil {
-		return nil, err
+	n.added = true
+	var err error
+	if def, ok := sn.DefaultEntry(); ok && sn.IsLeaf() {
+		n.kind = kindLeaf
+		n.value, err = d.schema.defaultValue(sn, def)
+	} else if defs := sn.DefaultEntries(); sn.IsLeafList() && len(defs) > 0 {
+		n.kind = kindLeafList
+		n.values = make([]leafValue, len(defs))
+		for i := 0; i < len(defs) && err == nil; i++ {
+			n.values[i], err = d.schema.defaultValue(sn, defs[i])
+		}
+		sortSystemOrdered(sn, n)
+	} else {
+		return nil, nil
 	}
-	n.value = value
-	return n, nil
+	d.open = d.open || len(conditions(sn)) > 0 || mayRepeat(sn, n.values)
+	return n, err
 }
 
-func (d *defaulter) leafListNode(sn cambium.SchemaNodeRef, defs []cambium.DefaultValue) (*node, error) {
-	n := newNode(sn)
-	n.kind = kindLeafList
-	for _, def := range defs {
-		value, err := d.schema.defaultValue(sn, def)
-		if err != nil {
-			return nil, err
+// mayRepeat reports whether the tree can give two defaults of the leaf-list sn the same
+// value, which configuration must not have twice.
+func mayRepeat(sn cambium.SchemaNodeRef, values []leafValue) bool {
+	return len(values) > 1 && sn.RepresentsConfigurationData() &&
+		slices.ContainsFunc(values, func(value leafValue) bool { return value.details().readings != nil })
+}
+
+// addDefaults makes it a question for each of the leaves, which have the defaults in dn,
+// whether it is in use.
+func (v *dataView) addDefaults(sn cambium.SchemaNodeRef, dn *node, leaves []*xnode) {
+	conditional, repeat := len(conditions(sn)) > 0, mayRepeat(sn, dn.values)
+	for i, n := range leaves {
+		if !conditional && (!repeat || i == 0) {
+			continue
 		}
-		n.values = append(n.values, value)
+		before := leaves[:0]
+		if repeat {
+			before = leaves[:i]
+		}
+		stored := &dn.value
+		if sn.IsLeafList() {
+			stored = &dn.values[i]
+		}
+		try := func() error { return v.tryDefault(n, before) }
+		n.inUse = &openDefault{question: question{try: try, ofDefault: true}, stored: stored}
+		v.defaults = append(v.defaults, n)
 	}
-	sortSystemOrdered(sn, n)
-	return n, nil
+}
+
+// tryDefault decides whether a default is in use, if it can: its conditions hold, and it
+// is none of the values before it in a leaf-list.
+func (v *dataView) tryDefault(n *xnode, before []*xnode) error {
+	inUse, err := conditionsHold(v, n.parent, n.schema)
+	if err != nil {
+		return err
+	}
+	if inUse != missing && len(before) > 0 {
+		repeats, err := v.forOpenValue(n, func(value leafValue) (existence, error) {
+			return v.anyOf(before, func(n *xnode) (existence, error) { return v.matches(n, value, v.sameValue) })
+		})
+		if err != nil {
+			return err
+		}
+		switch repeats {
+		case exists:
+			inUse = missing
+		case undecided:
+			inUse = undecided
+		}
+	}
+	if inUse != undecided {
+		v.closeDefault(n, inUse == exists)
+	}
+	return nil
+}
+
+// closeDefault notes whether a default is in use. If not, its value in the tree is a mark
+// for prune.
+func (v *dataView) closeDefault(n *xnode, inUse bool) {
+	open := n.inUse
+	n.inUse, n.absent = nil, !inUse
+	if n.absent {
+		*open.stored = leafValue{}
+		if n.open != nil {
+			v.finish(&n.open.question)
+			n.open = nil
+		}
+	}
+	v.finish(&open.question)
+}
+
+// prune returns the nodes without the defaults that are not in use.
+func (d *defaulter) prune(nodes []*node) []*node {
+	out := nodes[:0]
+	notInUse := func(value leafValue) bool { return value.token == nil }
+	for _, n := range nodes {
+		n.children = d.prune(n.children)
+		for i, entry := range n.entries {
+			n.entries[i] = d.prune(entry)
+		}
+		if n.added {
+			n.values = slices.DeleteFunc(n.values, notInUse)
+			if n.kind == kindLeaf && notInUse(n.value) || n.kind == kindLeafList && len(n.values) == 0 {
+				if n = d.empty[n]; n == nil {
+					continue
+				}
+			}
+		}
+		out = append(out, n)
+	}
+	return out
 }
 
 // defaultValue returns the canonical value of a leaf or leaf-list default,

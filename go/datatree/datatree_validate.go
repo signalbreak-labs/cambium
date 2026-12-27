@@ -65,7 +65,7 @@ func (t *Tree) Validate() error {
 // A leafref path evaluation error stops validation before the must/when pass.
 // Earlier ordinary violations are joined to the evaluation error.
 func (t *Tree) ValidateWithOptions(opts ValidationOptions) error {
-	view, err := t.view()
+	view, err := t.view(false)
 	if err != nil {
 		return err
 	}
@@ -196,7 +196,7 @@ func (v *validator) checkLeafRef(n *xnode, ref *leafRef, path string) error {
 	if ref.hasPredicates() && !v.opts.LeafRefPredicates {
 		return nil
 	}
-	found, err := v.view.refersTo(n, ref, n.leafValue)
+	found, err := v.view.refersTo(n, ref, n.leafValue, 0)
 	switch {
 	case errors.Is(err, errLeafRefPath):
 		return nil
@@ -271,15 +271,23 @@ func displayPath(path string) string {
 }
 
 func schemaNodeActiveForMissing(view *dataView, parent *xnode, sn cambium.SchemaNodeRef) (bool, error) {
+	active, err := conditionsHold(view, parent, sn)
+	return active == exists, err
+}
+
+// conditionsHold reports whether the conditions of an absent node allow it to exist. While
+// the tree is being settled, the result can be undecided.
+func conditionsHold(view *dataView, parent *xnode, sn cambium.SchemaNodeRef) (existence, error) {
 	whens := conditions(sn)
 	if len(whens) == 0 {
-		return true, nil
+		return exists, nil
 	}
+	hold := exists
 	dummy := dummyMissingNode(parent, sn)
 	for _, w := range whens {
 		contextNode := missingConstraintContext(parent, dummy, w.depth)
 		if contextNode == nil {
-			return false, nil
+			return missing, nil
 		}
 		ev := constraintEvaluator(view, contextNode, w.holder, w.SourceModule(), w.excluded)
 		if w.depth == 0 {
@@ -287,13 +295,17 @@ func schemaNodeActiveForMissing(view *dataView, parent *xnode, sn cambium.Schema
 		}
 		disposition, err := constraintDisposition(ev, w.Expression(), ectx{node: contextNode, pos: 1, size: 1})
 		if err != nil {
-			return false, fmt.Errorf("%s: when %q: %w", xnodePath(dummy), w.Expression(), err)
+			return missing, fmt.Errorf("%s: when %q: %w", xnodePath(dummy), w.Expression(), err)
 		}
-		if disposition != predicateTrue {
-			return false, nil
+		switch disposition {
+		case predicateTrue:
+		case predicateUndecided:
+			hold = undecided
+		default:
+			return missing, nil
 		}
 	}
-	return true, nil
+	return hold, nil
 }
 
 // dummyMissingNode stands for an absent node that a condition is about. It is
