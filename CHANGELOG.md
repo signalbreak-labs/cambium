@@ -406,6 +406,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and a reply only the output nodes (RFC 7950 section 6.4.1). `Slice` returns
   `CAMBIUM_E0006` for other paths. It returned an empty tree for a reply if the
   path was valid for the input.
+- An operation can have nodes of its input and its output, for example after
+  `AddDefaults` with the other side. The nodes of each side now stay together, the
+  input first. An insert, `NewPath` and `Slice` could put a new entry of a list on
+  the other side of these nodes. JSON output then had the list twice, and lookups
+  missed entries.
 - `gnmi.JSONIETFAtomicUpdate` tells apart nodes with the same name from two
   modules. For `/m:c/n:tag` it returned the value of `/m:c/m:tag`.
 - Native schema and diff handles now report user ordering only for lists

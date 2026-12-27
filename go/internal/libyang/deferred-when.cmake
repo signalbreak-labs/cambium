@@ -6305,6 +6305,55 @@ replace_once([=[
 ]=] [=[
             lyd_first_sibling(*first_sibling_p)->prev = node;
 ]=])
+# An operation can have nodes of its input and its output, for example after adding the
+# defaults of the other side. A node was put before all nodes of the other side or after
+# them, which split lists. Keep each side together, the input first.
+replace_once([=[
+            schema = lys_getnext(schema, sparent, NULL, getnext_opts);
+        }
+    } else {
+]=] [=[
+            schema = lys_getnext(schema, sparent, NULL, getnext_opts);
+        }
+        if (!match && (new_node->schema->flags & LYS_IS_INPUT)) {
+            /* the first node of the output, only opaque nodes can be behind them */
+            first_sibling = lyd_first_sibling(first_sibling);
+            for (iter = first_sibling->prev; !iter->schema || (iter->schema->flags & LYS_IS_OUTPUT); iter = iter->prev) {
+                if (iter->schema) {
+                    match = iter;
+                }
+                if (iter == first_sibling) {
+                    break;
+                }
+            }
+        }
+    } else {
+]=])
+replace_once([=[
+    const struct lysc_node *schema, *sparent;
+    struct lyd_node *match = NULL;
+    ly_bool found;
+    uint32_t getnext_opts;
+]=] [=[
+    const struct lysc_node *schema, *sparent;
+    struct lyd_node *match = NULL, *iter;
+    ly_bool found;
+    uint32_t getnext_opts;
+]=])
+replace_once([=[
+            /* skip schema nodes until we find the instantiated one */
+            while (!found) {
+]=] [=[
+            if ((match->schema->flags ^ new_node->schema->flags) & LYS_IS_OUTPUT) {
+                if (match->schema->flags & LYS_IS_OUTPUT) {
+                    break;
+                }
+                continue;
+            }
+
+            /* skip schema nodes until we find the instantiated one */
+            while (!found) {
+]=])
 file(WRITE "${parser}" "${source}")
 
 # The size of a leafref value in LYB comes from its target. Without one, the

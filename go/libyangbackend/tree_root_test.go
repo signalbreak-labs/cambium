@@ -554,52 +554,95 @@ func TestPathsInBothSides(t *testing.T) {
 	}
 }
 
-// The defaults of the other side are not at the place that the schema has for them.
-func TestInsertLastBesideOtherSide(t *testing.T) {
+// AddDefaults can add nodes of the other side to an operation. The nodes of one
+// side stay together, those of the input first.
+func TestInsertBesideOtherSide(t *testing.T) {
 	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
  grouping g {
-  leaf-list tag {type string; ordered-by user;}
-  list row {key k; ordered-by user; leaf k {type string;}}
+  leaf first {type string;}
+  leaf-list list {type string; ordered-by user;}
+  leaf last {type string;}
+  leaf num {type uint8;}
  }
  rpc r {input {uses g; container i {leaf x {type string;}}} output {uses g; container o {leaf x {type string;}}}}
 }`)
 	for _, op := range []b.OpType{b.OpTypeRPC, b.OpTypeReply} {
-		for path, docs := range map[string][3]string{
-			"/a:r/tag[.='%s']": {`{"a:r":{"tag":["a","b"]}}`, `{"a:r":{"tag":["c"]}}`, `"tag":["a","b","c"]`},
-			"/a:r/row[k='%s']": {`{"a:r":{"row":[{"k":"a"},{"k":"b"}]}}`, `{"a:r":{"row":[{"k":"c"}]}}`, `"row":[{"k":"a"},{"k":"b"},{"k":"c"}]`},
-		} {
-			var trees []*b.DataTree
-			for _, doc := range docs[:2] {
-				tree, err := ctx.ParseOp(b.FormatJSONIETF, op, []byte(doc))
+		reply := op == b.OpTypeReply
+		for i := range 12 {
+			count, opaque := i/2+1, i%2 == 1 // the engine finds the place in another way if there are many nodes
+			t.Run(fmt.Sprintf("reply %v, %d entries, opaque %v", reply, count, opaque), func(t *testing.T) {
+				parse := func(values ...string) *b.DataTree {
+					tree, err := ctx.ParseOp(b.FormatJSONIETF, op, []byte(`{"a:r":{"list":["`+strings.Join(values, `","`)+`"]}}`))
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(tree.Close)
+					return tree
+				}
+				values := strings.Split("a,b,c,d,e,f", ",")[:count]
+				tree := parse(values...)
+				if err := tree.AddDefaults(b.ImplicitOpts{Output: !reply}); err != nil {
+					t.Fatal(err)
+				}
+				bad, end := "bad", "}"
+				if opaque {
+					end = `,"num":"bad"}`
+					if _, err := tree.NewPath("/a:r/num", &bad, b.NewPathOpts{Output: reply, Opaque: true}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, name := range []string{"last", "first"} {
+					if _, err := tree.NewPath("/a:r/"+name, &name, b.NewPathOpts{Output: reply}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				y := "y"
+				if _, err := tree.NewPath("/a:r/list[.='y']", &y, b.NewPathOpts{Output: reply}); err != nil {
+					t.Fatal(err)
+				}
+				list, err := tree.UserOrderedListAt("/a:r/list[.='a']")
 				if err != nil {
 					t.Fatal(err)
 				}
-				t.Cleanup(tree.Close)
-				trees = append(trees, tree)
-			}
-			tree := trees[0]
-			if err := tree.AddDefaults(b.ImplicitOpts{Output: op == b.OpTypeRPC}); err != nil {
-				t.Fatal(err)
-			}
-			list, err := tree.UserOrderedListAt(fmt.Sprintf(path, "a"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			entry, err := trees[1].UnlinkPath(fmt.Sprintf(path, "c"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := list.InsertLast(entry); err != nil {
-				t.Fatal(err)
-			}
-			if got := rootJSON(t, tree); !strings.Contains(got, docs[2]) {
-				t.Errorf("got %s, want %s", got, docs[2])
-			}
-			for _, key := range []string{"a", "b", "c"} {
-				if !tree.Exists(fmt.Sprintf(path, key)) {
-					t.Errorf("%s does not exist", fmt.Sprintf(path, key))
+				entry, err := parse("z").UnlinkPath("/a:r/list[.='z']")
+				if err != nil {
+					t.Fatal(err)
 				}
-			}
+				if err := list.InsertLast(entry); err != nil {
+					t.Fatal(err)
+				}
+				values = append(values, "y", "z")
+				want := `"first":"first","list":["` + strings.Join(values, `","`) + `"],"last":"last"`
+				if reply {
+					want = `{"a:r":{"i":{},` + want + end
+				} else {
+					want = `{"a:r":{` + want + `,"o":{}` + end
+				}
+				if got := rootJSON(t, tree); !strings.HasPrefix(got, want) {
+					t.Errorf("got %s, want %s", got, want)
+				}
+				part, err := tree.Slice([]string{"/a:r"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer part.Close()
+				if got := rootJSON(t, part); got != want+"}" {
+					t.Errorf("slice: got %s, want %s}", got, want)
+				}
+				for _, value := range values {
+					node, err := tree.Get("/a:r/list[.='" + value + "']")
+					if err != nil {
+						t.Fatal(err)
+					}
+					path, err := node.Path()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if again, err := tree.Get(path); err != nil || nodeValues(t, []b.NodeRef{again})[0] != value {
+						t.Errorf("%s does not find %s: %v", path, value, err)
+					}
+				}
+			})
 		}
 	}
 }
