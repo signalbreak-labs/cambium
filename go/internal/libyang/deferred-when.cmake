@@ -65,8 +65,12 @@ static LY_ERR lyd_validate_duplicates(const struct lyd_node *first, const struct
 #define CAM_ASSUMED_WHEN 0x200u  /**< not validated before, so do not remember the result */
 #define CAM_MAX_PASSES 10        /**< for references between values, more follow with the next round */
 #define CAM_VALIDATE_NEW_DEFAULTS 0x80000000u /**< only drop newly imported defaults with false conditions */
-#define CAM_PRE_NODE 0x1000u     /**< node existed in target before temporary defaults */
-#define CAM_PRE_DFLT 0x2000u     /**< node had LYD_DEFAULT before temporary defaults */
+#define CAM_PRE_NODE 0x1000u     /**< newly imported default or ancestor during transfer check */
+#define CAM_IMPORTED_DFLT 0x2000u /**< default node newly imported by Merge or UserOrderedList insert */
+#define CAM_OPAQ_INPUT 0x00010000u  /**< opaque node created for RPC/action input */
+#define CAM_OPAQ_OUTPUT 0x00020000u /**< opaque node created for RPC/action output */
+#define CAM_OPAQ_NULL 0x00040000u   /**< JSON opaque node parsed from literal null */
+#define CAM_OPAQ_HINTS_MASK 0x0000FFFFu
 
 static void
 cam_restore_when(void *ptr)
@@ -1420,6 +1424,14 @@ cam_mark_new(struct lyd_node *node)
 }
 
 void
+cam_mark_imported_default(struct lyd_node *node)
+{
+    if (node && node->schema && (node->flags & LYD_DEFAULT) && !cam_stays(node, 0)) {
+        node->flags |= LYD_NEW | CAM_IMPORTED_DFLT;
+    }
+}
+
+void
 cam_mark_implicit(struct lyd_node *node)
 {
     for ( ; node && (node->flags & LYD_DEFAULT) && !cam_stays(node, 0); node = node->parent) {
@@ -1455,10 +1467,11 @@ cam_fits_schema(const struct lyd_node *node, const struct lysc_node *snode)
 {
     const struct lyd_node_opaq *opaq = (const struct lyd_node_opaq *)node;
     const struct lyd_node *iter;
-    uint32_t hints;
+    uint32_t raw_hints, hints;
 
     LY_CHECK_RET(!snode, 0);
-    hints = (opaq->hints == LYD_HINT_DATA) ? 0 : opaq->hints;
+    raw_hints = opaq->hints & CAM_OPAQ_HINTS_MASK;
+    hints = (raw_hints == LYD_HINT_DATA) ? 0 : raw_hints;
     if (((hints & LYD_NODEHINT_LEAFLIST) && (snode->nodetype != LYS_LEAFLIST)) ||
             ((hints & LYD_NODEHINT_LIST) && (snode->nodetype != LYS_LIST)) ||
             ((hints & LYD_NODEHINT_CONTAINER) && !(snode->nodetype & (LYS_CONTAINER | LYS_ANYDATA | LYS_ANYXML))) ||
@@ -1469,7 +1482,7 @@ cam_fits_schema(const struct lyd_node *node, const struct lysc_node *snode)
             (snode->nodetype & (LYS_CONTAINER | LYS_LIST | LYS_ANYDATA))) {
         return 0;
     }
-    if ((opaq->format == LY_VALUE_JSON) && (opaq->hints != LYD_HINT_DATA)) {
+    if ((opaq->format == LY_VALUE_JSON) && (raw_hints != LYD_HINT_DATA)) {
         if (((snode->nodetype == LYS_LIST) && !(hints & LYD_NODEHINT_LIST)) ||
                 ((snode->nodetype == LYS_LEAFLIST) && !(hints & LYD_NODEHINT_LEAFLIST)) ||
                 ((snode->nodetype & (LYS_CONTAINER | LYS_ANYDATA)) && !(hints & LYD_NODEHINT_CONTAINER))) {
@@ -1477,7 +1490,7 @@ cam_fits_schema(const struct lyd_node *node, const struct lysc_node *snode)
         }
     }
     if (!(snode->nodetype & (LYS_LIST | LYS_LEAFLIST)) &&
-            ((opaq->format == LY_VALUE_XML) || (opaq->hints == LYD_HINT_DATA))) {
+            ((opaq->format == LY_VALUE_XML) || (raw_hints == LYD_HINT_DATA))) {
         LY_LIST_FOR(lyd_first_sibling(node), iter) {
             if ((iter != node) && !iter->schema && (lyd_node_module(iter) == snode->module) &&
                     !strcmp(LYD_NAME(iter), snode->name)) {
@@ -1495,9 +1508,18 @@ cam_node_side(const struct lyd_node *node)
     const struct lysc_node *operation = !op_node ? NULL :
             (op_node->schema ? op_node->schema : cam_opaque_schema(op_node->parent, op_node)), *input, *output;
     const char *name = LYD_NAME(node);
+    uint32_t opaq_hints;
 
     LY_CHECK_RET(node->schema, node->schema->flags & (LYS_IS_INPUT | LYS_IS_OUTPUT));
-    LY_CHECK_RET(!operation || !lyd_node_module(node), 0);
+    LY_CHECK_RET(!operation || !(operation->nodetype & (LYS_RPC | LYS_ACTION)), 0);
+    opaq_hints = ((const struct lyd_node_opaq *)node)->hints;
+    if (opaq_hints & CAM_OPAQ_INPUT) {
+        return LYS_IS_INPUT;
+    }
+    if (opaq_hints & CAM_OPAQ_OUTPUT) {
+        return LYS_IS_OUTPUT;
+    }
+    LY_CHECK_RET(!lyd_node_module(node), 0);
     input = cam_find_schema(operation, lyd_node_module(node), name, strlen(name), 0);
     output = cam_find_schema(operation, lyd_node_module(node), name, strlen(name), LYS_GETNEXT_OUTPUT);
     input = cam_fits_schema(node, input) ? input : NULL;
@@ -1618,133 +1640,150 @@ cam_renew_defaults(struct lyd_node **first, const struct lys_module *mod, struct
     return LY_SUCCESS;
 }
 
-static void
-cam_free_temp_nodes(struct lyd_node **first)
+static ly_bool
+cam_mark_imported_defaults(struct lyd_node *first)
 {
-    struct lyd_node *node, *next;
+    struct lyd_node *node;
+    ly_bool any = 0, sub;
 
-    if (!first || !*first) {
-        return;
-    }
-    LY_LIST_FOR_SAFE(*first, next, node) {
-        if (!(node->flags & CAM_PRE_NODE)) {
-            if ((node == *first) && !node->parent) {
-                *first = next ? next : ((node->prev != node) ? node->prev : NULL);
-            }
-            lyd_free_tree(node);
-            continue;
-        }
+    LY_LIST_FOR(first, node) {
+        sub = 0;
         if (node->schema && (node->schema->nodetype & LYD_NODE_INNER)) {
-            cam_free_temp_nodes(lyd_node_child_p(node));
+            sub = cam_mark_imported_defaults(lyd_child(node));
         }
-        if (!(node->flags & CAM_PRE_DFLT)) {
-            node->flags &= ~LYD_DEFAULT;
+        if (sub || (node->schema && (node->flags & LYD_DEFAULT) && (node->flags & CAM_IMPORTED_DFLT) && !cam_stays(node, 0))) {
+            node->flags |= CAM_PRE_NODE;
+            any = 1;
         }
-        if (node->schema && (node->flags & LYD_DEFAULT) && !cam_stays(node, 0)) {
-            node->flags &= ~LYD_NEW;
+    }
+    return any;
+}
+
+static void
+cam_clear_pre_flag(struct lyd_node *first)
+{
+    struct lyd_node *node;
+
+    LY_LIST_FOR(first, node) {
+        if (node->flags & (CAM_PRE_NODE | CAM_IMPORTED_DFLT)) {
+            if (node->schema && (node->schema->nodetype & LYD_NODE_INNER)) {
+                cam_clear_pre_flag(lyd_child(node));
+            }
+            node->flags &= ~(CAM_PRE_NODE | CAM_IMPORTED_DFLT);
         }
-        node->flags &= ~(CAM_PRE_NODE | CAM_PRE_DFLT);
     }
 }
 
-/* Remove newly imported implicit defaults whose condition, or that of an ancestor, is false in @p tree,
- * evaluating against the target's effective defaults without leaving temporary defaults behind. */
+static void
+cam_prune_imported_defaults(struct lyd_node **orig_first, const struct lyd_node *copy_first)
+{
+    struct lyd_node *orig, *next, *match;
+    const struct lyd_node *iter;
+    uint32_t idx, seen;
+    ly_bool is_new_dflt, had_child;
+
+    if (!orig_first || !*orig_first) {
+        return;
+    }
+    LY_LIST_FOR_SAFE(*orig_first, next, orig) {
+        if (!(orig->flags & CAM_PRE_NODE)) {
+            continue;
+        }
+        orig->flags &= ~CAM_PRE_NODE;
+        is_new_dflt = orig->schema && (orig->flags & LYD_DEFAULT) && (orig->flags & CAM_IMPORTED_DFLT) && !cam_stays(orig, 0);
+        match = NULL;
+        if (copy_first && orig->schema) {
+            if (is_new_dflt) {
+                if (orig->schema->nodetype == LYS_LEAFLIST) {
+                    lyd_find_sibling_first(copy_first, orig, &match);
+                } else {
+                    lyd_find_sibling_schema(copy_first, orig->schema, &match);
+                }
+            } else if (orig->flags & LYD_DEFAULT) {
+                lyd_find_sibling_schema(copy_first, orig->schema, &match);
+            } else {
+                idx = 0;
+                for (iter = *orig_first; iter && (iter != orig); iter = iter->next) {
+                    if ((iter->schema == orig->schema) && !(iter->flags & LYD_DEFAULT)) {
+                        ++idx;
+                    }
+                }
+                seen = 0;
+                LY_LIST_FOR(copy_first, iter) {
+                    if ((iter->schema == orig->schema) && !(iter->flags & LYD_DEFAULT)) {
+                        if (seen == idx) {
+                            match = (struct lyd_node *)iter;
+                            break;
+                        }
+                        ++seen;
+                    }
+                }
+            }
+        }
+        if (is_new_dflt && !match) {
+            if ((orig == *orig_first) && !orig->parent) {
+                *orig_first = next ? next : ((orig->prev != orig) ? orig->prev : NULL);
+            }
+            lyd_free_tree(orig);
+            continue;
+        }
+        if (orig->schema && (orig->schema->nodetype & LYD_NODE_INNER)) {
+            had_child = lyd_child(orig) != NULL;
+            cam_prune_imported_defaults(lyd_node_child_p(orig), match ? lyd_child(match) : NULL);
+            if (is_new_dflt && had_child && !lyd_child(orig) && !cam_stays(orig, 0)) {
+                if ((orig == *orig_first) && !orig->parent) {
+                    *orig_first = next ? next : ((orig->prev != orig) ? orig->prev : NULL);
+                }
+                lyd_free_tree(orig);
+                continue;
+            }
+        }
+        if (is_new_dflt) {
+            orig->flags &= ~(LYD_NEW | CAM_IMPORTED_DFLT);
+        }
+    }
+}
+
+/* Remove newly imported implicit defaults that do not belong under the target's effective
+ * defaults, evaluating against a refreshed temporary clone without mutating unrelated target defaults. */
 LY_ERR
 cam_drop_false_defaults(struct lyd_node **tree)
 {
-    struct ly_set node_when = {0};
-    struct ly_ht *getnext_ht = NULL;
-    const struct ly_ctx *ctx;
-    const struct lys_module *mod;
-    struct lyd_node *root, *node;
-    uint32_t i = 0, *prev_lo = NULL, temp_lo = 0;
-    ly_bool has_dflt = 0, quiet = 0;
+    struct lyd_node *copy = NULL;
+    uint32_t *prev_lo = NULL, temp_lo = 0;
+    ly_bool quiet = 0;
     LY_ERR rc = LY_SUCCESS;
 
     if (!tree || !*tree) {
         return LY_SUCCESS;
     }
     *tree = lyd_first_sibling(*tree);
-    LY_LIST_FOR(*tree, root) {
-        LYD_TREE_DFS_BEGIN(root, node) {
-            if (node->schema && (node->flags & LYD_DEFAULT) && (node->flags & LYD_NEW) && !cam_stays(node, 0)) {
-                has_dflt = 1;
-            }
-            LYD_TREE_DFS_END(root, node);
-        }
-    }
-    if (!has_dflt) {
+    if (!cam_mark_imported_defaults(*tree)) {
         return LY_SUCCESS;
-    }
-
-    ctx = LYD_CTX(*tree);
-    LY_LIST_FOR(*tree, root) {
-        LYD_TREE_DFS_BEGIN(root, node) {
-            node->flags |= CAM_PRE_NODE | ((node->flags & LYD_DEFAULT) ? CAM_PRE_DFLT : 0);
-            LYD_TREE_DFS_END(root, node);
-        }
     }
 
     prev_lo = ly_temp_log_options(&temp_lo);
     quiet = 1;
-    while ((mod = ly_ctx_get_module_iter(ctx, &i))) {
-        if (!mod->implemented) {
-            continue;
-        }
-        lyd_val_getnext_ht_free(getnext_ht);
-        getnext_ht = NULL;
-        LY_CHECK_GOTO(rc = lyd_val_getnext_ht_new(&getnext_ht), cleanup);
-        LY_CHECK_GOTO(rc = lyd_new_implicit(NULL, tree, NULL, mod, NULL, NULL, NULL, 0, getnext_ht, NULL), cleanup);
+    LY_CHECK_GOTO(rc = lyd_dup_siblings(*tree, NULL, LYD_DUP_RECURSIVE | LYD_DUP_WITH_FLAGS, &copy), cleanup);
+    rc = lyd_new_implicit_all(&copy, LYD_CTX(*tree), 0, NULL);
+    if (rc != LY_EMEM) {
+        rc = LY_SUCCESS;
     }
-    if (!getnext_ht) {
-        LY_CHECK_GOTO(rc = lyd_val_getnext_ht_new(&getnext_ht), cleanup);
-    }
-    *tree = *tree ? lyd_first_sibling(*tree) : NULL;
-    LY_LIST_FOR(*tree, root) {
-        LYD_TREE_DFS_BEGIN(root, node) {
-            if (node->schema && (node->schema->nodetype & LYD_NODE_INNER) && (LYD_CTX(node) == ctx)) {
-                LY_CHECK_GOTO(rc = cam_has_no_defaults(node, 0, &LYD_TREE_DFS_continue), cleanup);
-                if (!LYD_TREE_DFS_continue) {
-                    LY_CHECK_GOTO(rc = lyd_new_implicit(node, lyd_node_child_p(node), NULL, NULL, NULL, NULL, NULL,
-                            0, getnext_ht, NULL), cleanup);
-                }
-            }
-            LYD_TREE_DFS_END(root, node);
-        }
-    }
-    *tree = *tree ? lyd_first_sibling(*tree) : NULL;
-    LY_LIST_FOR(*tree, root) {
-        LYD_TREE_DFS_BEGIN(root, node) {
-            if (!(node->flags & CAM_PRE_NODE)) {
-                node->flags |= LYD_NEW;
-            }
-            if (node->schema && lysc_has_when(node->schema) && (LYD_CTX(node) == ctx)) {
-                LY_CHECK_GOTO(rc = cam_assume_when(node, &node_when), cleanup);
-            }
-            LYD_TREE_DFS_END(root, node);
-        }
-    }
-    if (node_when.count) {
-        rc = lyd_validate_unres(tree, NULL, 0, &node_when, LYXP_IGNORE_WHEN, NULL, NULL, NULL,
-                CAM_VALIDATE_NEW_DEFAULTS, NULL);
-        if (rc != LY_EMEM) {
-            rc = LY_SUCCESS;
-        }
+    LY_CHECK_GOTO(rc, cleanup);
+
+    cam_prune_imported_defaults(tree, copy ? lyd_first_sibling(copy) : NULL);
+    if (*tree) {
+        *tree = lyd_first_sibling(*tree);
     }
 
 cleanup:
     if (quiet) {
         ly_temp_log_options(prev_lo);
     }
-    ly_set_erase(&node_when, cam_restore_when);
-    lyd_val_getnext_ht_free(getnext_ht);
     if (*tree) {
-        *tree = lyd_first_sibling(*tree);
-        cam_free_temp_nodes(tree);
-        if (*tree) {
-            *tree = lyd_first_sibling(*tree);
-        }
+        cam_clear_pre_flag(*tree);
     }
+    lyd_free_siblings(copy);
     return rc;
 }
 
@@ -1944,6 +1983,9 @@ LY_ERR cam_has_no_defaults(const struct lyd_node *node, ly_bool keep_state, ly_b
 /* Mark a node as new in its tree, if it is no default. Validation has not accepted it there yet,
  * so it reports a false condition of the node. */
 void cam_mark_new(struct lyd_node *node);
+
+/* Mark a non-staying default node as newly imported by Merge or UserOrderedList insert. */
+void cam_mark_imported_default(struct lyd_node *node);
 
 /* Mark a default node, and those around it, as new before it gets data that stays. */
 void cam_mark_implicit(struct lyd_node *node);
@@ -6489,6 +6531,37 @@ replace_once([=[
             if (node->schema && (node->schema->nodetype & LYD_NODE_INNER)) {
                 if (!(node->flags & LYD_DEFAULT) && lysc_has_when(node->schema) && (LYD_CTX(node) == ctx)) {
 ]=])
+# Preserve explicit RPC/action input vs output side on opaque nodes created by lyd_new_path.
+replace_once([=[
+                LY_CHECK_GOTO(ret = lyd_create_opaq(ctx, schema->name, strlen(schema->name), NULL, 0,
+                        schema->module->name, strlen(schema->module->name), NULL, 0, NULL, LY_VALUE_JSON, NULL,
+                        LYD_NODEHINT_LIST, &node), cleanup);
+]=] [=[
+                LY_CHECK_GOTO(ret = lyd_create_opaq(ctx, schema->name, strlen(schema->name), NULL, 0,
+                        schema->module->name, strlen(schema->module->name), NULL, 0, NULL, LY_VALUE_JSON, NULL,
+                        LYD_NODEHINT_LIST | ((schema->flags & LYS_IS_INPUT) ? 0x00010000u :
+                        ((schema->flags & LYS_IS_OUTPUT) ? 0x00020000u : 0)), &node), cleanup);
+]=])
+replace_once([=[
+                    LY_CHECK_GOTO(ret = lyd_create_opaq(ctx, schema->name, strlen(schema->name), NULL, 0,
+                            schema->module->name, strlen(schema->module->name), value, value_size, NULL, format, NULL,
+                            hints, &node), cleanup);
+]=] [=[
+                    hints |= (schema->flags & LYS_IS_INPUT) ? 0x00010000u :
+                            ((schema->flags & LYS_IS_OUTPUT) ? 0x00020000u : 0);
+                    LY_CHECK_GOTO(ret = lyd_create_opaq(ctx, schema->name, strlen(schema->name), NULL, 0,
+                            schema->module->name, strlen(schema->module->name), value, value_size, NULL, format, NULL,
+                            hints, &node), cleanup);
+]=])
+replace_once([=[
+                    ret = lyd_create_opaq(ctx, schema->name, strlen(schema->name), NULL, 0, schema->module->name,
+                            strlen(schema->module->name), value, value_size, NULL, format, NULL, hints, &node);
+]=] [=[
+                    hints |= (schema->flags & LYS_IS_INPUT) ? 0x00010000u :
+                            ((schema->flags & LYS_IS_OUTPUT) ? 0x00020000u : 0);
+                    ret = lyd_create_opaq(ctx, schema->name, strlen(schema->name), NULL, 0, schema->module->name,
+                            strlen(schema->module->name), value, value_size, NULL, format, NULL, hints, &node);
+]=])
 file(WRITE "${new}" "${source}")
 
 # An instance-identifier does not refer to a hidden node. The condition of a list
@@ -7498,6 +7571,7 @@ replace_once([=[
                 elem->flags |= LYD_NEW;
 ]=] [=[
                 elem->flags |= LYD_NEW;
+                cam_mark_imported_default(elem);
                 cam_mark_new(elem);
 ]=])
 replace_once([=[
@@ -7582,6 +7656,7 @@ cam_opaque_schema(const struct lyd_node *parent_trg, const struct lyd_node *src)
     }
     LY_CHECK_RET(!mod || (parent_trg && !parent), NULL);
     if (parent && (parent->nodetype & (LYS_RPC | LYS_ACTION))) {
+        side = cam_node_side(src);
         for (iter = lyd_first_sibling(src); iter && !side; iter = iter->next) {
             side = cam_node_side(iter);
         }
@@ -7589,7 +7664,13 @@ cam_opaque_schema(const struct lyd_node *parent_trg, const struct lyd_node *src)
             side = cam_node_side(iter);
         }
     }
-    schema = (side == LYS_IS_OUTPUT) ? NULL : cam_find_schema(parent, mod, LYD_NAME(src), len, 0);
+    if (side == LYS_IS_INPUT) {
+        return cam_find_schema(parent, mod, LYD_NAME(src), len, 0);
+    }
+    if (side == LYS_IS_OUTPUT) {
+        return cam_find_schema(parent, mod, LYD_NAME(src), len, LYS_GETNEXT_OUTPUT);
+    }
+    schema = cam_find_schema(parent, mod, LYD_NAME(src), len, 0);
     return schema ? schema : cam_find_schema(parent, mod, LYD_NAME(src), len, LYS_GETNEXT_OUTPUT);
 }
 
@@ -8592,7 +8673,8 @@ static uint32_t
 cam_opaq_hints(const struct lyd_node *parent, const struct lyd_node_opaq *node)
 {
     const struct lysc_node *snode;
-    uint32_t hints = (node->hints == LYD_HINT_DATA) ? 0 : node->hints;
+    uint32_t raw_hints = node->hints & 0x0000FFFFu;
+    uint32_t hints = (raw_hints == LYD_HINT_DATA) ? 0 : raw_hints;
 
     if (node->format == LY_VALUE_XML) {
         snode = cam_opaque_schema(parent, &node->node);
@@ -8620,11 +8702,13 @@ replace_once([=[
         LEVEL_PRINTED;
     } else {
 ]=] [=[
+    const struct lysc_node *cam_snode = cam_opaque_schema(node->parent, &node->node);
+    ly_bool cam_anyxml = cam_snode && (cam_snode->nodetype == LYS_ANYXML);
+
     if (node->child || (hints & LYD_NODEHINT_LIST) || (hints & LYD_NODEHINT_CONTAINER)) {
-        const struct lysc_node *cam_snode = cam_opaque_schema(node->parent, &node->node);
         LY_CHECK_RET(json_print_inner(pctx, &node->node));
         LEVEL_PRINTED;
-        if (cam_snode && (cam_snode->nodetype == LYS_ANYXML) && !(hints & LYD_NODEHINT_LEAFLIST)) {
+        if (cam_anyxml && !(hints & (LYD_NODEHINT_LIST | LYD_NODEHINT_LEAFLIST))) {
             LY_CHECK_RET(json_print_attributes(pctx, (const struct lyd_node *)node, 0));
         }
     } else {
@@ -8639,16 +8723,16 @@ replace_once([=[
             json_print_string(pctx->out, node->value);
         }
 ]=] [=[
-        const struct lysc_node *cam_snode = cam_opaque_schema(node->parent, &node->node);
         struct lyd_node *cam_term = NULL;
         uint32_t *cam_prev_lo, cam_temp_lo = 0;
         LY_ERR cam_rc;
 
-        if (cam_snode && (cam_snode->nodetype & LYD_NODE_TERM)) {
+        if (cam_snode && (cam_snode->nodetype & LYD_NODE_TERM) && !(node->hints & 0x00040000u)) {
             const char *cam_val = node->value ? node->value : "";
             cam_prev_lo = ly_temp_log_options(&cam_temp_lo);
             lyd_create_term(cam_snode, NULL, cam_val, strlen(cam_val) * 8, 1, 1, NULL, node->format,
-                    node->val_prefix_data, (node->format == LY_VALUE_XML) ? LYD_HINT_DATA : node->hints, NULL, &cam_term);
+                    node->val_prefix_data, (node->format == LY_VALUE_XML) ? LYD_HINT_DATA : (node->hints & 0x0000FFFFu),
+                    NULL, &cam_term);
             ly_temp_log_options(cam_prev_lo);
         }
         if (cam_term) {
@@ -8657,12 +8741,58 @@ replace_once([=[
             LY_CHECK_RET(cam_rc);
         } else if (hints & LYD_VALHINT_EMPTY) {
             ly_print_(pctx->out, "[null]");
+        } else if (node->hints & 0x00040000u) {
+            ly_print_(pctx->out, "null");
         } else if (cam_is_json_literal(node->value, hints)) {
             ly_print_(pctx->out, "%s", node->value);
         } else {
             /* string or a large number */
             json_print_string(pctx->out, node->value);
         }
+]=])
+replace_once([=[
+        if (!(hints & LYD_NODEHINT_LEAFLIST)) {
+            /* attributes */
+            json_print_attributes(pctx, (const struct lyd_node *)node, 0);
+        } else if (!pctx->first_leaflist && node->attr) {
+            /* attributes printed later */
+            pctx->first_leaflist = &node->node;
+        }
+
+    }
+    if (last && (hints & (LYD_NODEHINT_LIST | LYD_NODEHINT_LEAFLIST))) {
+        json_print_array_close(pctx);
+        LEVEL_PRINTED;
+    }
+]=] [=[
+        if (!(hints & LYD_NODEHINT_LEAFLIST)) {
+            /* attributes */
+            LY_CHECK_RET(json_print_attributes(pctx, (const struct lyd_node *)node, 0));
+        } else if (!cam_anyxml && !pctx->first_leaflist && node->attr) {
+            /* attributes printed later */
+            pctx->first_leaflist = &node->node;
+        }
+
+    }
+    if (last && (hints & (LYD_NODEHINT_LIST | LYD_NODEHINT_LEAFLIST))) {
+        json_print_array_close(pctx);
+        LEVEL_PRINTED;
+        if (cam_anyxml) {
+            const struct lyd_node *cam_iter = &node->node;
+            while (!cam_only_root(pctx, cam_iter) && cam_iter->prev->next && matching_node(cam_iter->prev, cam_iter)) {
+                cam_iter = cam_iter->prev;
+            }
+            for ( ; cam_iter; cam_iter = cam_iter->next) {
+                if (((const struct lyd_node_opaq *)cam_iter)->attr) {
+                    LY_CHECK_RET(json_print_attributes(pctx, cam_iter, 0));
+                    break;
+                }
+                if (cam_iter == &node->node) {
+                    break;
+                }
+            }
+        }
+    }
 ]=])
 replace_once([=[
     if (node->hints == LYD_HINT_DATA) {
@@ -8777,15 +8907,72 @@ replace_once([=[
 ]=])
 file(WRITE "${json}" "${source}")
 
-# In JSON opaque parsing, lydjson_create_opaq consumes an inner [null] array and sets
-# *status_inner_p to LYJSON_NULL. Distinguish an empty leaf [null] from a leaf-list [[null]]
-# before calling lydjson_create_opaq.
+# In JSON opaque parsing:
+# - preserve JSON null literals via CAM_OPAQ_NULL (0x00040000u) and allow opaque anyxml arrays
+#   starting with null (RFC 7951 section 5.6) as well as forward-referenced @name annotations
+#   on opaque anyxml object arrays (RFC 7952 section 5.2.3);
+# - distinguish an empty leaf [null] from a leaf-list [[null]] before lydjson_create_opaq
+#   mutates *status_inner_p;
+# - record explicit RPC/action input vs output side on opaque children of an operation.
 set(pjson "${directory}/parser_json.c")
 file(SHA256 "${pjson}" digest)
 if(NOT digest STREQUAL "68b62753d0abcacf7bc3f3ecb8e3f3c72798e3e6a9b456bc47999a0da034c148")
     message(FATAL_ERROR "Review the libyang JSON empty leaf-list opaque workaround for this version")
 endif()
 file(READ "${pjson}" source)
+replace_once([=[
+static LY_ERR
+lydjson_value_type_hint(struct lyd_json_ctx *lydctx, const struct lysc_node *snode, enum LYJSON_PARSER_STATUS *status_p,
+]=] [=[
+const struct lysc_node *cam_opaque_schema(const struct lyd_node *parent_trg, const struct lyd_node *src);
+
+static LY_ERR
+lydjson_value_type_hint(struct lyd_json_ctx *lydctx, const struct lysc_node *snode, enum LYJSON_PARSER_STATUS *status_p,
+]=])
+replace_once([=[
+    } else if (*status_p == LYJSON_NULL) {
+        *type_hint_p = 0;
+    } else {
+]=] [=[
+    } else if (*status_p == LYJSON_NULL) {
+        *type_hint_p = 0x00040000u;
+    } else {
+]=])
+replace_once([=[
+                if (((struct lyd_node_opaq *)node)->hints & LYD_NODEHINT_LIST) {
+                    LOGVAL(lydctx->jsonctx->ctx, attr, LYVE_SYNTAX, "Metadata container references a sibling list node %s.",
+                            ((struct lyd_node_opaq *)node)->name.name);
+                    ret = LY_EVALID;
+                    goto cleanup;
+                }
+]=] [=[
+                if (((struct lyd_node_opaq *)node)->hints & LYD_NODEHINT_LIST) {
+                    const struct lysc_node *cam_snode = cam_opaque_schema(node->parent, node);
+                    if (!cam_snode || (cam_snode->nodetype != LYS_ANYXML)) {
+                        LOGVAL(lydctx->jsonctx->ctx, attr, LYVE_SYNTAX, "Metadata container references a sibling list node %s.",
+                                ((struct lyd_node_opaq *)node)->name.name);
+                        ret = LY_EVALID;
+                        goto cleanup;
+                    }
+                }
+]=])
+replace_once([=[
+    /* create node */
+    ret = lyd_create_opaq(lydctx->jsonctx->ctx, name, name_len, prefix, prefix_len, module_name, module_name_len, value,
+            value_len, &dynamic, LY_VALUE_JSON, NULL, type_hint, node_p);
+]=] [=[
+    if (parent && parent->schema && (parent->schema->nodetype & (LYS_RPC | LYS_ACTION))) {
+        if (lydctx->int_opts & LYD_INTOPT_REPLY) {
+            type_hint |= 0x00020000u;
+        } else if (lydctx->int_opts & (LYD_INTOPT_RPC | LYD_INTOPT_ACTION)) {
+            type_hint |= 0x00010000u;
+        }
+    }
+
+    /* create node */
+    ret = lyd_create_opaq(lydctx->jsonctx->ctx, name, name_len, prefix, prefix_len, module_name, module_name_len, value,
+            value_len, &dynamic, LY_VALUE_JSON, NULL, type_hint, node_p);
+]=])
 replace_once([=[
     LY_ERR ret = LY_SUCCESS;
 
@@ -8796,6 +8983,19 @@ replace_once([=[
     LY_CHECK_GOTO(ret, cleanup);
 
     if ((*status_p == LYJSON_ARRAY) && (*status_inner_p == LYJSON_NULL)) {
+        /* special array null value */
+        ((struct lyd_node_opaq *)*node)->hints |= LYD_VALHINT_EMPTY;
+
+        /* must be the only item */
+        LY_CHECK_GOTO(ret = lyjson_ctx_next(lydctx->jsonctx, status_inner_p), cleanup);
+        if (*status_inner_p != LYJSON_ARRAY_CLOSED) {
+            LOGVAL(lydctx->jsonctx->ctx, *node, LYVE_SYNTAX, "Array \"null\" member with another member.");
+            ret = LY_EVALID;
+            goto cleanup;
+        }
+
+        goto finish;
+    }
 ]=] [=[
     LY_ERR ret = LY_SUCCESS;
     ly_bool is_empty_leaf = (*status_p == LYJSON_ARRAY) && (*status_inner_p == LYJSON_NULL);
@@ -8807,5 +9007,58 @@ replace_once([=[
     LY_CHECK_GOTO(ret, cleanup);
 
     if (is_empty_leaf) {
+        /* special [null] empty leaf, or an opaque anyxml array starting with null */
+        LY_CHECK_GOTO(ret = lyjson_ctx_next(lydctx->jsonctx, status_inner_p), cleanup);
+        if (*status_inner_p == LYJSON_ARRAY_CLOSED) {
+            ((struct lyd_node_opaq *)*node)->hints =
+                    (((struct lyd_node_opaq *)*node)->hints & ~0x00040000u) | LYD_VALHINT_EMPTY;
+            goto finish;
+        }
+        if (*status_inner_p == LYJSON_ARRAY_NEXT) {
+            const struct lysc_node *cam_snode = cam_opaque_schema(parent, *node);
+            if (cam_snode && (cam_snode->nodetype == LYS_ANYXML)) {
+                ((struct lyd_node_opaq *)*node)->hints |= LYD_NODEHINT_LEAFLIST;
+                LY_CHECK_GOTO(ret = lyjson_ctx_next(lydctx->jsonctx, status_inner_p), cleanup);
+                LY_CHECK_GOTO(ret = lydjson_create_opaq(lydctx, name, name_len, prefix, prefix_len, parent,
+                        status_inner_p, node), cleanup);
+                ret = lyd_parser_node_insert(parent, first_p, NULL, lydctx->parse_opts, *node);
+                LY_CHECK_GOTO(ret, cleanup);
+            } else {
+                LOGVAL(lydctx->jsonctx->ctx, *node, LYVE_SYNTAX, "Array \"null\" member with another member.");
+                ret = LY_EVALID;
+                goto cleanup;
+            }
+        } else {
+            LOGVAL(lydctx->jsonctx->ctx, *node, LYVE_SYNTAX, "Array \"null\" member with another member.");
+            ret = LY_EVALID;
+            goto cleanup;
+        }
+    }
 ]=])
 file(WRITE "${pjson}" "${source}")
+
+# Record explicit RPC/action input vs output side on XML opaque children of an operation.
+set(pxml "${directory}/parser_xml.c")
+file(SHA256 "${pxml}" digest)
+if(NOT digest STREQUAL "4e49c23bb79b8b5511c5cc85690c9798de4355000963e6a23423c5e0b11f1654")
+    message(FATAL_ERROR "Review the libyang XML opaque side workaround for this version")
+endif()
+file(READ "${pxml}" source)
+replace_once([=[
+    /* create the node without value */
+    rc = lyd_create_opaq(xmlctx->ctx, name, name_len, prefix, prefix_len, ns_uri, ns_uri ? strlen(ns_uri) : 0, NULL, 0,
+            NULL, format, NULL, hints, node);
+]=] [=[
+    if (parent && parent->schema && (parent->schema->nodetype & (LYS_RPC | LYS_ACTION))) {
+        if (lydctx->int_opts & LYD_INTOPT_REPLY) {
+            hints |= 0x00020000u;
+        } else if (lydctx->int_opts & (LYD_INTOPT_RPC | LYD_INTOPT_ACTION)) {
+            hints |= 0x00010000u;
+        }
+    }
+
+    /* create the node without value */
+    rc = lyd_create_opaq(xmlctx->ctx, name, name_len, prefix, prefix_len, ns_uri, ns_uri ? strlen(ns_uri) : 0, NULL, 0,
+            NULL, format, NULL, hints, node);
+]=])
+file(WRITE "${pxml}" "${source}")

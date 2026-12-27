@@ -455,12 +455,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `Merge` keeps opaque nodes with the same name from different modules apart, as well as
   the opaque entries of a leaf-list. It replaced the value of the first one. Opaque entries
   of a leaf-list or list stay grouped in one JSON array per module, JSON opaque leaf-lists
-  of `empty` (`[[null]]`) keep their outer array, opaque JSON scalars round-trip verbatim,
-  `anydata` annotations serialize inside `"@"` (RFC 7952 section 5.2.2) while `anyxml`
-  annotations serialize as sibling `"@name"` (section 5.2.3), XML-parsed opaque children
+  of `empty` (`[[null]]`) keep their outer array, opaque JSON scalars and `anyxml` `null`
+  values round-trip verbatim, `anydata` annotations serialize inside `"@"` (RFC 7952
+  section 5.2.2) while `anyxml` annotations (including arrays) serialize as a single
+  sibling `"@name"` object (section 5.2.3), XML-parsed opaque children
   (including empty strings, whitespace-only containers and `anydata`, and invalid numeric
   or boolean-like tokens) serialize as valid JSON with per-entry and object `"@"`
-  annotations formatted according to their declared `md:annotation` type, and opaque
+  annotations formatted according to their declared `md:annotation` type, opaque RPC/action
+  children retain their explicit input or output side across edits and merges, and opaque
   children directly in a choice case count as data of that case during `Validate`.
 - `Merge` and `UserOrderedList` inserts do not add defaults of the source to a leaf-list
   with given entries, beside data of another case (including below an annotated source

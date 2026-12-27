@@ -1827,14 +1827,13 @@ func TestOpaqueNodeHasSide(t *testing.T) {
 			t.Errorf("got %s, want %s", got, want)
 		}
 
-		// A node that both sides have does not tell it.
+		// NewPath explicitly selects the side even when both sides share the node name and type.
 		tree = operationTree(t, ctx, tc.op, `{"a:r":{}}`)
 		if _, err = tree.NewPath("/a:r/both", &bad, b.NewPathOpts{Opaque: true, Output: output}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err = tree.NewPath("/a:r/"+tc.other, &two, b.NewPathOpts{Output: !output}); err != nil {
-			t.Error(err)
-		}
+		_, err = tree.NewPath("/a:r/"+tc.other, &two, b.NewPathOpts{Output: !output})
+		wantCode(t, "explicit opaque side", err, b.RuleCodeDataPath)
 	}
 }
 
@@ -4555,6 +4554,280 @@ func TestOpaqueListEntryEmptyLeafListAnydataAndAnyxmlJSON(t *testing.T) {
 			want := `{"a:c":{"row":[{"k":"bad",` + tc.want + `}]}}`
 			if got != want || sliced != want {
 				t.Errorf("got=%s sliced=%s, want %s", got, sliced, want)
+			}
+		})
+	}
+}
+
+// Explicit side on opaque scalar leaves in an RPC must be preserved across NewPath, Merge,
+// Slice, and AddDefaults even when both input and output define scalar leaves of the same name.
+func TestOpaqueExplicitSideScalarLeaves(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ rpc r {
+  input  { leaf x { type boolean; } leaf i { type string; default I; } }
+  output { leaf x { type uint8; }   leaf o { type string; default O; } }
+ }
+}`)
+	makePair := func(t *testing.T) (reply, req *b.DataTree) {
+		t.Helper()
+		var err error
+		reply, err = ctx.ParseOp(b.FormatJSONIETF, b.OpTypeReply, []byte(`{"a:r":{}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(reply.Close)
+		req, err = ctx.ParseOp(b.FormatJSONIETF, b.OpTypeRPC, []byte(`{"a:r":{}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(req.Close)
+		badOut, badIn := "true", "7"
+		if _, err = reply.NewPath("/a:r/x", &badOut, b.NewPathOpts{Output: true, Opaque: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = req.NewPath("/a:r/x", &badIn, b.NewPathOpts{Opaque: true}); err != nil {
+			t.Fatal(err)
+		}
+		return reply, req
+	}
+
+	t.Run("input update refused on opaque reply", func(t *testing.T) {
+		reply, _ := makePair(t)
+		before := allJSON(t, reply)
+		v := "false"
+		_, err := reply.NewPath("/a:r/x", &v, b.NewPathOpts{Update: true})
+		var detail *b.Error
+		if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeDataPath {
+			t.Fatalf("got %v, want CAMBIUM_E0006", err)
+		}
+		if got := allJSON(t, reply); got != before {
+			t.Fatalf("reply mutated: got %s, want %s", got, before)
+		}
+	})
+
+	t.Run("output update refused on opaque request", func(t *testing.T) {
+		_, req := makePair(t)
+		before := allJSON(t, req)
+		v := "8"
+		_, err := req.NewPath("/a:r/x", &v, b.NewPathOpts{Output: true, Update: true})
+		var detail *b.Error
+		if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeDataPath {
+			t.Fatalf("got %v, want CAMBIUM_E0006", err)
+		}
+		if got := allJSON(t, req); got != before {
+			t.Fatalf("req mutated: got %s, want %s", got, before)
+		}
+	})
+
+	t.Run("merge refused both ways", func(t *testing.T) {
+		for _, reverse := range []bool{false, true} {
+			reply, req := makePair(t)
+			beforeR, beforeQ := allJSON(t, reply), allJSON(t, req)
+			var err error
+			if reverse {
+				err = req.Merge(reply, b.MergeOpts{})
+			} else {
+				err = reply.Merge(req, b.MergeOpts{})
+			}
+			var detail *b.Error
+			if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeValidate {
+				t.Fatalf("reverse=%v: got %v, want CAMBIUM_E0003", reverse, err)
+			}
+			if allJSON(t, reply) != beforeR || allJSON(t, req) != beforeQ {
+				t.Fatalf("reverse=%v: trees mutated: reply=%s req=%s", reverse, allJSON(t, reply), allJSON(t, req))
+			}
+		}
+	})
+
+	t.Run("opposite side NewPath Slice and AddDefaults", func(t *testing.T) {
+		reply, req := makePair(t)
+		v := "V"
+		_, err := reply.NewPath("/a:r/i", &v, b.NewPathOpts{})
+		var detail *b.Error
+		if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeDataPath {
+			t.Fatalf("reply NewPath input: got %v, want CAMBIUM_E0006", err)
+		}
+		if sub, err := reply.Slice([]string{"/a:r/i"}); !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeDataPath {
+			if sub != nil {
+				sub.Close()
+			}
+			t.Fatalf("reply Slice input: got %v, want CAMBIUM_E0006", err)
+		}
+		if err := reply.AddDefaults(b.ImplicitOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := allJSON(t, reply); got != `{"a:r":{"o":"O","x":"true"}}` {
+			t.Fatalf("reply AddDefaults = %s, want output default", got)
+		}
+		if sub, err := req.Slice([]string{"/a:r/o"}); !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeDataPath {
+			if sub != nil {
+				sub.Close()
+			}
+			t.Fatalf("req Slice output: got %v, want CAMBIUM_E0006", err)
+		}
+		if err := req.AddDefaults(b.ImplicitOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := allJSON(t, req); got != `{"a:r":{"i":"I","x":"7"}}` {
+			t.Fatalf("req AddDefaults = %s, want input default", got)
+		}
+	})
+}
+
+// Transferring conditional defaults into a target with stale deselected choice defaults or partial
+// implicit leaf-lists must match transferring into a target without prior AddDefaults.
+func TestTransferImportedDefaultsWithDeselectedChoiceAndPartialLeafList(t *testing.T) {
+	for _, kind := range []string{"deselected-active", "deselected-inactive", "partial-leaflist"} {
+		control := `choice pick { default a; case a { leaf on { type string; default yes; } } case b { leaf off { type string; } } }`
+		cond := `../../on='yes'`
+		extra := ""
+		switch kind {
+		case "deselected-active":
+			cond = `not(` + cond + `)`
+			extra = `"off":"F",`
+		case "partial-leaflist":
+			control = `leaf-list t { type string; ordered-by user; default A; default B; }`
+			cond = `../../t='A'`
+		}
+		ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ container c { presence "yes"; `+control+`
+  list e { key k; ordered-by user;
+   leaf k { type string; }
+   leaf x { type string; default X; when "`+cond+`"; }
+  }
+ }
+}`)
+		wantEditable := kind != "deselected-inactive"
+		for _, how := range []string{"first", "last", "before", "after", "merge"} {
+			for _, pre := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/pre=%t", kind, how, pre), func(t *testing.T) {
+					dst, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(`{"a:c":{"e":[{"k":"A"}]}}`))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer dst.Close()
+					if pre {
+						if err := dst.AddDefaults(b.ImplicitOpts{}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if kind == "partial-leaflist" {
+						if pre {
+							if err := dst.RemovePath("/a:c/t[.='A']"); err != nil {
+								t.Fatal(err)
+							}
+						}
+					} else {
+						f := "F"
+						if _, err := dst.NewPath("/a:c/off", &f, b.NewPathOpts{}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					src, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(`{"a:c":{`+extra+`"e":[{"k":"B"}]}}`))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer src.Close()
+					if err := src.AddDefaults(b.ImplicitOpts{}); err != nil {
+						t.Fatal(err)
+					}
+					if how == "merge" {
+						sub, err := src.Slice([]string{"/a:c/e[k='B']"})
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer sub.Close()
+						if err := dst.Merge(sub, b.MergeOpts{}); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						entry, err := src.UnlinkPath("/a:c/e[k='B']")
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer entry.Close()
+						list, err := dst.UserOrderedListAt("/a:c/e[k='A']")
+						if err != nil {
+							t.Fatal(err)
+						}
+						switch how {
+						case "first":
+							err = list.InsertFirst(entry)
+						case "last":
+							err = list.InsertLast(entry)
+						case "before":
+							err = list.InsertBefore(0, entry)
+						case "after":
+							err = list.InsertAfter(0, entry)
+						}
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					changed, se := dst.SetValue("/a:c/e[k='B']/x", "W")
+					if err := dst.AddDefaults(b.ImplicitOpts{}); err != nil {
+						t.Fatal(err)
+					}
+					ve := dst.Validate(b.ValidateMode{})
+					end := allJSON(t, dst)
+					var detail *b.Error
+					if wantEditable {
+						if !changed || se != nil || ve != nil || !strings.Contains(end, `"k":"B","x":"W"`) {
+							t.Errorf("want editable=true: edit=%v,%v val=%v end=%s", changed, se, ve, end)
+						}
+					} else if changed || !errors.As(se, &detail) || detail.RuleCode() != b.RuleCodeDataPath || ve != nil || strings.Contains(end, `"x":"W"`) {
+						t.Errorf("want editable=false: edit=%v,%v val=%v end=%s", changed, se, ve, end)
+					}
+				})
+			}
+		}
+	}
+}
+
+// Annotated opaque anyxml arrays keep valid JSON with a single sibling "@doc" object,
+// and opaque anyxml JSON null values round-trip as null rather than empty strings.
+func TestOpaqueAnyxmlArrayAnnotationsAndNullJSON(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ import ietf-yang-metadata {prefix md;}
+ md:annotation note {type string;}
+ container c { presence "yes";
+  list row { key k;
+   leaf k { type uint8; }
+   anyxml doc;
+  }
+ }
+}`)
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"object array", `"doc":[{"x":"X"}],"@doc":{"a:note":"M"}`, `"doc":[{"x":"X"}],"@doc":{"a:note":"M"}`},
+		{"multi object array", `"doc":[{"x":"X"},{"y":"Y"}],"@doc":{"a:note":"M"}`, `"doc":[{"x":"X"},{"y":"Y"}],"@doc":{"a:note":"M"}`},
+		{"meta before object array", `"@doc":{"a:note":"M"},"doc":[{"x":"X"}]`, `"doc":[{"x":"X"}],"@doc":{"a:note":"M"}`},
+		{"string array", `"doc":["A","B"],"@doc":{"a:note":"M"}`, `"doc":["A","B"],"@doc":{"a:note":"M"}`},
+		{"standalone null", `"doc":null`, `"doc":null`},
+		{"array with middle null", `"doc":[true,null,true]`, `"doc":[true,null,true]`},
+		{"array with leading null", `"doc":[null,true]`, `"doc":[null,true]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := `{"a:c":{"row":[{"k":"bad",` + tc.input + `}]}}`
+			want := `{"a:c":{"row":[{"k":"bad",` + tc.want + `}]}}`
+			tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{ParseOnly: true, Opaque: true}, []byte(doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tr.Close()
+			got := allJSON(t, tr)
+			sl, err := tr.Slice([]string{"/"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sl.Close()
+			sliced := allJSON(t, sl)
+			if !json.Valid([]byte(got)) || got != want || sliced != want {
+				t.Errorf("valid=%t got=%s sliced=%s, want %s", json.Valid([]byte(got)), got, sliced, want)
 			}
 		})
 	}

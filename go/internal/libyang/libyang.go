@@ -58,8 +58,9 @@ static ly_bool cam_is_leaf(const struct lyd_node *node) {
     if (node->schema) return node->schema->nodetype == LYS_LEAF;
     const struct lyd_node_opaq *opaq = (const struct lyd_node_opaq *)node;
     if (opaq->child) return 0;
-    return opaq->hints == LYD_HINT_DATA ||
-        !(opaq->hints & (LYD_NODEHINT_LEAFLIST | LYD_NODEHINT_LIST | LYD_NODEHINT_CONTAINER));
+    uint32_t hints = opaq->hints & 0xFFFFu;
+    return hints == LYD_HINT_DATA ||
+        !(hints & (LYD_NODEHINT_LEAFLIST | LYD_NODEHINT_LIST | LYD_NODEHINT_CONTAINER));
 }
 
 static ly_bool cam_same_name(const struct lyd_node *node, const struct lyd_node *other) {
@@ -101,6 +102,7 @@ static LY_ERR cam_keep_annotations(struct lyd_node *added) {
 
 // Of the engine: mark a node as new in its tree, check defaults, and drop false conditional defaults.
 void cam_mark_new(struct lyd_node *node);
+void cam_mark_imported_default(struct lyd_node *node);
 ly_bool cam_stays(const struct lyd_node *node, ly_bool keep_state);
 ly_bool cam_default_unused(const struct lyd_node *siblings, const struct lyd_node *parent, const struct lysc_node *schema);
 LY_ERR cam_drop_false_defaults(struct lyd_node **tree);
@@ -111,7 +113,7 @@ static void cam_mark_tree(struct lyd_node *tree, ly_bool mark_defaults) {
     struct lyd_node *node;
     LYD_TREE_DFS_BEGIN(tree, node) {
         if (mark_defaults && node->schema && (node->flags & LYD_DEFAULT) && !cam_stays(node, 0)) {
-            node->flags |= LYD_NEW;
+            cam_mark_imported_default(node);
         } else {
             cam_mark_new(node);
         }
