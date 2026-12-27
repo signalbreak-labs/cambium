@@ -1017,6 +1017,8 @@ LY_ERR cam_resolve_leafref(const struct lysc_type_leafref *lref, const struct ly
         uint32_t options, ly_bool adopt);
 LY_ERR cam_add_readings(const struct ly_ctx *ctx, const struct lyd_value *value, const struct lyd_node *tree,
         struct ly_set *texts);
+LY_ERR cam_settle_at(const struct lyd_value *value, const struct lyd_node *target, const struct lyd_node *tree,
+        struct lyd_value *settled, ly_bool *valid);
 LY_ERR cam_read_at(const struct lyd_value *value, const struct lyd_node *target, const struct lyd_node *tree,
         struct lyd_value *read, ly_bool *same);
 LY_ERR cam_find_sibling(const struct lyd_node *siblings, const struct lyd_node *wanted, struct lyd_node **match);
@@ -2465,35 +2467,42 @@ cleanup:
 }
 
 /* Whether the keys of the wanted entry have the same values in the place of the entry.
- * Validation has settled the values of the entry, but not inside anydata. */
+ * Validation has settled the values of the entry, but not inside anydata, where the text
+ * can also change with the type. */
 static LY_ERR
 cam_compare_wanted(const struct lyd_node *wanted, const struct lyd_node *entry, const struct lyd_node *tree,
         ly_bool *equal)
 {
+    const struct ly_ctx *ctx = LYD_CTX(entry);
+    const ly_bool inside = cam_top_node(entry)->parent ? 1 : 0;
     const struct lyd_node *key1, *key2;
-    const struct lyd_value *value;
+    const struct lyd_value *value, *other;
     struct lyd_value read, settled;
     ly_bool settles;
+    LY_ERR rc;
 
     *equal = 1;
     for (key1 = cam_first_key(wanted), key2 = cam_first_key(entry); *equal && key1 && key2;
             key1 = cam_next_key(key1), key2 = cam_next_key(key2)) {
-        value = &((const struct lyd_node_term *)key2)->value;
-        LY_CHECK_RET(cam_read_at(&((const struct lyd_node_term *)key1)->value, key2, tree, &read, equal));
-        if (*equal) {
-            settles = 0;
-            if (cam_top_node(key2)->parent && cam_read_at(value, key2, tree, &settled, &settles)) {
-                LYSC_GET_TYPE_PLG(read.realtype->plugin_ref)->free(LYD_CTX(key2), &read);
-                return LY_EMEM;
-            }
-            value = settles ? &settled : value;
-            /* the text of values of two types can be the same */
-            *equal = !LYSC_GET_TYPE_PLG(value->realtype->plugin_ref)->compare(LYD_CTX(key2), &read, value);
-            LYSC_GET_TYPE_PLG(read.realtype->plugin_ref)->free(LYD_CTX(key2), &read);
-            if (settles) {
-                LYSC_GET_TYPE_PLG(settled.realtype->plugin_ref)->free(LYD_CTX(key2), &settled);
-            }
+        value = &((const struct lyd_node_term *)key1)->value;
+        other = &((const struct lyd_node_term *)key2)->value;
+        LY_CHECK_RET(inside ? cam_settle_at(value, key2, tree, &read, equal) :
+                cam_read_at(value, key2, tree, &read, equal));
+        if (!*equal) {
+            break;
         }
+        settles = 0;
+        rc = inside ? cam_settle_at(other, key2, tree, &settled, &settles) : LY_SUCCESS;
+        if (!rc) {
+            other = settles ? &settled : other;
+            /* the text of values of two types can be the same */
+            *equal = !LYSC_GET_TYPE_PLG(other->realtype->plugin_ref)->compare(ctx, &read, other);
+        }
+        LYSC_GET_TYPE_PLG(read.realtype->plugin_ref)->free(ctx, &read);
+        if (settles) {
+            LYSC_GET_TYPE_PLG(settled.realtype->plugin_ref)->free(ctx, &settled);
+        }
+        LY_CHECK_RET(rc);
     }
     return LY_SUCCESS;
 }
@@ -2508,6 +2517,7 @@ cam_find_sibling(const struct lyd_node *siblings, const struct lyd_node *wanted,
     struct lyxp_set format = {.format = LY_VALUE_JSON};
     struct ly_set entries = {0};
     const struct lyd_node *key, *tree;
+    struct lyd_node *node;
     ly_bool changes = 0, equal = 0;
     uint32_t i;
     LY_ERR rc = LY_SUCCESS;
@@ -2538,6 +2548,18 @@ cam_find_sibling(const struct lyd_node *siblings, const struct lyd_node *wanted,
     for (i = 0; !equal && (i < entries.count); ++i) {
         LY_CHECK_GOTO(rc = cam_compare_wanted(wanted, entries.dnodes[i], tree, &equal), cleanup);
         *match = equal ? entries.dnodes[i] : NULL;
+    }
+    if (!equal && cam_top_node(siblings)->parent) {
+        /* the search knows only the text that the keys have now */
+        LY_LIST_FOR(lyd_first_sibling(siblings), node) {
+            if (node->schema == wanted->schema) {
+                LY_CHECK_GOTO(rc = cam_compare_wanted(wanted, node, tree, &equal), cleanup);
+                if (equal) {
+                    *match = node;
+                    break;
+                }
+            }
+        }
     }
     rc = equal ? LY_SUCCESS : LY_ENOTFOUND;
 
@@ -5642,6 +5664,34 @@ cam_add_readings(const struct ly_ctx *ctx, const struct lyd_value *value, const 
     return LY_SUCCESS;
 }
 
+/* Get what the value of a union would be in the leaf @p target, if that is @p valid. */
+LY_ERR
+cam_settle_at(const struct lyd_value *value, const struct lyd_node *target, const struct lyd_node *tree,
+        struct lyd_value *settled, ly_bool *valid)
+{
+    const struct ly_ctx *ctx = LYD_CTX(target);
+    const struct lysc_type *type = ((const struct lysc_node_leaf *)target->schema)->type;
+    struct ly_err_item *err = NULL;
+    uint32_t *prev_lo, temp_lo = 0;
+    LY_ERR rc;
+
+    *valid = 0;
+    LY_CHECK_RET(LYSC_GET_TYPE_PLG(value->realtype->plugin_ref)->duplicate(ctx, value, settled));
+    if (value->realtype == ((const struct lyd_node_term *)target)->value.realtype) {
+        prev_lo = ly_temp_log_options(&temp_lo);
+        rc = LYSC_GET_TYPE_PLG(type->plugin_ref)->validate_tree ?
+                LYSC_GET_TYPE_PLG(type->plugin_ref)->validate_tree(ctx, type, target, tree, settled, &err) : LY_SUCCESS;
+        ly_temp_log_options(prev_lo);
+        ly_err_free(err);
+        if (rc) {
+            LYSC_GET_TYPE_PLG(settled->realtype->plugin_ref)->free(ctx, settled);
+            return (rc == LY_EMEM) ? rc : LY_SUCCESS;
+        }
+    }
+    *valid = 1;
+    return LY_SUCCESS;
+}
+
 /* Get what the value of a union would be in the leaf @p target, if that is the @p same
  * value as the one there. A chain of leafrefs ends, also through unions. */
 LY_ERR
@@ -5649,28 +5699,14 @@ cam_read_at(const struct lyd_value *value, const struct lyd_node *target, const 
         struct lyd_value *read, ly_bool *same)
 {
     const struct ly_ctx *ctx = LYD_CTX(target);
-    const struct lysc_type *type = ((const struct lysc_node_leaf *)target->schema)->type;
-    const struct lyd_value *other = &((const struct lyd_node_term *)target)->value;
-    struct ly_err_item *err = NULL;
-    uint32_t *prev_lo, temp_lo = 0;
-    LY_ERR rc;
 
-    *same = 0;
-    LY_CHECK_RET(LYSC_GET_TYPE_PLG(value->realtype->plugin_ref)->duplicate(ctx, value, read));
-    if (value->realtype == other->realtype) {
-        prev_lo = ly_temp_log_options(&temp_lo);
-        rc = LYSC_GET_TYPE_PLG(type->plugin_ref)->validate_tree ?
-                LYSC_GET_TYPE_PLG(type->plugin_ref)->validate_tree(ctx, type, target, tree, read, &err) : LY_SUCCESS;
-        ly_temp_log_options(prev_lo);
-        ly_err_free(err);
-        if (rc) {
+    LY_CHECK_RET(cam_settle_at(value, target, tree, read, same));
+    if (*same) {
+        *same = !strcmp(lyd_value_get_canonical(ctx, read),
+                lyd_value_get_canonical(ctx, &((const struct lyd_node_term *)target)->value));
+        if (!*same) {
             LYSC_GET_TYPE_PLG(read->realtype->plugin_ref)->free(ctx, read);
-            return (rc == LY_EMEM) ? rc : LY_SUCCESS;
         }
-    }
-    *same = !strcmp(lyd_value_get_canonical(ctx, read), lyd_value_get_canonical(ctx, other));
-    if (!*same) {
-        LYSC_GET_TYPE_PLG(read->realtype->plugin_ref)->free(ctx, read);
     }
     return LY_SUCCESS;
 }

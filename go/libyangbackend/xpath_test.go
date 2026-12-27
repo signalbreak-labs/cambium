@@ -1021,6 +1021,36 @@ func TestDerefKeyInAnydata(t *testing.T) {
 	}
 }
 
+// The text of a key inside anydata can be another one as soon as its type is known.
+func TestDerefKeyWithOtherTextInAnydata(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf n {type string;}
+ list row {key "k j"; leaf k {type union {type leafref {path "/m:n";} type uint8;}} leaf j {type string;} leaf v {type string;}}
+ leaf p {type instance-identifier;} anydata a;
+ leaf gate {type string; must "deref(/m:a/m:p) = 'in'";}
+}`)
+	doc := `<row xmlns="urn:m"><k>1</k><j>x</j><v>in</v></row>` +
+		`<a xmlns="urn:m" xmlns:m="urn:m"><row><k>+1</k><j>y</j><v>no</v></row><row><k>+2</k><j>x</j><v>no</v></row>` +
+		`<row><k>+1</k><j>x</j><v>in</v></row><p>/m:row[m:k='1'][m:j='x']/m:v</p></a><gate xmlns="urn:m">go</gate>`
+	tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	set, err := tree.Select("deref(/m:a/m:p)/../m:k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes := set.Iter()
+	if len(nodes) != 1 {
+		t.Fatalf("got %d nodes, want 1", len(nodes))
+	}
+	path, err := nodes[0].Path()
+	if want := "/m:a/row[k='+1'][j='x']/k"; err != nil || path != want {
+		t.Errorf("got %s, %v, want %s", path, err, want)
+	}
+}
+
 // A node-set argument can hold the document root, an annotation, a text node,
 // or anydata without content. Some of them have no schema node or no value.
 func TestConstraintOnNodeKinds(t *testing.T) {
