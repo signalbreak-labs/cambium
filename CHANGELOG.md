@@ -159,14 +159,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   default value, annotated containers and the content of `anydata`. It left them
   out like defaults that validation adds. Reading the data again could then
   select the default case of a choice, or fail because a mandatory choice had no
-  data. `WithDefaultsTrim` now also leaves out nodes with the default value in
-  LYB without `Shrink`.
+  data. `WithDefaultsTrim` now also leaves out leaves and leaf-list entries with
+  the default value in LYB without `Shrink`.
 
 - LYB output with `WithDefaultsAllTagged` can be read again if the context has
   `ietf-netconf-with-defaults`. It had tags in a form that ended the process of
-  the reader. LYB records which defaults were added, so it no longer has the
-  tags. Data that an earlier version wrote this way still cannot be read: do not
-  try, and write it again from its source.
+  the reader. Without `Shrink`, LYB records which defaults were added, so it no
+  longer has the tags. Data that an earlier version wrote this way still cannot
+  be read: do not try, and write it again from its source.
 
 - XPath in the native backend now selects the nodes that XPath 1.0 defines in
   more cases. Existing `must` and `when` expressions and `Select` queries can

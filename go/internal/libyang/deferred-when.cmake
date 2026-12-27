@@ -6204,44 +6204,87 @@ replace_once("prev_mod = node->schema ? node->schema->module : NULL;" "prev_mod 
 # then select another case of a choice. Leave out only what validation adds again.
 replace_once([=[
 /**
- * @brief Print node.
+ * @brief Print all leaflist nodes which belong to same schema.
+]=] [=[
+/**
+ * @brief Get the last one of the nodes from @p node on that are left out together.
  *
- * @param[in,out] printed_node Current data node to print.]=] [=[
-static ly_bool
-cam_is_left_out(const struct lyd_node *node, const struct lyd_lyb_ctx *lybctx)
+ * @param[in] node First node.
+ * @param[in] lybctx LYB context.
+ * @return Last node to leave out, NULL if @p node is printed.
+ */
+static const struct lyd_node *
+cam_left_out(const struct lyd_node *node, const struct lyd_lyb_ctx *lybctx)
 {
-    const struct lyd_node *iter;
+    const struct lyd_node *iter, *next, *last = NULL;
     const struct lyd_meta *meta;
 
-    if (lybctx->print_options & LYD_PRINT_WD_TRIM) {
-        return !lyd_node_should_print(node, LYD_PRINT_WD_TRIM);
+    if ((lybctx->print_options & LYD_PRINT_WD_TRIM) && node->schema && (node->schema->nodetype & LYD_NODE_TERM)) {
+        return lyd_node_should_print(node, LYD_PRINT_WD_TRIM) ? NULL : node;
     } else if (!lybctx->print_ctx->shrink || !(node->flags & LYD_DEFAULT)) {
-        return 0;
+        return NULL;
     }
 
-    /* validation adds no metadata and nothing inside anydata */
+    /* validation adds nothing inside anydata */
     for (iter = lyd_parent(node); iter; iter = lyd_parent(iter)) {
         if (iter->schema && (iter->schema->nodetype & LYD_NODE_ANY)) {
-            return 0;
+            return NULL;
         }
     }
-    LYD_TREE_DFS_BEGIN(node, iter) {
-        LY_LIST_FOR(iter->meta, meta) {
-            if (lyd_metadata_should_print(meta)) {
-                return 0;
+
+    /* it adds no metadata, and all entries of a leaf-list or none */
+    LY_LIST_FOR(node, next) {
+        if (next->schema != node->schema) {
+            break;
+        } else if (!(next->flags & LYD_DEFAULT)) {
+            return NULL;
+        }
+        LYD_TREE_DFS_BEGIN(next, iter) {
+            LY_LIST_FOR(iter->meta, meta) {
+                if (lyd_metadata_should_print(meta)) {
+                    return NULL;
+                }
             }
+            LYD_TREE_DFS_END(next, iter)
         }
-        LYD_TREE_DFS_END(node, iter)
+        last = next;
     }
-    return 1;
+    return last;
 }
 
 /**
- * @brief Print node.
- *
- * @param[in,out] printed_node Current data node to print.]=])
-replace_once("    if (lybctx->print_ctx->shrink && !lyd_node_should_print(node, LYD_PRINT_WD_TRIM)) {"
-             "    if (cam_is_left_out(node, lybctx)) {")
+ * @brief Print all leaflist nodes which belong to same schema.
+]=])
+replace_once([=[
+        /* write leaf data */
+        LY_CHECK_RET(lyb_print_node_leaf(node, lybctx));
+        *printed_node = node;
+]=] [=[
+        *printed_node = node;
+        if ((lybctx->print_options & LYD_PRINT_WD_TRIM) && cam_left_out(node, lybctx)) {
+            continue;
+        }
+
+        /* write leaf data */
+        LY_CHECK_RET(lyb_print_node_leaf(node, lybctx));
+]=])
+replace_once([=[
+    const struct lyd_node *node = *printed_node;
+
+    if (lybctx->print_ctx->shrink && !lyd_node_should_print(node, LYD_PRINT_WD_TRIM)) {
+        /* not printing default nodes */
+        return LY_SUCCESS;
+    }
+]=] [=[
+    const struct lyd_node *node = *printed_node, *left_out;
+
+    left_out = cam_left_out(node, lybctx);
+    if (left_out) {
+        /* not printing default nodes */
+        *printed_node = left_out;
+        return LY_SUCCESS;
+    }
+]=])
 # The tag for a default was written as a string and read as a boolean, which crashed. LYB
 # has a flag for a default that validation has added, so it does not need the tag.
 replace_range("    /* with-defaults */

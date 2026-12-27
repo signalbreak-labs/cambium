@@ -140,12 +140,14 @@ type SerializeFlags struct {
 	// always has them.
 	Siblings bool
 	// Shrink removes insignificant whitespace (LYD_PRINT_SHRINK). In LYB, it
-	// leaves out the defaults that validation adds again.
+	// leaves out the defaults that validation adds again. Added defaults with
+	// an annotation stay, and are given nodes when they are read.
 	Shrink bool
 	// KeepEmptyContainers preserves empty non-presence containers.
 	KeepEmptyContainers bool
-	// WithDefaults selects how default-valued nodes are printed. LYB has all of
-	// them and records which ones were added, except with WithDefaultsTrim.
+	// WithDefaults selects how default-valued nodes are printed. LYB only
+	// honors WithDefaultsTrim. Without it and without Shrink, LYB has all of
+	// them and records which ones were added.
 	WithDefaults WithDefaults
 }
 

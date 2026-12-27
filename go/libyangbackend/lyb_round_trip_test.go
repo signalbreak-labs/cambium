@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	cambium "github.com/signalbreak-labs/cambium/go/libyangbackend"
@@ -84,6 +85,7 @@ func TestCompactLYBKeepsGivenData(t *testing.T) {
  md:annotation note {type string;}
  container c {leaf x {type string; default X;} leaf-list n {type uint8; default 2; default 1;} container in {leaf y {type string; default Y;}}}
  anydata a;
+ container p {presence "given"; leaf-list u {type uint8; ordered-by user; default 1;}}
 }`)
 	const (
 		added    = `"x":"X","n":[1,2],"in":{"y":"Y"}`
@@ -108,6 +110,10 @@ func TestCompactLYBKeepsGivenData(t *testing.T) {
 		{"metadata inside anydata", `{"m:a":{"m:c":{"@":{"m:note":"n"}}}}`, true, explicit, `{"m:a":{"c":{"@":{"m:note":"n"}}}}`},
 		{"tagged", `{"m:c":{"x":"X"}}`, true, tagged, `{"m:c":{"x":"X"}}`},
 		{"tagged after validation", `{"m:c":{"x":"other"}}`, false, tagged, `{"m:c":{"x":"other","n":[1,2],"in":{"y":"Y"}}}`},
+		{"one entry with metadata", `{"m:c":{"n":[1,2],"@n":[{"ietf-netconf-with-defaults:default":true},{"ietf-netconf-with-defaults:default":true,"m:note":"n"}]}}`, true, explicit, `{"m:c":{"n":[1,2],"@n":[null,{"m:note":"n"}]}}`},
+		{"trimmed container with metadata", `{"m:c":{"@":{"m:note":"n"},"x":"X"},"m:a":{"m:c":{"@":{"m:note":"n"}}}}`, true, trim, `{"m:c":{"@":{"m:note":"n"}},"m:a":{"c":{"@":{"m:note":"n"}}}}`},
+		{"trimmed entries", `{"m:c":{"n":[1,3]},"m:p":{"u":[2,1,3,1]}}`, true, trim, `{"m:c":{"n":[3]},"m:p":{"u":[2,3]}}`},
+		{"trimmed last entry", `{"m:p":{"u":[2,1]}}`, true, trim, `{"m:p":{"u":[2]}}`},
 		{"trimmed", `{"m:c":{"x":"X","n":[3]}}`, true, trim, `{"m:c":{"n":[3]}}`},
 	} {
 		for _, shrink := range []bool{true, false} {
@@ -130,6 +136,9 @@ func TestCompactLYBKeepsGivenData(t *testing.T) {
 				if got := dataWithDefaults(t, again, cambium.FormatJSONIETF); got != tc.want {
 					t.Errorf("got %s, want %s", got, tc.want)
 				}
+				if tc.defaults == trim || shrink && strings.Contains(tc.doc, "with-defaults:default") {
+					return // compact LYB has no mark for an added default that it keeps
+				}
 				// whether a node was given is the same as before
 				given := cambium.SerializeFlags{Siblings: true, Shrink: true, WithDefaults: explicit}
 				before, err := tree.Serialize(cambium.FormatJSONIETF, given)
@@ -137,7 +146,7 @@ func TestCompactLYBKeepsGivenData(t *testing.T) {
 					t.Fatal(err)
 				}
 				after, err := again.Serialize(cambium.FormatJSONIETF, given)
-				if err != nil || (tc.defaults != trim && !bytes.Equal(before, after)) {
+				if err != nil || !bytes.Equal(before, after) {
 					t.Errorf("got %s %v, want %s", after, err, before)
 				}
 			})
