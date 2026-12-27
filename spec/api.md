@@ -1444,6 +1444,8 @@ Backend/data-tier fixtures where both sides have a comparable backend.
   `CAMBIUM_E0003` for a change that would mix them, and leave the tree unchanged.
   `add_defaults` adds the defaults of the input to a request and those of the output to a reply
   (RFC 7950 sections 7.14.2 and 7.14.3). The caller only selects the side of an operation without nodes.
+  It also removes defaults that are not in use any more, so data that changed get the same defaults as
+  new data (RFC 7950 sections 7.6.1, 7.7.2 and 7.9.3).
   The native Go backend's `DataTree.Slice(paths)` copies the union of exact
   instance subtrees and their ancestor chains, including ancestor keys, into
   an independent tree. Preserve source order, metadata and selected subtree

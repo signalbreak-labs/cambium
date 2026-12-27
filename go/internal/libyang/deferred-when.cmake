@@ -976,6 +976,59 @@ replace_once([=[
                     ctx_node, ctx_node, tree, NULL, &xp_set, LYXP_SCHEMA | xpath_opts |
                     ((schema->flags & LYS_CONFIG_R) ? LYXP_ACCESS_TREE_ALL : 0), when, NULL);
 ]=])
+# Adding defaults to data that had some before the last change uses these rules too.
+replace_once([=[
+/**
+ * @brief Auto-delete leaf-list default instances to prevent validation errors.
+]=] [=[
+/* Whether a default node is not in use any more: there is a given entry of the
+ * leaf-list or a given node in another case, or its case is not the default one.
+ * If a default entry was removed, all are added again. */
+static ly_bool
+cam_default_ended(const struct lyd_node *node, const struct lyd_node *siblings)
+{
+    const struct lysc_node *schema = node->schema, *scase, *parent, *last;
+    const struct lyd_node *iter;
+    struct lyd_node *entry;
+    LY_ARRAY_COUNT_TYPE count = 0;
+
+    if (schema->nodetype == LYS_LEAFLIST) {
+        LYD_LIST_FOR_INST(siblings, schema, entry) {
+            LY_CHECK_RET(!(entry->flags & LYD_DEFAULT), 1);
+            ++count;
+        }
+        LY_CHECK_RET(count < LY_ARRAY_COUNT(((struct lysc_node_leaflist *)schema)->dflts), 1);
+    }
+    for (scase = schema->parent; scase && (scase->nodetype == LYS_CASE); scase = scase->parent->parent) {
+        iter = NULL;
+        last = NULL;
+        while ((iter = lys_getnext_data(iter, siblings, &last, scase->parent, NULL))) {
+            for (parent = iter->schema->parent; (parent != scase) && (parent != scase->parent); parent = parent->parent) {}
+            LY_CHECK_RET((parent != scase) && cam_is_given(iter), 1);
+        }
+    }
+    return cam_case_ended(schema, siblings);
+}
+
+void
+cam_remove_old_defaults(struct lyd_node **first, struct lyd_node **diff)
+{
+    struct lyd_node *node, *next;
+
+    LY_LIST_FOR_SAFE(*first, next, node) {
+        if (!node->schema) {
+            continue;
+        } else if ((node->flags & LYD_DEFAULT) && cam_default_ended(node, *first)) {
+            lyd_validate_autodel_node_del(first, node, NULL, 0, NULL, NULL, NULL, diff);
+        } else if (node->schema->nodetype & LYD_NODE_INNER) {
+            cam_remove_old_defaults(lyd_node_child_p(node), diff);
+        }
+    }
+}
+
+/**
+ * @brief Auto-delete leaf-list default instances to prevent validation errors.
+]=])
 file(WRITE "${SOURCE}" "${source}")
 
 # Carry the evaluated when with the rest of the XPath context.
@@ -1050,6 +1103,9 @@ LY_ERR cam_adopt_keys(struct ly_path *path, const struct lyd_node *node, const s
 /* Whether the node or an ancestor is hidden. */
 ly_bool cam_is_hidden(const struct lyd_node *node);
 ly_bool cam_is_gone(const struct lyd_node *node);
+
+/* Remove the default nodes that are not in use any more after a change of the data. */
+void cam_remove_old_defaults(struct lyd_node **first, struct lyd_node **diff);
 
 /* Find a data node by its module and name. */
 const struct lysc_node *cam_find_schema(const struct lysc_node *parent, const struct lys_module *mod, const char *name,
@@ -5194,6 +5250,14 @@ replace_once([=[
                 LY_CHECK_GOTO(ret = cam_create_key(schema, &p[path_idx].predicates[0], store_only, &node), cleanup);
             } else if (val) {
 ]=])
+# A leaf-list entry with the value of a default stayed a default, so it was not printed.
+replace_once([=[
+        if (!lysc_is_dup_inst_list(node->schema)) {
+            /* if it exists, there is nothing to update */
+]=] [=[
+        if (!lysc_is_dup_inst_list(node->schema) && !(node->flags & LYD_DEFAULT)) {
+            /* if it exists, there is nothing to update */
+]=])
 # The defaults of an operation are those of the side that its nodes have. The option only
 # decides if it has none. The child nodes of the side are the key in the hash table, because
 # another instance of the operation can have the other side.
@@ -5221,6 +5285,45 @@ replace_once([=[
 ]=] [=[
             for (scase = node->schema->parent; scase->parent != snode; scase = scase->parent) {}
             LY_CHECK_RET(lyd_new_implicit(parent, first, scase, NULL, node_when, node_types,
+]=])
+# An opaque node with an invalid value is the value of the node. With a default too, JSON
+# has the name twice.
+replace_once([=[
+LY_ERR
+lyd_new_implicit(struct lyd_node *parent, struct lyd_node **first,]=] [=[
+/* Whether there is an opaque node for the schema node. They are behind all others. */
+static ly_bool
+cam_has_opaque(const struct lyd_node *first, const struct lysc_node *schema)
+{
+    const struct lyd_node *node;
+
+    for (node = first ? first->prev : NULL; node && !node->schema; node = (node == first) ? NULL : node->prev) {
+        LY_CHECK_RET((lyd_node_module(node) == schema->module) && !strcmp(LYD_NAME(node), schema->name), 1);
+    }
+    return 0;
+}
+
+LY_ERR
+lyd_new_implicit(struct lyd_node *parent, struct lyd_node **first,]=])
+replace_once([=[
+            if (!(snode->flags & LYS_PRESENCE) && lyd_find_sibling_val(*first, snode, NULL, 0, NULL)) {
+]=] [=[
+            if (!(snode->flags & LYS_PRESENCE) && lyd_find_sibling_val(*first, snode, NULL, 0, NULL) &&
+                    !cam_has_opaque(*first, snode)) {
+]=])
+replace_once([=[
+            if (!(impl_opts & LYD_IMPLICIT_NO_DEFAULTS) && ((struct lysc_node_leaf *)snode)->dflt.str &&
+                    lyd_find_sibling_val(*first, snode, NULL, 0, NULL)) {
+]=] [=[
+            if (!(impl_opts & LYD_IMPLICIT_NO_DEFAULTS) && ((struct lysc_node_leaf *)snode)->dflt.str &&
+                    lyd_find_sibling_val(*first, snode, NULL, 0, NULL) && !cam_has_opaque(*first, snode)) {
+]=])
+replace_once([=[
+            if (!(impl_opts & LYD_IMPLICIT_NO_DEFAULTS) && ((struct lysc_node_leaflist *)snode)->dflts &&
+                    lyd_find_sibling_val(*first, snode, NULL, 0, NULL)) {
+]=] [=[
+            if (!(impl_opts & LYD_IMPLICIT_NO_DEFAULTS) && ((struct lysc_node_leaflist *)snode)->dflts &&
+                    lyd_find_sibling_val(*first, snode, NULL, 0, NULL) && !cam_has_opaque(*first, snode)) {
 ]=])
 replace_once([=[
         node = lys_getnext_data(NULL, *first, NULL, snode, NULL);
@@ -5291,6 +5394,30 @@ cleanup:
 cleanup:
     ly_set_erase(&node_when, NULL);
     lyd_val_getnext_ht_free(getnext_ht);
+]=])
+# The data can have changed since they got defaults. Remove those that are not in use any
+# more, and check the conditions of the others again.
+replace_once([=[
+        ctx = LYD_CTX(*tree);
+    }
+
+    /* add nodes for each module one-by-one */
+]=] [=[
+        ctx = LYD_CTX(*tree);
+    }
+
+    cam_remove_old_defaults(tree, diff);
+    LY_LIST_FOR(*tree, root) {
+        LYD_TREE_DFS_BEGIN(root, node) {
+            if ((node->flags & LYD_DEFAULT) && lysc_has_when(node->schema)) {
+                node->flags |= LYD_WHEN_TRUE;
+                LY_CHECK_GOTO(rc = ly_set_add(&node_when, node, 1, NULL), cleanup);
+            }
+            LYD_TREE_DFS_END(root, node);
+        }
+    }
+
+    /* add nodes for each module one-by-one */
 ]=])
 file(WRITE "${new}" "${source}")
 

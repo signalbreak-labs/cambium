@@ -752,7 +752,8 @@ func (t *DataTree) UnlinkPath(path string) (*DataTree, error) {
 	return &DataTree{owner: t.owner, raw: raw}, nil
 }
 
-// AddDefaults materializes implicit/default nodes according to `opts`.
+// AddDefaults materializes implicit/default nodes according to `opts`. It also
+// removes those that are not in use any more after a change of the data.
 func (t *DataTree) AddDefaults(opts ImplicitOpts) error {
 	return wrap("add defaults", t.raw.AddDefaults(opts.raw()))
 }

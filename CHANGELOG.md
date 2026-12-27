@@ -415,6 +415,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   output to a reply (RFC 7950 sections 7.14.2 and 7.14.3). It added those of the
   other side if `ImplicitOpts.Output` did not match the data. The option now only
   decides for an operation without nodes.
+- `AddDefaults` on data that got defaults before and then changed gives the same
+  defaults as on new data. It kept defaults that were not in use any more: those
+  of a leaf-list with a given entry, of a case that is not selected, and with a
+  condition that is not true any more (RFC 7950 sections 7.6.1, 7.7.2 and 7.9.3).
+  It adds no default beside an opaque node with an invalid value for the same
+  node, which JSON printed as two members with one name.
+- `NewPath` with the value of a default entry of a leaf-list makes it a given
+  entry, as for a leaf. It returned no error, but the entry was not printed.
 - `gnmi.JSONIETFAtomicUpdate` tells apart nodes with the same name from two
   modules. For `/m:c/n:tag` it returned the value of `/m:c/m:tag`.
 - Native schema and diff handles now report user ordering only for lists

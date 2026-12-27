@@ -435,7 +435,7 @@ container/list node, a non-nil `*string` sets a leaf/leaf-list); `SetValue`
 changes an existing leaf value and reports whether it actually changed;
 `RemovePath` removes and frees a subtree; `UnlinkPath` detaches a subtree and
 returns it as an owned tree sharing the same context; `AddDefaults` materializes
-implicit/default nodes.
+implicit/default nodes. Call it again after a change to update them.
 
 ```go
 if _, err := tree.NewPath("/cambium-data-crud-demo:top", nil, cambium.NewPathOpts{}); err != nil {

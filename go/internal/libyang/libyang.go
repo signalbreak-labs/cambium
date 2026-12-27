@@ -544,7 +544,7 @@ func (t *RawDataTree) NewPath(path string, value *string, options uint32) error 
 		return lyError(t.ctx, "new path", int(rc))
 	}
 
-	err := refuseOtherSide(newParent)
+	err := refuseOtherSide(newParent, options)
 	if err != nil {
 		return err
 	}

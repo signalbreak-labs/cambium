@@ -650,9 +650,18 @@ func TestOperationHasOneSide(t *testing.T) {
 	if got := all(request); got != all(reply) {
 		t.Errorf("got %s, want %s", got, all(reply))
 	}
-	// a node without a schema has no side
-	if _, err := reply.NewPath("/a:r/num", &value, b.NewPathOpts{Opaque: true}); err != nil {
+	// a node with an invalid value has no schema node, but the path has a side
+	if _, err := reply.NewPath("/a:r/num", &value, b.NewPathOpts{Opaque: true}); code(err) != b.RuleCodeDataPath {
+		t.Errorf("opaque node: got %v", err)
+	}
+	if _, err := reply.NewPath("/a:r/num", &value, b.NewPathOpts{Opaque: true, Output: true}); err != nil {
 		t.Error(err)
+	}
+	if _, err := reply.NewPath("/a:r/box/y", &value, b.NewPathOpts{Output: true}); err != nil {
+		t.Errorf("beside an opaque node: %v", err)
+	}
+	if err := reply.Merge(parse(b.OpTypeReply, op, `{"tag":["t"]}`), b.MergeOpts{}); err != nil || !reply.Exists("/a:r/tag[1]") {
+		t.Errorf("merge beside an opaque node: %v", err)
 	}
 }
 
@@ -731,6 +740,225 @@ func TestAddDefaultsOfActions(t *testing.T) {
 		}
 		if got := strings.Join(nodeValues(t, selectNodes(t, tree, "//a:in | //a:d")), " "); got != tc.want {
 			t.Errorf("Output %v: got %q, want %q", tc.output, got, tc.want)
+		}
+	}
+}
+
+// AddDefaults also removes defaults that are not in use any more, so the result
+// is that of the same data without defaults (RFC 7950 sections 7.6.1, 7.7.2 and
+// 7.9.3).
+func TestAddDefaultsAfterChange(t *testing.T) {
+	const group = `
+  leaf mode {type string; default off;}
+  leaf old {when "../mode='off'"; type string; default O;}
+  leaf next {when "../mode='on' and not(../old)"; type string; default N;}
+  container box {when "../mode='off'"; leaf in {type string; default I;}}
+  leaf-list tag {type string; ordered-by user; default A; default B;}
+  choice h {
+   default a;
+   case a {leaf ca {type string; default a;} choice j {default p; case p {leaf jp {type string; default p;}} case q {leaf jq {type string;}}}}
+   case b {
+    leaf start {type string;}
+    leaf cb {type string; default b;}
+    choice i {default x; case x {leaf ix {type string; default x;}} case y {leaf iy {type string;} leaf iz {type string; default z;}}}
+   }
+   case d {container args {leaf v {type string;} leaf w {type string; default w;}}}
+  }
+  leaf num {type uint8; default 1;}`
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ grouping g {`+group+`}
+ container c {uses g;}
+ list l {key id; leaf id {type string;} uses g; action r {input {uses g;} output {uses g;}}}
+ rpc r {input {uses g;} output {uses g;}}
+}`)
+	top := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;`+strings.ReplaceAll(group, "../", "/a:")+`}`)
+	type step struct{ path, value string } // without a value, the node is removed
+	for name, tc := range map[string]struct {
+		steps []step
+		want  string
+	}{
+		"nothing":            {nil, "off O I A B a p 1"},
+		"condition":          {[]step{{"mode", "on"}}, "on N A B a p 1"},
+		"condition and back": {[]step{{"mode", "on"}, {"mode", "off"}}, "off O I A B a p 1"},
+		"leaf-list":          {[]step{{"tag", "C"}}, "off O I C a p 1"},
+		"leaf-list and back": {[]step{{"tag", "C"}, {"tag[.='C']", ""}}, "off O I A B a p 1"},
+		"same leaf-list":     {[]step{{"tag", "B"}}, "off O I B a p 1"},
+		"default removed":    {[]step{{"tag", ""}}, "off O I A B a p 1"},
+		"case":               {[]step{{"start", "s"}}, "off O I A B s b x 1"},
+		"case and back":      {[]step{{"start", "s"}, {"start", ""}}, "off O I A B a p 1"},
+		"inner case":         {[]step{{"iy", "y"}}, "off O I A B b y z 1"},
+		"both cases":         {[]step{{"start", "s"}, {"iy", "y"}, {"iy", ""}}, "off O I A B s b x 1"},
+		"container of case":  {[]step{{"args/v", "v"}}, "off O I A B v w 1"},
+		"container and back": {[]step{{"args/v", "v"}, {"args/v", ""}}, "off O I A B a p 1"},
+		"default as value":   {[]step{{"ca", "a"}, {"mode", "off"}}, "off O I A B a p 1"},
+		"several":            {[]step{{"tag", "C"}, {"iy", "y"}, {"mode", "on"}}, "on N C b y z 1"},
+	} {
+		for _, place := range []struct {
+			ctx                 *b.Context
+			parent, doc, prefix string
+			op                  b.OpType
+			output              bool
+		}{
+			{ctx, "/a:c", `{"a:c":{}}`, "/", 0, false},
+			{ctx, "/a:l[id='1']", `{"a:l":[{"id":"1"}]}`, "/", 0, false},
+			{ctx, "/a:r", `{"a:r":{}}`, "/", b.OpTypeRPC, false},
+			{ctx, "/a:r", `{"a:r":{}}`, "/", b.OpTypeReply, true},
+			{ctx, "/a:l[id='1']/r", `{"a:l":[{"id":"1","r":{}}]}`, "/", b.OpTypeReply, true},
+			{top, "", `{"a:num":1}`, "/a:", 0, false},
+		} {
+			t.Run(fmt.Sprintf("%s, %s, output %v", name, place.parent, place.output), func(t *testing.T) {
+				var tree *b.DataTree
+				if strings.HasSuffix(place.parent, "r") {
+					var err error
+					tree, err = place.ctx.ParseOp(b.FormatJSONIETF, place.op, []byte(place.doc))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer tree.Close()
+				} else {
+					tree = rootTree(t, place.ctx, place.doc)
+				}
+				values := func() string {
+					if place.parent == "" {
+						return strings.Join(nodeValues(t, selectNodes(t, tree, "/a:*[not(*)] | /a:*/a:*")), " ")
+					}
+					parent := strings.NewReplacer("/r", "/a:r", "id=", "a:id=").Replace(place.parent)
+					return strings.Join(nodeValues(t, selectNodes(t, tree, parent+"/a:*[not(*) and local-name() != 'id' and local-name() != 'r'] | "+
+						parent+"/a:box/a:* | "+parent+"/a:args/a:*")), " ")
+				}
+				add := func() {
+					t.Helper()
+					if err := tree.AddDefaults(b.ImplicitOpts{Output: place.output}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				add()
+				for _, step := range tc.steps {
+					path := place.parent + place.prefix + step.path
+					if step.path == "tag" && step.value == "" { // the first default
+						path += "[1]"
+						if place.op == 0 {
+							path = place.parent + place.prefix + "tag[.='A']"
+						}
+					}
+					if step.value == "" {
+						if err := tree.RemovePath(path); err != nil {
+							t.Fatal(err)
+						}
+					} else if _, err := tree.NewPath(path, &step.value, b.NewPathOpts{Output: place.output, Update: true}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for range 2 {
+					add()
+					if got := values(); got != tc.want {
+						t.Errorf("got %q, want %q", got, tc.want)
+					}
+				}
+			})
+		}
+	}
+}
+
+// Defaults can also come from another tree.
+func TestAddDefaultsAfterMergeOrDiff(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ container c {leaf mode {type string;} leaf old {when "not(../mode)"; type string; default O;} leaf next {when "../mode"; type string; default N;}}
+}`)
+	source, on := rootTree(t, ctx, `{"a:c":{}}`), "on"
+	if err := source.AddDefaults(b.ImplicitOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*b.DataTree) error{
+		"merge": func(tree *b.DataTree) error { return tree.Merge(source, b.MergeOpts{}) },
+		"diff": func(tree *b.DataTree) error {
+			diff, err := tree.Diff(source, b.DiffOpts{Defaults: true})
+			if err != nil {
+				return err
+			}
+			defer diff.Close()
+			return tree.DiffApply(diff)
+		},
+	} {
+		tree := rootTree(t, ctx, `{"a:c":{}}`)
+		if err := change(tree); err != nil {
+			t.Fatal(err)
+		}
+		if got := nodeValues(t, selectNodes(t, tree, "/a:c/a:*")); !slices.Equal(got, []string{"O"}) {
+			t.Fatalf("%s: got %q", name, got)
+		}
+		if _, err := tree.NewPath("/a:c/mode", &on, b.NewPathOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tree.AddDefaults(b.ImplicitOpts{}); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if got := nodeValues(t, selectNodes(t, tree, "/a:c/a:*")); !slices.Equal(got, []string{"on", "N"}) {
+			t.Errorf("%s: got %q", name, got)
+		}
+	}
+}
+
+// A node with an invalid value has no schema node, but the leaf has a value, so
+// it gets no default. JSON would have the name twice (RFC 7951 section 7).
+func TestAddDefaultsWithInvalidValue(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ leaf top {type uint8; default 1;}
+ container c {leaf num {type uint8; default 1;} leaf-list nums {type uint8; default 1;} leaf other {type uint8; default 1;}
+  container box {leaf in {type uint8; default 1;}}}
+}`)
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Opaque: true, ParseOnly: true}, []byte(`{"a:c":{"box":5}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	bad := "bad"
+	for _, path := range []string{"/a:top", "/a:c/num", "/a:c/nums"} {
+		if _, err := tree.NewPath(path, &bad, b.NewPathOpts{Opaque: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tree.AddDefaults(b.ImplicitOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	part, err := tree.Slice([]string{"/a:c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer part.Close()
+	out, err := part.Serialize(b.FormatJSONIETF, b.SerializeFlags{Siblings: true, Shrink: true, WithDefaults: b.WithDefaultsAll})
+	if want := `{"a:c":{"other":1,"box":5,"num":"bad","nums":["bad"]}}`; err != nil || string(out) != want {
+		t.Errorf("got %s, %v, want %s", out, err, want)
+	}
+	out, err = tree.Serialize(b.FormatJSONIETF, b.SerializeFlags{Siblings: true, Shrink: true, WithDefaults: b.WithDefaultsAll})
+	if err != nil || strings.Count(string(out), `"a:top"`) != 1 {
+		t.Errorf("top level: got %s, %v", out, err)
+	}
+}
+
+// An entry with the value of a default is a given one, as for a leaf.
+func TestNewPathWithDefaultEntry(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ container c {leaf-list tag {type string; ordered-by user; default A; default B;} leaf-list num {type uint8; default 1; default 2;}}
+}`)
+	for _, update := range []bool{false, true} {
+		tree := ctx.NewData()
+		t.Cleanup(tree.Close)
+		if err := tree.AddDefaults(b.ImplicitOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		for path, value := range map[string]string{"/a:c/tag": "B", "/a:c/num": "2"} {
+			if _, err := tree.NewPath(path, &value, b.NewPathOpts{Update: update}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		part, err := tree.Slice([]string{"/a:c"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(part.Close)
+		if got, want := rootJSON(t, part), `{"a:c":{"tag":["B"],"num":[2]}}`; got != want {
+			t.Errorf("Update %v: got %s, want %s", update, got, want)
 		}
 	}
 }

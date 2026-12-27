@@ -21,6 +21,16 @@ static ly_bool cam_has_both_sides(const struct lyd_node *operation) {
     return sides == (LYS_IS_INPUT | LYS_IS_OUTPUT);
 }
 
+// Whether the operation of a new node has nodes of the other side than output
+// tells. The new node can be opaque.
+static ly_bool cam_has_other_side(const struct lyd_node *added, ly_bool output) {
+    if (!cam_is_operation(lyd_parent(added))) return 0;
+    for (const struct lyd_node *node = lyd_first_sibling(added); node; node = node->next) {
+        if (node->schema && !(node->schema->flags & LYS_IS_OUTPUT) != !output) return 1;
+    }
+    return 0;
+}
+
 static ly_bool cam_any_node(const struct lyd_node *tree, ly_bool (*test)(const struct lyd_node *)) {
     for (const struct lyd_node *root = lyd_first_sibling(tree); root; root = root->next) {
         const struct lyd_node *node;
@@ -51,10 +61,14 @@ import "errors"
 // nodes, so no change may lead to a tree with both.
 var errBothSides = errors.New("an operation cannot have nodes of its input and of its output (RFC 7950 section 6.4.1)")
 
-// refuseOtherSide removes a new node again if its operation had nodes of the
-// other side.
-func refuseOtherSide(node *C.struct_lyd_node) error {
-	if node == nil || C.cam_has_both_sides(node.parent) == 0 {
+// refuseOtherSide removes a node that NewPath added if its operation had nodes
+// of the other side.
+func refuseOtherSide(node *C.struct_lyd_node, options uint32) error {
+	var output C.ly_bool
+	if options&NewPathOutput != 0 {
+		output = 1
+	}
+	if node == nil || C.cam_has_other_side(node, output) == 0 {
 		return nil
 	}
 	C.lyd_free_tree(node)
