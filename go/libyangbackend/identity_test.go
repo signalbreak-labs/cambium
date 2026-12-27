@@ -6,6 +6,7 @@
 package libyangbackend_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,31 @@ const (
 	// a module with the name that another module uses as a prefix
 	identityOther = `module d {yang-version 1.1; namespace "urn:d"; prefix o; import types {prefix t;} identity foo {base t:base;}}`
 )
+
+// identityContext loads the named modules. Files for submodules are not loaded themselves.
+func identityContext(t *testing.T, files map[string]string, modules ...string) *b.Context {
+	t.Helper()
+	dir := t.TempDir()
+	for name, text := range files {
+		if err := os.WriteFile(filepath.Join(dir, name+".yang"), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, err := b.NewContext()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ctx.Close)
+	if err := ctx.SetSearchPath(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range modules {
+		if err := ctx.LoadModule(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return ctx
+}
 
 // The text of an identityref in a constraint has the prefix from the import statement,
 // or that of the module itself (RFC 7950, section 9.10.3).
@@ -66,6 +92,19 @@ func TestTextOfIdentity(t *testing.T) {
 		{"../l[k = string(../i)]", dnode, true},
 		{"../l[k = 'd:foo']", dnode, false},
 		{"../l[k = string('own')]", own, true},
+		// the result of a function is text, not a name that an expression has for an identity
+		{"../i = concat('p:', 'own')", own, true},
+		{"../i = concat('own', '')", own, false},
+		{"concat('own', '') = ../i", own, false},
+		{"../i != concat('own', '')", own, true},
+		{"../i = normalize-space('own')", own, false},
+		{"../i = translate('own', 'x', 'y')", own, false},
+		{"../i = substring('own', 1)", own, false},
+		{"../i = substring-before('own;', ';')", own, false},
+		{"../i = substring-after(../i, ':')", own, false},
+		{"../u = concat('own', '')", own, false},
+		{"../l[k = concat('own', '')]", own, false},
+		{"../l[k = concat('p:', 'own')]", own, true},
 		{"derived-from-or-self(../i, ../j)", imported, true},
 		{"derived-from-or-self(../i, ../j)", dnode, true},
 		{"name(../i) = 'p:i'", imported, true},
@@ -92,6 +131,50 @@ func TestTextOfIdentity(t *testing.T) {
 				t.Errorf("got %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// A name without a prefix is one of the module with the expression, also if another module
+// uses the grouping that has it (RFC 7950, section 5.4).
+func TestDerivedFromInGrouping(t *testing.T) {
+	for _, tc := range []struct {
+		must string
+		want bool
+	}{
+		{"derived-from(i, 'base')", true},
+		{"derived-from-or-self(i, 'red')", true},
+		{"derived-from-or-self(i, name)", true},
+		{"derived-from(i, concat('ba', 'se'))", true},
+		{"derived-from(i, 'red')", false},
+		{"derived-from-or-self(i, 'blue')", false},
+		{"derived-from(i, 'g:base')", true},
+		{"../box[derived-from(i, 'base')]", true},
+	} {
+		for name, user := range map[string]string{
+			"other names": "", "same names": "identity base; identity red; identity blue;",
+		} {
+			for _, submodule := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s with %s, submodule %v", tc.must, name, submodule), func(t *testing.T) {
+					body := `identity base; identity red {base base;} identity blue {base base;}
+ grouping fields {container box {leaf i {type identityref {base base;}} leaf name {type string;} must "` + tc.must + `";}}`
+					files := map[string]string{
+						"grp": `module grp {yang-version 1.1; namespace "urn:g"; prefix g; ` + body + "}",
+						"m":   `module m {yang-version 1.1; namespace "urn:m"; prefix p; import grp {prefix gr;} ` + user + ` uses gr:fields;}`,
+					}
+					if submodule {
+						files["grp"] = `module grp {yang-version 1.1; namespace "urn:g"; prefix g; include part;}`
+						files["part"] = `submodule part {yang-version 1.1; belongs-to grp {prefix g;} ` + body + "}"
+					}
+					tree, err := identityContext(t, files, "grp", "m").Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{"m:box":{"i":"grp:red","name":"red"}}`))
+					if err == nil {
+						tree.Close()
+					}
+					if tc.want != (err == nil) {
+						t.Errorf("got %v %+v, want valid %v", err, diagnosticsOf(err), tc.want)
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -176,29 +259,11 @@ func TestIdentityWithPrefixOfOtherModule(t *testing.T) {
 
 // A submodule has its own prefixes.
 func TestTextOfIdentityInSubmodule(t *testing.T) {
-	dir := t.TempDir()
-	for name, text := range map[string]string{"types": identityBase, "part": `submodule part {yang-version 1.1; belongs-to m {prefix own;} import types {prefix sub;}
+	ctx := identityContext(t, map[string]string{"types": identityBase, "part": `submodule part {yang-version 1.1; belongs-to m {prefix own;} import types {prefix sub;}
  grouping g {leaf a {type string; default a; when "string-length(../i) = 7 and substring-before(../i, ':') = 'sub'";}}
  container s {leaf i {type identityref {base sub:base;}} uses g; leaf b {type string; default b; when "string(../i) = concat('own', ':here')";}}}`,
 		"m": `module m {yang-version 1.1; namespace "urn:m"; prefix p; import types {prefix d;} include part; identity here {base d:base;}
- container c {leaf i {type identityref {base d:base;}} uses g;}}`} {
-		if err := os.WriteFile(filepath.Join(dir, name+".yang"), []byte(text), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	ctx, err := b.NewContext()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(ctx.Close)
-	if err := ctx.SetSearchPath(dir); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"types", "m"} {
-		if err := ctx.LoadModule(name); err != nil {
-			t.Fatal(err)
-		}
-	}
+ container c {leaf i {type identityref {base d:base;}} uses g;}}`}, "types", "m")
 	for value, want := range map[string]string{
 		"types:foo": `"m:c":{"i":"types:foo","a":"a"},"m:s":{"i":"types:foo","a":"a"}`,
 		"m:here":    `"m:c":{"i":"here"},"m:s":{"i":"here","b":"b"}`,
