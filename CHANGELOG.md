@@ -435,8 +435,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Data from another tree is new for `Validate`, also if it was valid there or if the
   tree had the same data. So a false condition of a node from `Merge`, `UnlinkPath`,
   `Slice` or an insert into a `UserOrderedList` is an error (RFC 7950 section 8.3.1),
-  and so is one of a node that got another value or a list entry whose key changed via
-  `SetValue`. `Validate` removed these nodes and returned no error.
+  and so is one of a node that got another value or a list entry (and its descendants)
+  whose key changed via `SetValue`. `Validate` removed these nodes and returned no error.
 - For `Validate`, an empty container without a `presence` statement is no data of
   its case (RFC 7950 section 7.5.1). It returned an error if another case had data,
   or removed this data if it was there first.
@@ -453,14 +453,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `Merge` keeps opaque nodes with the same name from different modules apart, as well as
   the opaque entries of a leaf-list. It replaced the value of the first one. Opaque entries
   of a leaf-list or list stay grouped in one JSON array per module, XML-parsed opaque
-  entries (including inside an opaque list) serialize as arrays with per-entry annotations
-  formatted according to their declared `md:annotation` type, and opaque children directly
-  in a choice case count as data of that case during `Validate`.
+  children (including inside an opaque list) serialize as containers, arrays, or schema-typed
+  values with per-entry and container `@` annotations formatted according to their declared
+  `md:annotation` type, and opaque children directly in a choice case count as data of that
+  case during `Validate`.
 - `Merge` and `UserOrderedList` inserts do not add defaults of the source to a leaf-list
   with given entries, beside data of another case (including below an annotated source
   container), or when their `when` condition (or that of an ancestor) is false in the
-  target, and given entries replace the defaults of a leaf-list at once (RFC 7950 sections
-  7.6.1, 7.7.2 and 7.9.3).
+  target while preserving pre-existing unrelated target defaults, and given entries replace
+  the defaults of a leaf-list at once (RFC 7950 sections 7.6.1, 7.7.2 and 7.9.3).
 - `Validate` returns an error if new data in two cases of a choice are in the tree, also if
   one of them is in a container or list entry that was there before (RFC 7950 section
   8.3.1). It removed this container with the new data and returned no error. After a failed
@@ -486,8 +487,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   added a second node, and JSON had the name twice.
 - JSON output has the module in the names of annotations of an opaque node, as RFC
   7952 section 5.2.1 requires. It left out a module that is the one of the node.
-- The name of an opaque node tells its case, and the side of its operation if
-  only one side has this name.
+- The name and structural shape of an opaque node tell its case, and the side of its
+  operation when only one side fits (such as a leaf-list versus a scalar leaf).
 - `gnmi.JSONIETFAtomicUpdate` tells apart nodes with the same name from two
   modules. For `/m:c/n:tag` it returned the value of `/m:c/m:tag`.
 - Native schema and diff handles now report user ordering only for lists

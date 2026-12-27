@@ -3653,3 +3653,280 @@ func TestOpaqueXMLAnnotationJSONTypes(t *testing.T) {
 		t.Errorf("typed XML annotations: got %s, want %s and %s", got, wantN, wantT)
 	}
 }
+
+// Opaque leaf-list entries on an RPC reply identify the output side even when the
+// input defines a scalar leaf with the same name.
+func TestOpaqueReplySideDetectionAndProtection(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ rpc r {
+  input  { leaf x { type string; } leaf in { type string; default I; } }
+  output { leaf-list x { type uint8; ordered-by user; } leaf out { type string; default O; } }
+ }
+}`)
+	checkCode := func(err error, code b.RuleCode) bool {
+		var detail *b.Error
+		return errors.As(err, &detail) && detail.RuleCode() == code
+	}
+	newReply := func(t *testing.T) *b.DataTree {
+		t.Helper()
+		tr, err := ctx.ParseOp(b.FormatJSONIETF, b.OpTypeReply, []byte(`{"a:r":{}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tr.Close)
+		for _, val := range []string{"bad", "bad2"} {
+			v := val
+			if _, err := tr.NewPath("/a:r/x", &v, b.NewPathOpts{Output: true, Opaque: true}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return tr
+	}
+
+	const base = `{"a:r":{"x":["bad","bad2"]}}`
+	valA := "A"
+
+	t.Run("update input leaf refused", func(t *testing.T) {
+		tr := newReply(t)
+		_, err := tr.NewPath("/a:r/x", &valA, b.NewPathOpts{Update: true})
+		if !checkCode(err, b.RuleCodeDataPath) || allJSON(t, tr) != base {
+			t.Errorf("got err=%v doc=%s, want %s and %s", err, allJSON(t, tr), b.RuleCodeDataPath, base)
+		}
+	})
+	t.Run("new input leaf refused", func(t *testing.T) {
+		tr := newReply(t)
+		_, err := tr.NewPath("/a:r/in", &valA, b.NewPathOpts{})
+		if !checkCode(err, b.RuleCodeDataPath) || allJSON(t, tr) != base {
+			t.Errorf("got err=%v doc=%s, want %s and %s", err, allJSON(t, tr), b.RuleCodeDataPath, base)
+		}
+	})
+	t.Run("merge request refused", func(t *testing.T) {
+		tr := newReply(t)
+		req, err := ctx.ParseOp(b.FormatJSONIETF, b.OpTypeRPC, []byte(`{"a:r":{"in":"A"}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer req.Close()
+		err = tr.Merge(req, b.MergeOpts{})
+		if !checkCode(err, b.RuleCodeValidate) || allJSON(t, tr) != base {
+			t.Errorf("got err=%v doc=%s, want %s and %s", err, allJSON(t, tr), b.RuleCodeValidate, base)
+		}
+	})
+	t.Run("slice input path refused", func(t *testing.T) {
+		tr := newReply(t)
+		sl, err := tr.Slice([]string{"/a:r/in"})
+		if sl != nil {
+			sl.Close()
+		}
+		if !checkCode(err, b.RuleCodeDataPath) {
+			t.Errorf("got err=%v, want %s", err, b.RuleCodeDataPath)
+		}
+	})
+	t.Run("add defaults picks output side", func(t *testing.T) {
+		tr := newReply(t)
+		if err := tr.AddDefaults(b.ImplicitOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		want := `{"a:r":{"out":"O","x":["bad","bad2"]}}`
+		if got := allJSON(t, tr); got != want {
+			t.Errorf("got %s, want %s", got, want)
+		}
+	})
+}
+
+// Inserting into a UserOrderedList must not drop unrelated pre-existing target defaults.
+func TestUserOrderedInsertPreservesUnrelatedTargetDefaults(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ container c {presence "yes";
+  leaf block {type string;}
+  leaf d {type string; when "not(../block)"; default D;}
+  list e {key k; ordered-by user; leaf k {type string;}}
+ }
+}`)
+	for _, op := range []string{"first", "last", "before", "after"} {
+		t.Run(op, func(t *testing.T) {
+			dst, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{ParseOnly: true, Strict: true}, []byte(`{"a:c":{"e":[{"k":"A"}]}}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dst.Close()
+			if err := dst.AddDefaults(b.ImplicitOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			yes := "yes"
+			if _, err := dst.NewPath("/a:c/block", &yes, b.NewPathOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			donor, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{ParseOnly: true, Strict: true}, []byte(`{"a:c":{"e":[{"k":"B"}]}}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer donor.Close()
+			item, err := donor.UnlinkPath("/a:c/e[k='B']")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer item.Close()
+			list, err := dst.UserOrderedListAt("/a:c/e[k='A']")
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch op {
+			case "first":
+				err = list.InsertFirst(item)
+			case "last":
+				err = list.InsertLast(item)
+			case "before":
+				err = list.InsertBefore(0, item)
+			case "after":
+				err = list.InsertAfter(0, item)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := dst.RemovePath("/a:c/block"); err != nil {
+				t.Fatal(err)
+			}
+			changed, err := dst.SetValue("/a:c/d", "W")
+			if !changed || err != nil {
+				t.Fatalf("SetValue(/a:c/d) = %v, %v; doc=%s", changed, err, allJSON(t, dst))
+			}
+			if err := dst.AddDefaults(b.ImplicitOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := dst.Validate(b.ValidateMode{}); err != nil {
+				t.Fatal(err)
+			}
+			if got := allJSON(t, dst); !strings.Contains(got, `"d":"W"`) {
+				t.Errorf("got %s, want d=W", got)
+			}
+		})
+	}
+}
+
+// Rekeying a validated list entry marks its descendants new so false when conditions
+// on children are rejected by Validate rather than silently auto-deleted.
+func TestSetValueListKeyMarksDescendantsNew(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ import ietf-yang-metadata {prefix md;}
+ md:annotation note {type string;}
+ container c {presence "yes";
+  list row {key k; ordered-by user;
+   leaf k {type string;}
+   leaf x {type string; when "../k='A'";}
+  }
+ }
+}`)
+	tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{"a:c":{"row":[{"k":"A","x":"V","@x":{"a:note":"M"}}]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	if _, err := tr.SetValue("/a:c/row[k='A']/k", "B"); err != nil {
+		t.Fatal(err)
+	}
+	want := `{"a:c":{"row":[{"k":"B","x":"V","@x":{"a:note":"M"}}]}}`
+	err = tr.Validate(b.ValidateMode{})
+	var detail *b.Error
+	if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeValidate || allJSON(t, tr) != want {
+		t.Errorf("Validate after rekey: err=%v doc=%s, want %s and %s", err, allJSON(t, tr), b.RuleCodeValidate, want)
+	}
+}
+
+// Valid XML children inside an opaque list entry serialize in JSON_IETF according to
+// their schema types and RFC 7952 container metadata placement.
+func TestOpaqueParentXMLChildJSONEncoding(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ import ietf-yang-metadata {prefix md;}
+ md:annotation note {type string;}
+ container c {presence "yes";
+  list row {key k;
+   leaf k {type uint8;}
+   leaf s {type string;}
+   leaf-list t {type string; ordered-by user;}
+   container box {presence "yes"; leaf v {type string;}}
+  }
+ }
+}`)
+	cases := []struct {
+		xml  string
+		want string
+	}{
+		{`<s>0123</s>`, `"s":"0123"`},
+		{`<s/>`, `"s":""`},
+		{`<t>true</t>`, `"t":["true"]`},
+		{`<box a:note="B"/>`, `"box":{"@":{"a:note":"B"}}`},
+	}
+	for _, tc := range cases {
+		tr, err := ctx.Parse(b.FormatXML, b.ParseMode{ParseOnly: true, Opaque: true},
+			[]byte(`<c xmlns="urn:a" xmlns:a="urn:a"><row><k>bad</k>`+tc.xml+`</row></c>`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := allJSON(t, tr)
+		tr.Close()
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("xml=%s got=%s, want substring %s", tc.xml, got, tc.want)
+		}
+	}
+}
+
+// Inserting an unannotated implicit default leaf-list entry beside an existing given
+// entry drops the unused default per RFC 7950 section 7.7.2.
+func TestUserOrderedInsertDropsUnusedImplicitEntry(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ import ietf-yang-metadata {prefix md;}
+ md:annotation note {type string;}
+ container c {presence "yes";
+  leaf-list t {type string; ordered-by user; default A; default B;}
+ }
+}`)
+	const want = `{"a:c":{"t":["X"],"@t":[{"a:note":"N"}]}}`
+	for _, op := range []string{"first", "last", "before", "after"} {
+		t.Run(op, func(t *testing.T) {
+			dst, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{ParseOnly: true, Strict: true}, []byte(want))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dst.Close()
+			donor, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{ParseOnly: true, Strict: true}, []byte(`{"a:c":{}}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer donor.Close()
+			if err := donor.AddDefaults(b.ImplicitOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			item, err := donor.UnlinkPath("/a:c/t[.='A']")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer item.Close()
+			list, err := dst.UserOrderedListAt("/a:c/t[.='X']")
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch op {
+			case "first":
+				err = list.InsertFirst(item)
+			case "last":
+				err = list.InsertLast(item)
+			case "before":
+				err = list.InsertBefore(0, item)
+			case "after":
+				err = list.InsertAfter(0, item)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := allJSON(t, dst); got != want {
+				t.Errorf("after insert: got %s, want %s", got, want)
+			}
+			changed, err := dst.SetValue("/a:c/t[.='A']", "W")
+			var detail *b.Error
+			if changed || !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeDataPath {
+				t.Errorf("SetValue(/a:c/t[.='A']) = %v, %v; want false, %s", changed, err, b.RuleCodeDataPath)
+			}
+		})
+	}
+}

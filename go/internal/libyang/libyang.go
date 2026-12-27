@@ -55,8 +55,11 @@ static struct lyd_node *cam_lyd_child(const struct lyd_node *node) {
 }
 
 static ly_bool cam_is_leaf(const struct lyd_node *node) {
-    return node->schema ? node->schema->nodetype == LYS_LEAF :
-        !(((const struct lyd_node_opaq *)node)->hints & (LYD_NODEHINT_LEAFLIST | LYD_NODEHINT_LIST));
+    if (node->schema) return node->schema->nodetype == LYS_LEAF;
+    const struct lyd_node_opaq *opaq = (const struct lyd_node_opaq *)node;
+    if (opaq->child) return 0;
+    return opaq->hints == LYD_HINT_DATA ||
+        !(opaq->hints & (LYD_NODEHINT_LEAFLIST | LYD_NODEHINT_LIST | LYD_NODEHINT_CONTAINER));
 }
 
 static ly_bool cam_same_name(const struct lyd_node *node, const struct lyd_node *other) {
@@ -71,7 +74,7 @@ static struct lyd_node *cam_replaced(const struct lyd_node *added) {
     if (!leaf && added->schema && (added->schema->nodetype != LYS_LEAFLIST ||
         !((const struct lysc_node_leaflist *)added->schema)->dflts)) return NULL;
     for (struct lyd_node *node = lyd_first_sibling(added); node; node = node->next) {
-        if (node != added && (node->schema ? node->flags & LYD_DEFAULT : leaf) && cam_same_name(node, added)) return node;
+        if (node != added && (node->schema ? node->flags & LYD_DEFAULT : (leaf && cam_is_leaf(node))) && cam_same_name(node, added)) return node;
     }
     return NULL;
 }
@@ -81,7 +84,7 @@ static struct lyd_node *cam_replaced(const struct lyd_node *added) {
 static LY_ERR cam_keep_annotations(struct lyd_node *added) {
     if (!added || !cam_is_leaf(added)) return LY_SUCCESS;
     struct lyd_node *node = lyd_first_sibling(added);
-    while (node && (node == added || node->schema || !cam_same_name(node, added))) node = node->next;
+    while (node && (node == added || node->schema || !cam_is_leaf(node) || !cam_same_name(node, added))) node = node->next;
     if (!node) return LY_SUCCESS;
     struct lyd_node_opaq *old = (struct lyd_node_opaq *)node;
     if (!added->schema) {
@@ -96,8 +99,10 @@ static LY_ERR cam_keep_annotations(struct lyd_node *added) {
     return LY_SUCCESS;
 }
 
-// Of the engine: mark a node as new in its tree, and drop false conditional defaults.
+// Of the engine: mark a node as new in its tree, check defaults, and drop false conditional defaults.
 void cam_mark_new(struct lyd_node *node);
+ly_bool cam_stays(const struct lyd_node *node, ly_bool keep_state);
+ly_bool cam_default_unused(const struct lyd_node *siblings, const struct lyd_node *parent, const struct lysc_node *schema);
 LY_ERR cam_drop_false_defaults(struct lyd_node **tree);
 
 // Mark the nodes that come from another tree. Validation has not accepted them in
@@ -105,16 +110,24 @@ LY_ERR cam_drop_false_defaults(struct lyd_node **tree);
 static void cam_mark_tree(struct lyd_node *tree) {
     struct lyd_node *node;
     LYD_TREE_DFS_BEGIN(tree, node) {
-        cam_mark_new(node);
+        if (node->schema && (node->flags & LYD_DEFAULT) && !cam_stays(node, 0)) {
+            node->flags |= LYD_NEW;
+        } else {
+            cam_mark_new(node);
+        }
         LYD_TREE_DFS_END(tree, node);
     }
 }
 
 // Validation compares only new entries with the others. An entry with another key
-// is new data for both duplicate and when checks.
+// is new data for both duplicate and descendant when checks.
 static void cam_check_entry(struct lyd_node *node) {
-    if (lysc_is_key(node->schema)) node = lyd_parent(node);
-    if (node) cam_mark_new(node);
+    if (lysc_is_key(node->schema)) {
+        node = lyd_parent(node);
+        if (node) cam_mark_tree(node);
+    } else if (node) {
+        cam_mark_new(node);
+    }
 }
 
 static ly_bool cam_any_metadata(const struct lyd_node *tree) {
@@ -1880,8 +1893,18 @@ func (l *RawUserOrderedList) take(entry *RawDataTree) (*C.struct_lyd_node, error
 }
 
 // added completes an insert. A given entry replaces the defaults of its leaf-list
-// (RFC 7950 section 7.7.2).
+// (RFC 7950 section 7.7.2), while an unused implicit default entry is dropped.
 func (l *RawUserOrderedList) added(node *C.struct_lyd_node) {
+	if l.owner.tree != nil {
+		l.owner.tree = C.lyd_first_sibling(l.owner.tree)
+	}
+	if node.flags&C.LYD_DEFAULT != 0 && C.cam_stays(node, 0) == 0 && C.cam_any_metadata(node) == 0 &&
+		C.cam_default_unused(C.lyd_first_sibling(node), C.cam_lyd_parent(node), node.schema) != 0 {
+		l.owner.reanchorBeforeDetach(node)
+		C.lyd_free_tree(node)
+		l.owner.changed()
+		return
+	}
 	if node.flags&C.LYD_DEFAULT == 0 {
 		l.entry = node
 		l.owner.removeReplaced(node)
