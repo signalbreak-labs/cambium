@@ -358,9 +358,9 @@ for all others, and in XML all names of a module have the same prefix.
 
 A string in the key of a path has no such choice. If the key has a union with an identityref
 before the string, and the XML output declares a prefix for the path with which the string
-names an identity of that type, it is this identity when the output is read again. An example
-is `q:up`, if the module with the prefix `q` has such an identity `up`. The path then names
-another entry, or none.
+names an identity of that type, it can become this identity when the output is read again. An
+example is `q:up`, if the module with the prefix `q` has such an identity `up`. The path then
+names another entry, or none.
 
 Paths with the same predicates in another order, such as `[a='1'][b='2']` and
 `[b='2'][a='1']`, are different values, like in libyang.
