@@ -4227,3 +4227,335 @@ func TestOpaqueXMLInvalidTokensQuotedInJSON(t *testing.T) {
 		}
 	}
 }
+
+// Newly imported conditional defaults must be evaluated against the target's effective defaults
+// so transfers behave identically whether or not AddDefaults was called on the target first.
+func TestTransferImportedConditionalDefaultsMatchEffectiveTarget(t *testing.T) {
+	for _, neg := range []bool{false, true} {
+		cond := "../../on='yes'"
+		donorExtra := ""
+		if neg {
+			cond = "not(" + cond + ")"
+			donorExtra = `"on":"no",`
+		}
+		ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ container c {presence "yes";
+  leaf on {type string; default yes;}
+  list e {key k; ordered-by user;
+   leaf k {type string;}
+   leaf v {type string; default V; when "`+cond+`";}
+  }
+ }
+}`)
+		for _, how := range []string{"first", "last", "before", "after", "merge"} {
+			for _, pre := range []bool{false, true} {
+				dst, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{ParseOnly: true, Strict: true},
+					[]byte(`{"a:c":{"e":[{"k":"A"}]}}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if pre {
+					if err := dst.AddDefaults(b.ImplicitOpts{}); err != nil {
+						dst.Close()
+						t.Fatal(err)
+					}
+				}
+				donor, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{ParseOnly: true, Strict: true},
+					[]byte(`{"a:c":{`+donorExtra+`"e":[{"k":"B"}]}}`))
+				if err != nil {
+					dst.Close()
+					t.Fatal(err)
+				}
+				if err := donor.AddDefaults(b.ImplicitOpts{}); err != nil {
+					donor.Close()
+					dst.Close()
+					t.Fatal(err)
+				}
+				if how == "merge" {
+					if err := donor.RemovePath("/a:c/on"); err != nil {
+						donor.Close()
+						dst.Close()
+						t.Fatal(err)
+					}
+					err = dst.Merge(donor, b.MergeOpts{})
+				} else {
+					item, uerr := donor.UnlinkPath("/a:c/e[k='B']")
+					if uerr != nil {
+						donor.Close()
+						dst.Close()
+						t.Fatal(uerr)
+					}
+					list, lerr := dst.UserOrderedListAt("/a:c/e[k='A']")
+					if lerr != nil {
+						item.Close()
+						donor.Close()
+						dst.Close()
+						t.Fatal(lerr)
+					}
+					switch how {
+					case "first":
+						err = list.InsertFirst(item)
+					case "last":
+						err = list.InsertLast(item)
+					case "before":
+						err = list.InsertBefore(0, item)
+					case "after":
+						err = list.InsertAfter(0, item)
+					}
+					item.Close()
+				}
+				donor.Close()
+				if err != nil {
+					dst.Close()
+					t.Fatalf("neg=%v how=%s pre=%v transfer err=%v", neg, how, pre, err)
+				}
+				mid := allJSON(t, dst)
+				if !pre && strings.Contains(mid, `"k":"A","v":`) {
+					t.Errorf("neg=%v how=%s pre=false leaked default onto A: %s", neg, how, mid)
+				}
+				changed, se := dst.SetValue("/a:c/e[k='B']/v", "W")
+				if err := dst.AddDefaults(b.ImplicitOpts{}); err != nil {
+					dst.Close()
+					t.Fatal(err)
+				}
+				ve := dst.Validate(b.ValidateMode{})
+				end := allJSON(t, dst)
+				dst.Close()
+				if neg {
+					var detail *b.Error
+					if changed || !errors.As(se, &detail) || detail.RuleCode() != b.RuleCodeDataPath || ve != nil || strings.Contains(end, `"v":"W"`) {
+						t.Errorf("neg=true how=%s pre=%v: edit=%v,%v val=%v end=%s", how, pre, changed, se, ve, end)
+					}
+				} else if !changed || se != nil || ve != nil || !strings.Contains(end, `"v":"W"`) {
+					t.Errorf("neg=false how=%s pre=%v: edit=%v,%v val=%v end=%s", how, pre, changed, se, ve, end)
+				}
+			}
+		}
+	}
+}
+
+// Opposite-side opaque RPC children must be rejected on NewPath and Merge in both directions.
+func TestOpaqueOppositeSideCollisionRefused(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ rpc r {
+  input  { leaf-list x { type uint8; ordered-by user; } leaf i { type string; default I; } }
+  output { leaf x { type uint8; } leaf o { type string; default O; } }
+ }
+}`)
+	checkCode := func(err error, code b.RuleCode) bool {
+		var detail *b.Error
+		return errors.As(err, &detail) && detail.RuleCode() == code
+	}
+	newPair := func(t *testing.T) (*b.DataTree, *b.DataTree) {
+		t.Helper()
+		reply, err := ctx.ParseOp(b.FormatJSONIETF, b.OpTypeReply, []byte(`{"a:r":{}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(reply.Close)
+		req, err := ctx.ParseOp(b.FormatJSONIETF, b.OpTypeRPC, []byte(`{"a:r":{}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(req.Close)
+		bad, other := "bad", "other"
+		if _, err := reply.NewPath("/a:r/x", &bad, b.NewPathOpts{Output: true, Opaque: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := req.NewPath("/a:r/x", &other, b.NewPathOpts{Opaque: true}); err != nil {
+			t.Fatal(err)
+		}
+		return reply, req
+	}
+
+	const wantReply = `{"a:r":{"x":"bad"}}`
+	const wantReq = `{"a:r":{"x":["other"]}}`
+
+	t.Run("write input opaque into reply", func(t *testing.T) {
+		reply, _ := newPair(t)
+		other := "other"
+		_, err := reply.NewPath("/a:r/x", &other, b.NewPathOpts{Opaque: true})
+		if !checkCode(err, b.RuleCodeDataPath) || allJSON(t, reply) != wantReply {
+			t.Errorf("err=%v doc=%s, want %s and %s", err, allJSON(t, reply), b.RuleCodeDataPath, wantReply)
+		}
+	})
+	t.Run("write output opaque into request", func(t *testing.T) {
+		_, req := newPair(t)
+		bad := "bad"
+		_, err := req.NewPath("/a:r/x", &bad, b.NewPathOpts{Output: true, Opaque: true})
+		if !checkCode(err, b.RuleCodeDataPath) || allJSON(t, req) != wantReq {
+			t.Errorf("err=%v doc=%s, want %s and %s", err, allJSON(t, req), b.RuleCodeDataPath, wantReq)
+		}
+	})
+	t.Run("merge request into reply", func(t *testing.T) {
+		reply, req := newPair(t)
+		err := reply.Merge(req, b.MergeOpts{})
+		if !checkCode(err, b.RuleCodeValidate) || allJSON(t, reply) != wantReply || allJSON(t, req) != wantReq {
+			t.Errorf("err=%v reply=%s req=%s", err, allJSON(t, reply), allJSON(t, req))
+		}
+	})
+	t.Run("merge reply into request", func(t *testing.T) {
+		reply, req := newPair(t)
+		err := req.Merge(reply, b.MergeOpts{})
+		if !checkCode(err, b.RuleCodeValidate) || allJSON(t, reply) != wantReply || allJSON(t, req) != wantReq {
+			t.Errorf("err=%v reply=%s req=%s", err, allJSON(t, reply), allJSON(t, req))
+		}
+	})
+}
+
+// An input anydata node cannot match an opaque scalar leaf, so an opaque reply leaf selects output.
+func TestOpaqueReplyLeafVersusInputAnydataSide(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ rpc r {
+  input  { anydata x; leaf i { type string; default I; } }
+  output { leaf x { type uint8; } leaf o { type string; default O; } }
+ }
+}`)
+	checkCode := func(err error, code b.RuleCode) bool {
+		var detail *b.Error
+		return errors.As(err, &detail) && detail.RuleCode() == code
+	}
+	newReply := func(t *testing.T) *b.DataTree {
+		t.Helper()
+		tr, err := ctx.ParseOp(b.FormatJSONIETF, b.OpTypeReply, []byte(`{"a:r":{}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tr.Close)
+		bad := "bad"
+		if _, err := tr.NewPath("/a:r/x", &bad, b.NewPathOpts{Output: true, Opaque: true}); err != nil {
+			t.Fatal(err)
+		}
+		return tr
+	}
+	const base = `{"a:r":{"x":"bad"}}`
+	valA := "A"
+
+	t.Run("add defaults picks output", func(t *testing.T) {
+		tr := newReply(t)
+		if err := tr.AddDefaults(b.ImplicitOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		want := `{"a:r":{"o":"O","x":"bad"}}`
+		if got := allJSON(t, tr); got != want {
+			t.Errorf("got %s, want %s", got, want)
+		}
+	})
+	t.Run("new input leaf refused", func(t *testing.T) {
+		tr := newReply(t)
+		_, err := tr.NewPath("/a:r/i", &valA, b.NewPathOpts{})
+		if !checkCode(err, b.RuleCodeDataPath) || allJSON(t, tr) != base {
+			t.Errorf("err=%v doc=%s", err, allJSON(t, tr))
+		}
+	})
+	t.Run("slice input path refused", func(t *testing.T) {
+		tr := newReply(t)
+		sl, err := tr.Slice([]string{"/a:r/i"})
+		if sl != nil {
+			sl.Close()
+		}
+		if !checkCode(err, b.RuleCodeDataPath) {
+			t.Errorf("err=%v, want %s", err, b.RuleCodeDataPath)
+		}
+	})
+	t.Run("merge request refused", func(t *testing.T) {
+		tr := newReply(t)
+		req, err := ctx.ParseOp(b.FormatJSONIETF, b.OpTypeRPC, []byte(`{"a:r":{"i":"A"}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer req.Close()
+		err = tr.Merge(req, b.MergeOpts{})
+		if !checkCode(err, b.RuleCodeValidate) || allJSON(t, tr) != base {
+			t.Errorf("err=%v doc=%s", err, allJSON(t, tr))
+		}
+	})
+}
+
+// Valid anydata annotations serialize inside the anydata JSON object under "@" per RFC 7952 section 5.2.2.
+func TestAnydataAnnotationPlacedInsideObject(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ import ietf-yang-metadata {prefix md;}
+ md:annotation note {type string;}
+ container c {presence "yes"; anydata data;}
+ leaf extra {type string;}
+}`)
+	cases := []struct {
+		name   string
+		format b.Format
+		input  string
+		want   string
+	}{
+		{"empty json", b.FormatJSONIETF, `{"a:c":{"data":{"@":{"a:note":"M"}}}}`, `{"a:c":{"data":{"@":{"a:note":"M"}}}}`},
+		{"empty xml", b.FormatXML, `<c xmlns="urn:a" xmlns:a="urn:a"><data a:note="M"/></c>`, `{"a:c":{"data":{"@":{"a:note":"M"}}}}`},
+		{"non-empty json", b.FormatJSONIETF, `{"a:c":{"data":{"@":{"a:note":"M"},"a:extra":"V"}}}`, `{"a:c":{"data":{"@":{"a:note":"M"},"extra":"V"}}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr, err := ctx.Parse(tc.format, b.ParseMode{Strict: true}, []byte(tc.input))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tr.Close()
+			got := allJSON(t, tr)
+			sl, err := tr.Slice([]string{"/a:c/data"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sl.Close()
+			sliced := allJSON(t, sl)
+			if got != tc.want || sliced != tc.want {
+				t.Errorf("got=%s sliced=%s, want %s", got, sliced, tc.want)
+			}
+		})
+	}
+}
+
+// Inside an opaque list entry, JSON empty leaf-lists keep their outer array, XML empty/whitespace
+// anydata nodes serialize as objects with "@" metadata, and anyxml annotations stay sibling "@doc".
+func TestOpaqueListEntryEmptyLeafListAnydataAndAnyxmlJSON(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ import ietf-yang-metadata {prefix md;}
+ md:annotation note {type string;}
+ container c {presence "yes";
+  list row {key k;
+   leaf k {type uint8;}
+   leaf-list z {type empty; ordered-by user;}
+   anydata data;
+   anyxml doc;
+  }
+ }
+}`)
+	cases := []struct {
+		name   string
+		format b.Format
+		input  string
+		want   string
+	}{
+		{"json empty leaf-list", b.FormatJSONIETF, `{"a:c":{"row":[{"k":"bad","z":[[null]]}]}}`, `"z":[[null]]`},
+		{"xml empty anydata", b.FormatXML, `<c xmlns="urn:a" xmlns:a="urn:a"><row><k>bad</k><data a:note="M"/></row></c>`, `"data":{"@":{"a:note":"M"}}`},
+		{"xml whitespace anydata", b.FormatXML, `<c xmlns="urn:a" xmlns:a="urn:a"><row><k>bad</k><data a:note="M">  </data></row></c>`, `"data":{"@":{"a:note":"M"}}`},
+		{"json anyxml sibling meta", b.FormatJSONIETF, `{"a:c":{"row":[{"k":"bad","doc":{},"@doc":{"a:note":"M"}}]}}`, `"doc":{},"@doc":{"a:note":"M"}`},
+		{"xml anyxml sibling meta", b.FormatXML, `<c xmlns="urn:a" xmlns:a="urn:a"><row><k>bad</k><doc a:note="M"><x>foo</x></doc></row></c>`, `"doc":{"x":"foo"},"@doc":{"a:note":"M"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr, err := ctx.Parse(tc.format, b.ParseMode{ParseOnly: true, Opaque: true}, []byte(tc.input))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tr.Close()
+			got := allJSON(t, tr)
+			sl, err := tr.Slice([]string{"/"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sl.Close()
+			sliced := allJSON(t, sl)
+			want := `{"a:c":{"row":[{"k":"bad",` + tc.want + `}]}}`
+			if got != want || sliced != want {
+				t.Errorf("got=%s sliced=%s, want %s", got, sliced, want)
+			}
+		})
+	}
+}

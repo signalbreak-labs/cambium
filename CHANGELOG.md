@@ -454,17 +454,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   mutating the target (RFC 7951 section 6.10).
 - `Merge` keeps opaque nodes with the same name from different modules apart, as well as
   the opaque entries of a leaf-list. It replaced the value of the first one. Opaque entries
-  of a leaf-list or list stay grouped in one JSON array per module, opaque JSON scalars
-  round-trip verbatim, XML-parsed opaque children (including empty strings, whitespace-only
-  containers, and invalid numeric or boolean-like tokens) serialize as valid JSON with
-  per-entry and container `@` annotations formatted according to their declared
-  `md:annotation` type, and opaque children directly in a choice case count as data of that
-  case during `Validate`.
+  of a leaf-list or list stay grouped in one JSON array per module, JSON opaque leaf-lists
+  of `empty` (`[[null]]`) keep their outer array, opaque JSON scalars round-trip verbatim,
+  `anydata` annotations serialize inside `"@"` (RFC 7952 section 5.2.2) while `anyxml`
+  annotations serialize as sibling `"@name"` (section 5.2.3), XML-parsed opaque children
+  (including empty strings, whitespace-only containers and `anydata`, and invalid numeric
+  or boolean-like tokens) serialize as valid JSON with per-entry and object `"@"`
+  annotations formatted according to their declared `md:annotation` type, and opaque
+  children directly in a choice case count as data of that case during `Validate`.
 - `Merge` and `UserOrderedList` inserts do not add defaults of the source to a leaf-list
   with given entries, beside data of another case (including below an annotated source
-  container), or when their `when` condition (or that of an ancestor) is false in the
-  target while preserving pre-existing unrelated target defaults, and given entries replace
-  the defaults of a leaf-list at once (RFC 7950 sections 7.6.1, 7.7.2 and 7.9.3).
+  container), or when their `when` condition (or that of an ancestor) is false under the
+  target's effective defaults (whether or not `AddDefaults` was called on the target first)
+  while preserving pre-existing unrelated target defaults, and given entries replace the
+  defaults of a leaf-list at once (RFC 7950 sections 7.6.1, 7.7.2 and 7.9.3).
 - `Validate` returns an error if new data in two cases of a choice are in the tree, also if
   one of them is in a container or list entry that was there before (RFC 7950 section
   8.3.1). It removed this container with the new data and returned no error. After a failed
