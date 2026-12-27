@@ -329,10 +329,11 @@ is taken to exist. The same holds if the values of some unions depend on each ot
 circle, and no other node decides. What only depends on such a circle is decided after it.
 
 If a leafref that needs an instance refers to a leaf with a union, the value has the same
-member type as in that leaf, also if a string there looks like an identity. With
-`require-instance false`, it has the first one that accepts it. A leafref in a union accepts
-the value only if the tree has such a leaf with one of the types that the text can have.
-Like in libyang, it makes no difference whether the reference of that leaf is valid itself.
+member type as in that leaf. With `require-instance false`, it has the first one that accepts
+it. A leafref in a union accepts the value only if the tree has such a leaf with one of the
+types that the text can have. Like in libyang, it makes no difference whether the reference of
+that leaf is valid itself. Values are the same if their canonical text is. So if the text of
+the reference is an identity or path, it is one also if that leaf has a string with this text.
 
 A key in an instance-identifier means what it would mean in the entry that the path
 selects, or in a new entry if there is none. The output, comparisons, and duplicates use

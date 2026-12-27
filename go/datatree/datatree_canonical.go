@@ -267,7 +267,7 @@ func (r *valueReader) read(t *leafType, check bool) (v leafValue, valid bool, er
 	for i := 0; i < len(t.members); {
 		m := &t.members[i]
 		if m.leafRef != ref || m.target == 0 {
-			readings = r.withTextOnly(t, readings, first)
+			readings = withTextOnly(readings, first)
 			ref, first, refText = m.leafRef, len(readings), nil
 		}
 		v, valid, err := r.readAs(m, true)
@@ -301,7 +301,7 @@ func (r *valueReader) read(t *leafType, check bool) (v leafValue, valid bool, er
 		readings = append(readings, v)
 		i = m.next
 	}
-	readings = r.withTextOnly(t, readings, first)
+	readings = withTextOnly(readings, first)
 	if readings == nil && !last.hasOpenKeys() {
 		return last, false, nil
 	}
@@ -314,40 +314,19 @@ func (r *valueReader) read(t *leafType, check bool) (v leafValue, valid bool, er
 // withTextOnly returns the readings with some more for those of a leafref to a union, which
 // start at first: if the other leaf has the value with none of these member types, the first
 // one counts for which it has the same text, as in libyang.
-func (r *valueReader) withTextOnly(t *leafType, readings []leafValue, first int) []leafValue {
+func withTextOnly(readings []leafValue, first int) []leafValue {
 	of := readings[first:]
-	for _, v := range of {
-		if m := v.details().member; m.target != 0 && !m.targetNeeded {
-			others := r.sameTexts(t, v)
-			if len(of) == 1 && others == nil {
+	for _, r := range of {
+		if m := r.details().member; m.target != 0 && !m.targetNeeded {
+			if len(of) == 1 {
 				readings = readings[:first]
 			}
-			about := *v.details()
+			about := *r.details()
 			about.textOnly = true
-			readings = append(append(readings, others...), leafValue{token: v.token, about: &about})
+			readings = append(readings, leafValue{token: r.token, about: &about})
 		}
 	}
 	return readings
-}
-
-// sameTexts returns the values with the text of an identity or path that the other leaf can
-// have with another type of its union, such as a string.
-func (r *valueReader) sameTexts(t *leafType, v leafValue) []leafValue {
-	if !v.isIdentity() && v.details().path == nil {
-		return nil
-	}
-	var same []leafValue
-	text := valueReader{module: r.module, names: r.names, text: v.text()}
-	for i := range t.members {
-		m := &t.members[i]
-		if base := m.Base(); m.leafRef != v.details().member.leafRef || base == cambium.BaseTypeIdentityRef || base == cambium.BaseTypeInstanceIdentifier {
-			continue
-		}
-		if other, valid, err := text.readAs(m, true); valid && err == nil && other.text() == v.text() {
-			same = append(same, r.keep(other))
-		}
-	}
-	return same
 }
 
 // firstReading returns the first reading of a value that the tree decides, with all of

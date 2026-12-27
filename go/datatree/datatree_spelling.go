@@ -356,10 +356,21 @@ func (v leafValue) jsonForm(m cambium.Module, other uint) json.RawMessage {
 		}
 		return jsonStringToken(identityText(id, m))
 	}
-	keys := 0
-	text, ok := v.jsonText(func(leafValue) bool {
-		keys++
-		return other>>(min(keys, maxKeyForms)-1)&1 != 0
+	first := 0 // the keys that need a certain form come first, as most paths have no others that do
+	v.jsonText(func(key leafValue) bool {
+		if isWritten(key) {
+			first++
+		}
+		return false
+	})
+	written, usual := 0, first
+	text, ok := v.jsonText(func(key leafValue) bool {
+		next := &usual
+		if isWritten(key) {
+			next = &written
+		}
+		*next++
+		return other>>(min(*next, maxKeyForms)-1)&1 != 0
 	})
 	if !ok {
 		text = v.text()
