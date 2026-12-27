@@ -381,10 +381,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     path, so it replaced a value without a conflict in an entry that has the same
     path as another one and in the reply of an RPC, and it reported a conflict
     for state data without keys in another order.
+  - `Path` returns the canonical path. After `Get` or `TryGet`, it returned the
+    argument, such as `/m:item[k='+01']` for `/m:item[k='1']`.
+  - `Value` of a union returns the type of the member that accepted the value,
+    such as `ValueUint8` for the number `1` and `ValueStr` for the string `"1"`.
+    It returned `ValueStr` for all of them. `ValueStr()` still returns the text.
   - Handles are stale after a change that fails when it may have started, such as
     `AddDefaults`, `DiffApply` or `NewPath` with an invalid value. They stay valid
     after a conflict in `Merge` and if the node of `NewPath` exists. Handles to a
     tree are also stale after it was inserted into a list.
+- `SetValue` on the first entry of a sorted list or leaf-list at the top level
+  could move this entry behind the others. `Serialize` then left out the others,
+  and later changes could lose them or put nodes in the wrong place.
+- `UserOrderedList` works for a list at the top level and directly in `anydata`.
+  All its functions failed there, and the inserts lost the entry. An entry that
+  got defaults from `AddDefaults` can be inserted. `InsertLast` moved the
+  defaults of the top level beside it into the list's parent.
+- `Get`, `TryGet`, `Exists`, `SetValue`, `RemovePath`, `UnlinkPath`,
+  `UserOrderedListAt` and `Slice` find the nodes in the output of an RPC or
+  action. They looked only for nodes of the input.
+- `gnmi.JSONIETFAtomicUpdate` tells apart nodes with the same name from two
+  modules. For `/m:c/n:tag` it returned the value of `/m:c/m:tag`.
 - Native schema and diff handles now report user ordering only for lists
   and leaf-lists. An explicit `mandatory false` on a leaf, choice,
   `anydata` or `anyxml` could previously be mistaken for `ordered-by user`.

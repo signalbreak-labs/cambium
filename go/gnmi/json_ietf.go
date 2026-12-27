@@ -59,16 +59,20 @@ func jsonIETFValueAt(tree *backend.DataTree, path string, flags backend.Serializ
 	}
 
 	raw := json.RawMessage(doc)
-	for i, seg := range segments {
+	module := "" // of the parent
+	for _, seg := range segments {
 		obj := map[string]json.RawMessage{}
 		if err := json.Unmarshal(raw, &obj); err != nil {
 			return nil, dataPathError(fmt.Sprintf("path %q descends through non-object segment %q", path, seg.name))
 		}
-		next, ok := lookupJSONIETFKey(obj, seg, i == 0)
+		key, ok := findJSONIETFKey(obj, seg, module)
 		if !ok {
 			return nil, dataPathError(fmt.Sprintf("path not found: %s", path))
 		}
-		raw = next
+		if keyModule, _, ok := strings.Cut(key, ":"); ok {
+			module = keyModule
+		}
+		raw = obj[key]
 	}
 	out := make(json.RawMessage, len(raw))
 	copy(out, raw)
@@ -154,39 +158,34 @@ func splitPath(path string) ([]string, error) {
 	return parts, nil
 }
 
-func lookupJSONIETFKey(obj map[string]json.RawMessage, seg pathSegment, root bool) (json.RawMessage, bool) {
-	keys := []string{seg.name}
+// findJSONIETFKey returns the member name of the node of seg in obj. RFC 7951
+// section 4 puts the module into the name only at the top level (parent is
+// empty) and if it is not the module of the parent node. A node without a schema
+// can lack it at the top level too.
+func findJSONIETFKey(obj map[string]json.RawMessage, seg pathSegment, parent string) (string, bool) {
+	if seg.module == parent || seg.module == "" {
+		if _, ok := obj[seg.name]; ok {
+			return seg.name, true
+		}
+	}
 	if seg.module != "" {
-		moduleKey := seg.module + ":" + seg.name
-		if root {
-			keys = []string{moduleKey, seg.name}
-		} else {
-			keys = []string{seg.name, moduleKey}
-		}
+		key := seg.module + ":" + seg.name
+		_, ok := obj[key]
+		return key, ok
 	}
-	for _, key := range keys {
-		if raw, ok := obj[key]; ok {
-			return raw, true
-		}
+	if parent != "" {
+		return "", false
 	}
-	if root && seg.module == "" {
-		var match json.RawMessage
-		found := false
-		for key, raw := range obj {
-			_, local, ok := strings.Cut(key, ":")
-			if ok && local == seg.name {
-				if found {
-					return nil, false
-				}
-				match = raw
-				found = true
+	match := ""
+	for key := range obj {
+		if _, local, ok := strings.Cut(key, ":"); ok && local == seg.name {
+			if match != "" {
+				return "", false
 			}
-		}
-		if found {
-			return match, true
+			match = key
 		}
 	}
-	return nil, false
+	return match, match != ""
 }
 
 func dataPathError(msg string) error {

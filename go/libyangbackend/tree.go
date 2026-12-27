@@ -323,15 +323,11 @@ func (n NodeRef) Value() (Value, bool, error) {
 	if err != nil || !ok {
 		return Value{}, false, err
 	}
-	schema, err := n.Schema()
+	base, fractionDigits, err := n.raw.ValueType()
 	if err != nil {
-		return Value{}, false, err
+		return Value{}, false, wrap("value", err)
 	}
-	info, ok := schema.LeafType()
-	if !ok {
-		return Value{}, false, wrap("value", fmt.Errorf("node has no leaf type"))
-	}
-	v, err := parseValue(s, info)
+	v, err := parseValue(s, baseTypeFromRaw(base), fractionDigits)
 	if err != nil {
 		return Value{}, false, wrap("value", err)
 	}
@@ -519,8 +515,7 @@ func (t *DataTree) RootNodes() (DataSiblings, error) {
 }
 
 // UserOrderedView is a read-only positional view of an ordered-by user list or
-// leaf-list. Its positions are those that UserOrderedList takes. That handle
-// finds no entries of a list at the top level or directly in anydata.
+// leaf-list. Its positions are those that UserOrderedList takes.
 type UserOrderedView struct {
 	entry NodeRef // any entry of the list
 }
@@ -626,19 +621,7 @@ func (v UserOrderedView) FindByKey(keys [][2]string) (index int, ok bool, err er
 	return 0, false, nil
 }
 
-func parseValue(s string, info TypeInfo) (Value, error) {
-	base := info.Base()
-	if base == BaseTypeLeafRef {
-		if r, ok := info.Resolved().(ResolvedLeafRef); ok {
-			if realType, ok := r.Realtype(); ok {
-				return parseValue(s, *realType)
-			}
-		}
-		return Value{kind: ValueStr, str: s}, nil
-	}
-	if base == BaseTypeUnion || base == BaseTypeUnknown {
-		return Value{kind: ValueStr, str: s}, nil
-	}
+func parseValue(s string, base BaseType, fractionDigits uint8) (Value, error) {
 	switch base {
 	case BaseTypeInt8:
 		v, err := strconv.ParseInt(s, 10, 8)
@@ -689,11 +672,7 @@ func parseValue(s string, info TypeInfo) (Value, error) {
 		}
 		return Value{kind: ValueUint64, u64: v}, nil
 	case BaseTypeDecimal64:
-		fd := uint8(1)
-		if r, ok := info.Resolved().(ResolvedDecimal64); ok {
-			fd = r.FractionDigits().Value()
-		}
-		dec, err := parseDecimal64(s, fd)
+		dec, err := parseDecimal64(s, fractionDigits)
 		if err != nil {
 			return Value{}, err
 		}

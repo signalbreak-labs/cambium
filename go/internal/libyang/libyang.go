@@ -62,6 +62,33 @@ static const char *cam_lyd_get_meta_value(const struct lyd_meta *meta) {
 	return lyd_get_meta_value(meta);
 }
 
+// The type of a value of a union is that of the member which accepted it.
+static const struct lysc_type *cam_value_type(const struct lyd_node *node) {
+	const struct lyd_value *value = &((const struct lyd_node_term *)node)->value;
+	while (value->realtype->basetype == LY_TYPE_UNION) {
+		value = &value->subvalue->value;
+	}
+	return value->realtype;
+}
+
+// Paths do not tell the input of an operation from its output. The nodes of a
+// reply are only found as output.
+static LY_ERR cam_find_path(const struct lyd_node *tree, const char *path, struct lyd_node **match) {
+	LY_ERR rc = lyd_find_path(tree, path, 0, match);
+	if (!rc || (rc == LY_ENOTFOUND) || ((rc == LY_EINCOMPLETE) && !((*match)->schema->nodetype & (LYS_RPC | LYS_ACTION)))) {
+		return rc;
+	}
+	struct lyd_node *output = NULL;
+	LY_ERR output_rc = lyd_find_path(tree, path, 1, &output);
+	if (output_rc && (output_rc != LY_ENOTFOUND) && (output_rc != LY_EINCOMPLETE)) {
+		return rc;
+	}
+	// a later failure must not report that the input has no such node
+	ly_err_clean((struct ly_ctx *)LYD_CTX(tree), NULL);
+	*match = output;
+	return output_rc;
+}
+
 // Canonical metadata name constants. Returned by stable C helpers so the
 // NUL-terminated strings have process lifetime and are safe to pass into
 // libyang metadata lookups.
@@ -578,7 +605,8 @@ func (t *RawDataTree) SetValue(path, value string) (bool, error) {
 	switch rc {
 	case C.LY_SUCCESS, C.LY_EEXIST:
 		// LY_EEXIST means same value but default flag cleared: a real state change.
-		t.incrementGen()
+		// An entry with a new key or value can move, also the first one of the tree.
+		t.changed()
 		return true, nil
 	case C.LY_ENOT:
 		// Identical value: deliberate no-op; do NOT bump the generation.
@@ -984,7 +1012,7 @@ func (t *RawDataTree) rawNode(node *C.struct_lyd_node, path string) RawNode {
 	return RawNode{tree: t, node: node, path: path, gen: t.gen}
 }
 
-// Path returns the path with which the node was found or which it prints.
+// Path returns the canonical path of the node.
 func (n RawNode) Path() string { return n.path }
 
 // Fresh reports whether the tree has not changed since the handle was made.
@@ -1068,6 +1096,26 @@ func (n RawNode) ValueStr() (value string, ok bool, err error) {
 	return value, ok, nil
 }
 
+// ValueType returns the base type of the value of a leaf or leaf-list node, and
+// the fraction digits of a decimal64. In a union, this is the member type that
+// accepted the value.
+func (n RawNode) ValueType() (base RawBaseType, fractionDigits uint8, err error) {
+	defer pinToOSThread()()
+	defer runtime.KeepAlive(n.tree)
+	err = n.checkData()
+	if err != nil {
+		return RawBaseTypeUnknown, 0, err
+	}
+	if !nodeIsTerm(n.node) {
+		return RawBaseTypeUnknown, 0, errors.New("node has no value")
+	}
+	typ := C.cam_value_type(n.node)
+	if typ.basetype == C.LY_TYPE_DEC64 {
+		fractionDigits = uint8((*C.struct_lysc_type_dec)(unsafe.Pointer(typ)).fraction_digits)
+	}
+	return baseTypeFromRaw(uint32(typ.basetype)), fractionDigits, nil
+}
+
 // IsKey reports whether the node is a key of its list.
 func (n RawNode) IsKey() (bool, error) {
 	defer pinToOSThread()()
@@ -1109,6 +1157,9 @@ func (t *RawDataTree) FindNode(path string) (RawNode, bool, error) {
 	if err != nil || !ok {
 		return RawNode{}, false, err
 	}
+	if canonical := lydPathStd(node); canonical != "" {
+		path = canonical
+	}
 	return t.rawNode(node, path), true, nil
 }
 
@@ -1126,7 +1177,7 @@ func (t *RawDataTree) findNode(path string) (*C.struct_lyd_node, bool, error) {
 	cpath := C.CString(path)
 	defer C.free(unsafe.Pointer(cpath))
 	var node *C.struct_lyd_node
-	rc := C.lyd_find_path(t.tree, cpath, C.ly_bool(0), &node) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+	rc := C.cam_find_path(t.tree, cpath, &node) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
 	if rc == C.LY_ENOTFOUND || rc == C.LY_EINCOMPLETE {
 		return nil, false, nil
 	}
@@ -1316,16 +1367,14 @@ func (t *RawDataTree) UserOrderedListAt(path string) (*RawUserOrderedList, error
 	if ctxErr != nil {
 		return nil, ctxErr
 	}
-	cpath := C.CString(path)
-	defer C.free(unsafe.Pointer(cpath))
-	var node *C.struct_lyd_node
-	rc := C.lyd_find_path(t.tree, cpath, C.ly_bool(0), &node) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
-	if rc != C.LY_SUCCESS || node == nil {
+	node, ok, err := t.findNode(path)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
 		return nil, fmt.Errorf("path not found: %q", path)
 	}
-	// Capture the resolved node's schema so index-based operations address
-	// only this list's entries, not every sibling under the parent container.
-	return &RawUserOrderedList{owner: t, parent: C.cam_lyd_parent(node), schema: node.schema}, nil
+	return &RawUserOrderedList{owner: t, entry: node}, nil
 }
 
 // Close frees the tree immediately and cancels the finalizer.
@@ -1662,22 +1711,42 @@ func nodeValueStrDirect(node *C.struct_lyd_node) (string, bool) {
 // It maps 1:1 to libyang's caller-authoritative insert functions. There is no
 // order-agnostic mutator. It keeps its owning RawDataTree alive.
 type RawUserOrderedList struct {
-	owner  *RawDataTree
-	parent *C.struct_lyd_node
-	schema *C.struct_lysc_node
+	owner *RawDataTree
+	// Any entry of the list. A handle is only valid until another change of the
+	// tree, and inserts and moves free no nodes. The siblings are found from
+	// here, because a list at the top level has no parent.
+	entry *C.struct_lyd_node
 }
 
-// checkEntry refuses an entry that is not of this list, before it is taken, so
-// it stays usable. Schema nodes belong to one context, so an entry from another
-// context is refused too.
-func (l *RawUserOrderedList) checkEntry(entry *RawDataTree) error {
-	if err := entry.requireContext(); err != nil {
-		return err
+// take takes the entry out of its tree. It refuses an entry that is not of this
+// list before that, so the entry stays usable. Schema nodes belong to one
+// context, so an entry from another context is refused too. AddDefaults on the
+// entry adds implicit nodes at the top level beside it. They are freed.
+func (l *RawUserOrderedList) take(entry *RawDataTree) (*C.struct_lyd_node, error) {
+	err := entry.requireContext()
+	if err != nil {
+		return nil, err
 	}
-	if entry.tree == nil || entry.tree.schema != l.schema {
-		return errors.New("entry is not of this list")
+	var node, rest *C.struct_lyd_node
+	for cur := C.lyd_first_sibling(entry.tree); cur != nil; cur = cur.next {
+		switch {
+		case node == nil && cur.schema == l.entry.schema:
+			node = cur
+		case cur.schema != nil && cur.flags&C.LYD_DEFAULT != 0:
+			rest = cur
+		default:
+			return nil, errors.New("entry is not one entry of this list")
+		}
 	}
-	return nil
+	if node == nil {
+		return nil, errors.New("entry is not one entry of this list")
+	}
+	entry.intoRaw()
+	if rest != nil {
+		C.lyd_unlink_tree(node)
+		C.lyd_free_siblings(rest)
+	}
+	return node, nil
 }
 
 // InsertFirst inserts entry as the first sibling.
@@ -1686,26 +1755,22 @@ func (l *RawUserOrderedList) InsertFirst(entry *RawDataTree) error {
 	defer runtime.KeepAlive(l.owner)
 	// Insert before the first entry OF THIS LIST, not the parent's first child
 	// (which may be a foreign sibling).
-	first := l.nth(0)
-	if first == nil {
-		return l.InsertLast(entry)
-	}
-	return insertBeforeNode(l, first, entry)
+	return insertBeforeNode(l, l.nth(0), entry)
 }
 
-// InsertLast inserts entry as the last child of the parent.
+// InsertLast inserts entry as the last entry of the list.
 func (l *RawUserOrderedList) InsertLast(entry *RawDataTree) error {
 	defer pinToOSThread()()
 	defer runtime.KeepAlive(l.owner)
-	if err := l.checkEntry(entry); err != nil {
+	node, err := l.take(entry)
+	if err != nil {
 		return err
 	}
-	node := entry.intoRaw()
-	if rc := C.lyd_insert_child(l.parent, node); rc != C.LY_SUCCESS {
+	if rc := C.lyd_insert_sibling(l.entry, node, nil); rc != C.LY_SUCCESS {
 		C.lyd_free_tree(node)
-		return fmt.Errorf("lyd_insert_child failed: rc=%d", int(rc))
+		return fmt.Errorf("lyd_insert_sibling failed: rc=%d", int(rc))
 	}
-	l.owner.incrementGen()
+	l.owner.changed()
 	return nil
 }
 
@@ -1728,15 +1793,15 @@ func (l *RawUserOrderedList) InsertAfter(index int, entry *RawDataTree) error {
 	if sib == nil {
 		return fmt.Errorf("insert_after index %d out of range", index)
 	}
-	if err := l.checkEntry(entry); err != nil {
+	node, err := l.take(entry)
+	if err != nil {
 		return err
 	}
-	node := entry.intoRaw()
 	if rc := C.lyd_insert_after(sib, node); rc != C.LY_SUCCESS {
 		C.lyd_free_tree(node)
 		return fmt.Errorf("lyd_insert_after failed: rc=%d", int(rc))
 	}
-	l.owner.incrementGen()
+	l.owner.changed()
 	return nil
 }
 
@@ -1751,7 +1816,7 @@ func (l *RawUserOrderedList) MoveBefore(what, point int) error {
 	if rc := C.lyd_insert_before(p, w); rc != C.LY_SUCCESS {
 		return fmt.Errorf("lyd_insert_before (move) failed: rc=%d", int(rc))
 	}
-	l.owner.incrementGen()
+	l.owner.changed()
 	return nil
 }
 
@@ -1766,7 +1831,7 @@ func (l *RawUserOrderedList) MoveAfter(what, point int) error {
 	if rc := C.lyd_insert_after(p, w); rc != C.LY_SUCCESS {
 		return fmt.Errorf("lyd_insert_after (move) failed: rc=%d", int(rc))
 	}
-	l.owner.incrementGen()
+	l.owner.changed()
 	return nil
 }
 
@@ -1779,8 +1844,8 @@ func (l *RawUserOrderedList) nth(n int) *C.struct_lyd_node {
 	// walks across foreign siblings and inserts/moves relative to the wrong node,
 	// silently corrupting the structural order this project exists to protect.
 	i := 0
-	for child := C.lyd_child(l.parent); child != nil; child = child.next {
-		if child.schema != l.schema {
+	for child := C.lyd_first_sibling(l.entry); child != nil; child = child.next {
+		if child.schema != l.entry.schema {
 			continue
 		}
 		if i == n {
@@ -1793,14 +1858,14 @@ func (l *RawUserOrderedList) nth(n int) *C.struct_lyd_node {
 
 func insertBeforeNode(l *RawUserOrderedList, sibling *C.struct_lyd_node, entry *RawDataTree) error {
 	defer runtime.KeepAlive(l.owner)
-	if err := l.checkEntry(entry); err != nil {
+	node, err := l.take(entry)
+	if err != nil {
 		return err
 	}
-	node := entry.intoRaw()
 	if rc := C.lyd_insert_before(sibling, node); rc != C.LY_SUCCESS {
 		C.lyd_free_tree(node)
 		return fmt.Errorf("lyd_insert_before failed: rc=%d", int(rc))
 	}
-	l.owner.incrementGen()
+	l.owner.changed()
 	return nil
 }

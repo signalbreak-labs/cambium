@@ -407,7 +407,7 @@ node, err := tree.Get("/cambium-data-read-demo:top/rw-flag")
 if err != nil {
     return err
 }
-v, ok, err := node.Value()       // typed value; (Value{}, false, nil) for non-term nodes
+v, ok, err := node.Value()       // typed value, in a union that of the matching member; (Value{}, false, nil) for non-term nodes
 if err == nil && ok {
     if b, ok := v.Bool(); ok {
         _ = b
@@ -530,9 +530,6 @@ if err := list.MoveBefore(2, 0); err != nil {
     return err
 }
 ```
-
-The handle needs a parent node. For a list at the top level or directly in
-`anydata`, moves fail with `CAMBIUM_E0005`, because it finds no entries.
 
 For a read-only view, `NodeRef.AsUserOrdered` returns a `UserOrderedView`
 (positional `Len`/`Get`/`Iter`/`FindByKey`) for user-ordered targets, and

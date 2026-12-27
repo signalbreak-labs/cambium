@@ -87,10 +87,11 @@ struct cam_slice_steps {
 };
 
 static LY_ERR cam_slice_find(const struct ly_ctx *ctx, const struct lyd_node *anchor,
-        const char *path, struct cam_slice_steps steps, struct lyd_node **match, const char **problem) {
+        const char *path, struct cam_slice_steps steps, ly_bool output, struct lyd_node **match,
+        const char **problem) {
     // Validate against schema even when there are no data. lys_find_path checks
     // key types and arity, but also accepts lists with NO predicates.
-    const struct lysc_node *schema = lys_find_path(ctx, NULL, path, 0);
+    const struct lysc_node *schema = lys_find_path(ctx, NULL, path, output);
     if (!schema) return LY_EVALID;
     if (lysc_is_dup_inst_list(schema)) {
         *problem = "a keyless list or state leaf-list has no unique key or value predicate";
@@ -112,7 +113,7 @@ static LY_ERR cam_slice_find(const struct ly_ctx *ctx, const struct lyd_node *an
         return LY_EVALID;
     }
     if (!anchor) return LY_SUCCESS;
-    LY_ERR rc = lyd_find_path(anchor, path, 0, match);
+    LY_ERR rc = lyd_find_path(anchor, path, output, match);
     if (rc == LY_ENOTFOUND || rc == LY_EINCOMPLETE) {
         *match = NULL;  // partial ancestors do not belong to the result
         return LY_SUCCESS;
@@ -134,7 +135,16 @@ static LY_ERR cam_slice(const struct ly_ctx *ctx, const struct lyd_node *tree,
     for (*index = 0; *index < count; ++*index, path += strlen(path) + 1) {
         if (!strcmp(path, "/")) continue;
         struct lyd_node *match = NULL;
-        rc = cam_slice_find(ctx, anchor, path, steps[*index], &match, problem);
+        rc = cam_slice_find(ctx, anchor, path, steps[*index], 0, &match, problem);
+        if (!match) {
+            // The path does not tell the input of an operation from its output.
+            const char *output_problem = NULL;
+            if (!cam_slice_find(ctx, anchor, path, steps[*index], 1, &match, &output_problem) && rc) {
+                ly_err_clean((struct ly_ctx *)ctx, NULL);
+                *problem = NULL;
+                rc = LY_SUCCESS;
+            }
+        }
         if (rc) break;
         if (!all && match) {
             rc = cam_slice_mark_path(marks, match);
