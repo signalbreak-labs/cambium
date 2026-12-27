@@ -4,8 +4,9 @@
 package datatree
 
 import (
-	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/signalbreak-labs/cambium/go/cambium"
@@ -15,318 +16,333 @@ import (
 // leafref with require-instance true, its value must equal some value of the
 // leaf(s) the leafref path points at, within the same data tree.
 //
-// Validate uses the original name-step resolver. ValidateWithOptions can
-// additionally evaluate list-key predicates against the referring instance.
-func (v *validator) checkLeafRefInstance(sn cambium.SchemaNodeRef, lr cambium.ResolvedLeafRef, expr string, value json.RawMessage, ancestors [][]*node, path string, referring *xnode) error {
-	// RFC 7950 section 6.4.1: prefixes resolve through the imports of the
-	// module that wrote the path, while an unprefixed name belongs to the
-	// module of the current node (where a grouping is used or a typedef
-	// referenced).
-	current := sn.Module()
-	sourceModule := lr.SourceModule()
-	if sourceModule.Name() == "" {
-		sourceModule = current
-	}
-	ti, _ := sn.LeafType() // leafValues has established this is a typed leaf or leaf-list.
-	want, err := valueKey(ti, value, current.Name())
-	if err != nil {
-		return fmt.Errorf("%s: leafref: %w", path, err)
-	}
-	var found bool
-	if referring != nil {
-		found, err = v.predicatedLeafRefExists(referring, lr, expr, want)
-		if err != nil {
-			return fmt.Errorf("%s: cannot evaluate leafref path %q: %w", path, expr, err)
-		}
-	} else {
-		var supported bool
-		found, supported, err = leafRefTargetExists(expr, ancestors, sourceModule, current, want)
-		if err == nil && !supported {
-			return nil
-		}
-	}
-	if err != nil {
-		return fmt.Errorf("%s: leafref: %w", path, err)
-	}
-	if !found {
-		v.report("%s: leafref value %s has no matching instance at path %q", path, value, expr)
-	}
-	return nil
+// For a leaf with a leafref type, only ValidateWithOptions evaluates a path with
+// list-key predicates. The value of a union needs the result to find its member (see
+// Tree.settle), so there Parse, ApplyDefaults, and Validate evaluate such a path too.
+
+// leafRef is a leafref that needs an instance. All instances of its effective schema
+// node share it. The data context and current() still belong to the individual
+// referring instance.
+type leafRef struct {
+	text   string // of the path
+	path   leafRefPath
+	keys   []leafRefKey // the predicates in the path
+	places []leafPlace  // of the keys, and of the leaf that the path leads to
+	err    error        // why the path cannot be evaluated
 }
 
-// A path can be reused by every instance of its effective schema node. The
-// data context and current() still belong to the individual referring instance.
-type predicatedLeafRefPath struct {
-	location   *xLocation
-	target     cambium.SchemaNodeRef
-	namespaces map[string]string
+// leafRefPath leads from a leaf to other ones. It does not have the predicates.
+type leafRefPath struct {
+	up    int // levels from the leaf to the start of the steps, or -1 for the root
+	steps []nodeKey
 }
 
-func compilePredicatedLeafRef(sn cambium.SchemaNodeRef, lr cambium.ResolvedLeafRef, expr string) (*predicatedLeafRefPath, error) {
-	resolution, err := cambium.ResolveLeafrefChain(sn)
-	if err != nil {
-		return nil, err
-	}
-	ast, err := parseXPath(expr)
-	if err != nil {
-		return nil, err
-	}
-	loc, ok := ast.(*xLocation)
-	if !ok {
-		return nil, fmt.Errorf("expected a location path")
-	}
-	// Bind and check the complete path even if data at an early step is absent.
-	// Otherwise evaluation could mistake an unsupported predicate for a missing target.
-	namespaces := make(map[string]string)
-	if loc.start != nil {
-		return nil, fmt.Errorf("unsupported path start %s", loc.start)
-	}
-	if err := bindLeafRefSteps(lr, loc.steps, namespaces, true); err != nil {
-		return nil, err
-	}
-	return &predicatedLeafRefPath{location: loc, target: resolution.Trace[0].Target, namespaces: namespaces}, nil
+// leafRefKey is a predicate of a step: the key has the value of a leaf that the path
+// value selects.
+type leafRefKey struct {
+	step  int
+	name  nodeKey
+	value leafRefPath
 }
 
-// predicatedLeafRefExists compares values only after selecting the target instances.
-func (v *validator) predicatedLeafRefExists(referring *xnode, lr cambium.ResolvedLeafRef, expr, want string) (bool, error) {
-	p := v.leafRefPaths[referring.schema]
-	if p == nil {
-		var err error
-		p, err = compilePredicatedLeafRef(referring.schema, lr, expr)
-		if err != nil {
-			return false, err
-		}
-		if v.leafRefPaths == nil {
-			v.leafRefPaths = make(map[cambium.SchemaNodeRef]*predicatedLeafRefPath)
-		}
-		v.leafRefPaths[referring.schema] = p
+var errLeafRefPath = errors.New("unsupported leafref path")
+
+// newLeafRef returns the leafref of a leaf in module m, or nil if it needs no
+// instance.
+//
+// RFC 7950 section 6.4.1: prefixes resolve through the imports of the module or submodule
+// that wrote the path, while an unprefixed name belongs to the module of the current node
+// (where a grouping is used or a typedef referenced).
+func newLeafRef(lr cambium.ResolvedLeafRef, m cambium.Module) *leafRef {
+	text, ok := lr.Path()
+	if !ok || !lr.RequireInstance() {
+		return nil
 	}
-	ev := evaluator{root: v.root, current: referring, unprefixedNS: referring.ns, prefixNS: p.namespaces, leafRefKeys: true}
-	nodes, err := ev.evalPath(p.location, ectx{node: referring, pos: 1, size: 1})
-	if err != nil {
-		return false, err
+	ref := &leafRef{text: text}
+	if ref.hasPredicates() {
+		ref.path, ref.keys, ref.err = compileLeafRef(lr, text, m)
+	} else if ref.path = splitLeafRef(lr, text, m); ref.path.steps == nil {
+		ref.err = errLeafRefPath
 	}
-	for _, n := range nodes {
-		if !n.leaf || n.schema != p.target {
-			return false, fmt.Errorf("unexpected schema target %s", n.schema.Path())
-		}
-		key, err := leafValueKey(n.schema, n.raw)
-		if err != nil {
-			return false, err
-		}
-		if key == want {
-			return true, nil
-		}
+	for _, k := range ref.keys {
+		ref.places = append(ref.places, leafPlace{up: len(ref.path.steps) - 1 - k.step, name: k.name})
 	}
-	return false, nil
+	ref.places = append(ref.places, leafPlace{})
+	return ref
 }
 
-// bindLeafRefSteps accepts parent steps followed by named child steps. Only
-// the main target path may contain key predicates (RFC 7950 section 9.9.2).
-func bindLeafRefSteps(lr cambium.ResolvedLeafRef, steps []*xStep, namespaces map[string]string, allowPredicates bool) error {
-	for i, step := range steps {
-		if step.axis == "parent" && (i == 0 || steps[i-1].axis == "parent") {
-			continue
-		}
-		if step.axis != "child" || step.test == "*" || step.test == "node()" {
-			return fmt.Errorf("unsupported leafref step %s", step)
-		}
-		if prefix, _, qualified := strings.Cut(step.test, ":"); qualified {
-			mod, ok := lr.ResolvePathPrefix(prefix)
-			if !ok {
-				return fmt.Errorf("unknown leafref prefix %q", prefix)
-			}
-			namespaces[prefix] = mod.Namespace()
-		}
-		for _, pred := range step.preds {
-			eq, ok := pred.(*xBinary)
-			if !allowPredicates || !ok || eq.op != "=" {
-				return fmt.Errorf("unsupported leafref predicate %s", pred)
-			}
-			key, leftOK := eq.lhs.(*xLocation)
-			rhs, rightOK := eq.rhs.(*xLocation)
-			if !leftOK || key.abs || key.start != nil || len(key.steps) != 1 || key.steps[0].axis != "child" ||
-				!rightOK || len(rhs.steps) < 2 || rhs.steps[0].axis != "parent" || rhs.steps[len(rhs.steps)-1].axis != "child" {
-				return fmt.Errorf("unsupported leafref predicate %s", pred)
-			}
-			fn, ok := rhs.start.(*xCall)
-			if !ok || fn.name != "current" || len(fn.args) != 0 {
-				return fmt.Errorf("expected current() in leafref predicate %s", pred)
-			}
-			if err := bindLeafRefSteps(lr, key.steps, namespaces, false); err != nil {
-				return err
-			}
-			if err := bindLeafRefSteps(lr, rhs.steps, namespaces, false); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
+func (r *leafRef) hasPredicates() bool { return strings.Contains(r.text, "[") }
 
-// leafRefKeysEqual compares XPath string-values, qualifying identityrefs in
-// their respective modules before comparison.
-func leafRefKeysEqual(left, right []*xnode) (bool, error) {
-	for _, a := range left {
-		lhs, err := leafValueKey(a.schema, a.raw)
-		if err != nil {
-			return false, err
+// splitLeafRef returns a path in the name-step subset. It has no steps if it is
+// outside of that.
+func splitLeafRef(lr cambium.ResolvedLeafRef, text string, m cambium.Module) leafRefPath {
+	rest := strings.TrimSpace(text)
+	if strings.ContainsAny(rest, "()") {
+		return leafRefPath{}
+	}
+	path := leafRefPath{up: -1}
+	if !strings.HasPrefix(rest, "/") {
+		for path.up = 0; strings.HasPrefix(rest, "../"); path.up++ {
+			rest = rest[len("../"):]
 		}
-		for _, b := range right {
-			rhs, err := leafValueKey(b.schema, b.raw)
-			if err != nil {
-				return false, err
-			}
-			if xmlTextFromToken(json.RawMessage(lhs)) == xmlTextFromToken(json.RawMessage(rhs)) {
-				return true, nil
-			}
+		if path.up == 0 {
+			return leafRefPath{} // descendant-of-leaf path: nothing to match
 		}
 	}
-	return false, nil
-}
-
-// leafRefTargetExists resolves a leafref path in the data tree and reports
-// whether one of the leaf or leaf-list values it reaches is the value whose
-// comparison key (see valueKey) is want. supported=false means the path used a
-// construct outside the name-step subset and the caller must skip the check.
-// Prefixes resolve in module; unprefixed steps belong to current.
-func leafRefTargetExists(pathExpr string, ancestors [][]*node, module, current cambium.Module, want string) (found, supported bool, err error) {
-	expr := strings.TrimSpace(pathExpr)
-	if expr == "" || strings.ContainsAny(expr, "[]()") {
-		return false, false, nil
-	}
-	var start []*node
-	switch {
-	case strings.HasPrefix(expr, "/"):
-		start = ancestors[0] // absolute: from the data root siblings
-		expr = strings.TrimLeft(expr, "/")
-	default:
-		up := 0
-		for strings.HasPrefix(expr, "../") {
-			up++
-			expr = expr[len("../"):]
-		}
-		if up == 0 {
-			return false, false, nil // descendant-of-leaf path: nothing to match, skip
-		}
-		idx := len(ancestors) - up
-		if idx < 0 {
-			return false, false, nil // path climbs above the root
-		}
-		start = ancestors[idx]
-	}
-	steps, ok := splitLeafRefSteps(expr, module, current)
-	if !ok {
-		return false, false, nil
-	}
-	if len(steps) == 0 {
-		return false, false, nil
-	}
-	return navigateLeafRef([][]*node{start}, steps, want)
-}
-
-type leafRefStep struct {
-	module string
-	name   string
-}
-
-// navigateLeafRef walks name steps depth-first across a set of sibling frames,
-// branching at lists, until a terminal leaf / leaf-list value matches want.
-// Without a match it visits every target, so an unsupported shape anywhere on
-// the path is still reported.
-func navigateLeafRef(frames [][]*node, steps []leafRefStep, want string) (found, supported bool, err error) {
-	step, last := steps[0], len(steps) == 1
-	for _, frame := range frames {
-		n := findByLeafRefStep(frame, step)
-		if n == nil {
-			continue
-		}
-		var next [][]*node
-		switch {
-		case last && n.kind == kindLeaf:
-			matched, err := leafRefValueMatches(n, n.value, want)
-			if err != nil {
-				return false, false, err
-			}
-			if matched {
-				return true, true, nil
-			}
-			continue
-		case last && n.kind == kindLeafList:
-			for _, v := range n.values {
-				matched, err := leafRefValueMatches(n, v, want)
-				if err != nil {
-					return false, false, err
-				}
-				if matched {
-					return true, true, nil
-				}
-			}
-			continue
-		case last:
-			return false, false, nil // leafref target must be a leaf or leaf-list
-		case n.kind == kindContainer:
-			next = [][]*node{n.children}
-		case n.kind == kindList:
-			next = n.entries
-		default:
-			return false, false, nil // cannot descend through a leaf mid-path
-		}
-		found, supported, err := navigateLeafRef(next, steps[1:], want)
-		if err != nil {
-			return false, false, err
-		}
-		if found || !supported {
-			return found, supported, nil
-		}
-	}
-	return false, true, nil
-}
-
-// leafRefValueMatches reports whether value, held by the leaf or leaf-list n,
-// is the value whose comparison key is want. Equal tokens are the same value;
-// different tokens can only be when n's type may name an identity, so only
-// then is the key computed.
-func leafRefValueMatches(n *node, value json.RawMessage, want string) (bool, error) {
-	if string(value) == want {
-		return true, nil
-	}
-	ti, ok := n.schema.LeafType()
-	if !ok || !valueKeyQualifies(ti) {
-		return false, nil
-	}
-	key, err := valueKey(ti, value, n.module)
-	return key == want, err
-}
-
-func splitLeafRefSteps(rest string, module, current cambium.Module) ([]leafRefStep, bool) {
-	var steps []leafRefStep
-	for _, s := range strings.Split(rest, "/") {
+	for s := range strings.SplitSeq(rest, "/") {
 		if s == "" {
 			continue
 		}
-		mod := current
+		mod := m
 		if i := strings.LastIndex(s, ":"); i >= 0 {
 			var ok bool
-			mod, ok = module.ResolvePrefix(s[:i])
-			if !ok {
-				return nil, false
+			if mod, ok = lr.ResolvePathPrefix(s[:i]); !ok {
+				return leafRefPath{}
 			}
 			s = s[i+1:]
 		}
 		if s == "" {
-			return nil, false
+			return leafRefPath{}
 		}
-		steps = append(steps, leafRefStep{module: mod.Name(), name: s})
+		path.steps = append(path.steps, nodeKey{module: mod.Name(), name: s})
 	}
-	return steps, true
+	return path
 }
 
-func findByLeafRefStep(nodes []*node, step leafRefStep) *node {
-	for _, n := range nodes {
-		if n.module == step.module && n.name == step.name {
-			return n
+// compileLeafRef returns a path that can have key predicates. The complete path is
+// checked here, so an unsupported predicate is not mistaken for a missing target where
+// the data at an earlier step is absent.
+func compileLeafRef(lr cambium.ResolvedLeafRef, text string, m cambium.Module) (path leafRefPath, keys []leafRefKey, err error) {
+	target, ok := lr.Target()
+	if !ok {
+		return leafRefPath{}, nil, errors.New("leafref path has no target")
+	}
+	if ti, _ := target.LeafType(); ti.Base() == cambium.BaseTypeLeafRef {
+		if _, err := cambium.ResolveLeafrefChain(target); err != nil {
+			return leafRefPath{}, nil, err
 		}
 	}
-	return nil
+	ast, err := parseXPath(text)
+	if err != nil {
+		return leafRefPath{}, nil, err
+	}
+	loc, ok := ast.(*xLocation)
+	if !ok {
+		return leafRefPath{}, nil, fmt.Errorf("expected a location path")
+	}
+	if loc.start != nil {
+		return leafRefPath{}, nil, fmt.Errorf("unsupported path start %s", loc.start)
+	}
+	path, keys, err = compileLeafRefSteps(lr, loc.steps, m, true)
+	if err != nil {
+		return leafRefPath{}, nil, err
+	}
+	if loc.abs {
+		if path.up > 0 {
+			return leafRefPath{}, nil, fmt.Errorf("unsupported leafref step %s", loc.steps[0])
+		}
+		path.up = -1
+	}
+	nodes := append(target.DataAncestors(), target)
+	if len(path.steps) == 0 || len(path.steps) > len(nodes) {
+		return leafRefPath{}, nil, fmt.Errorf("unexpected schema target %s", target.Path())
+	}
+	nodes = nodes[len(nodes)-len(path.steps):]
+	for i, step := range path.steps {
+		if schemaNodeKey(nodes[i]) != step {
+			return leafRefPath{}, nil, fmt.Errorf("unexpected schema target %s", target.Path())
+		}
+	}
+	if len(keys) > 0 && keys[len(keys)-1].step == len(path.steps)-1 {
+		return leafRefPath{}, nil, fmt.Errorf("unexpected schema target %s", target.Path())
+	}
+	return path, keys, nil
+}
+
+// compileLeafRefSteps accepts parent steps followed by named child steps. Only
+// the main target path may contain key predicates (RFC 7950 section 9.9.2).
+func compileLeafRefSteps(lr cambium.ResolvedLeafRef, steps []*xStep, m cambium.Module, allowPredicates bool) (path leafRefPath, keys []leafRefKey, err error) {
+	for _, step := range steps {
+		if step.axis == "parent" && path.steps == nil {
+			path.up++
+			continue
+		}
+		if step.axis != "child" || step.test == "*" || step.test == "node()" {
+			return path, nil, fmt.Errorf("unsupported leafref step %s", step)
+		}
+		name := nodeKey{module: m.Name(), name: step.test}
+		if prefix, local, qualified := strings.Cut(step.test, ":"); qualified {
+			mod, ok := lr.ResolvePathPrefix(prefix)
+			if !ok {
+				return path, nil, fmt.Errorf("unknown leafref prefix %q", prefix)
+			}
+			name = nodeKey{module: mod.Name(), name: local}
+		}
+		for _, pred := range step.preds {
+			eq, ok := pred.(*xBinary)
+			if !allowPredicates || !ok || eq.op != "=" {
+				return path, nil, fmt.Errorf("unsupported leafref predicate %s", pred)
+			}
+			key, leftOK := eq.lhs.(*xLocation)
+			rhs, rightOK := eq.rhs.(*xLocation)
+			if !leftOK || key.abs || key.start != nil || !rightOK {
+				return path, nil, fmt.Errorf("unsupported leafref predicate %s", pred)
+			}
+			fn, ok := rhs.start.(*xCall)
+			if !ok || fn.name != "current" || len(fn.args) != 0 {
+				return path, nil, fmt.Errorf("expected current() in leafref predicate %s", pred)
+			}
+			left, _, err := compileLeafRefSteps(lr, key.steps, m, false)
+			if err != nil {
+				return path, nil, err
+			}
+			right, _, err := compileLeafRefSteps(lr, rhs.steps, m, false)
+			if err != nil {
+				return path, nil, err
+			}
+			if left.up != 0 || len(left.steps) != 1 || right.up == 0 || right.steps == nil {
+				return path, nil, fmt.Errorf("unsupported leafref predicate %s", pred)
+			}
+			keys = append(keys, leafRefKey{step: len(path.steps), name: left.steps[0], value: right})
+		}
+		path.steps = append(path.steps, name)
+	}
+	return path, keys, nil
+}
+
+// refersTo reports whether the value of the leaf n is, or may be, that of a node that
+// ref can refer to. If target is not 0, that value has to belong to the member type with
+// this place in a union. n need not be in the tree.
+func (v *dataView) refersTo(n *xnode, ref *leafRef, value leafValue, target int) (existence, error) {
+	if ref.err != nil {
+		return missing, ref.err
+	}
+	targets, err := v.selected(n, &ref.path)
+	if err != nil {
+		return missing, err
+	}
+	targets.places = ref.places
+	allowed := make([]*nodeSet, len(ref.keys)) // for each predicate, the leaves with the values
+	for i := range ref.keys {
+		if allowed[i], err = v.selected(n, &ref.keys[i].value); err != nil {
+			return missing, err
+		}
+	}
+	check := func(n *xnode) (existence, error) {
+		found, err := v.matches(n, value, func(a, b leafValue) (existence, error) {
+			if target != 0 && a.memberPlace() != target {
+				return missing, nil
+			}
+			return v.sameText(a, b)
+		})
+		for i := 0; i < len(allowed) && err == nil && found != missing; i++ {
+			key := ref.places[i].of(n)
+			if key == nil {
+				return missing, nil
+			}
+			var selected existence
+			selected, err = v.hasSameText(allowed[i], key)
+			found = min(found, selected)
+		}
+		return found, err
+	}
+	if len(targets.nodes) <= fewNodes {
+		return v.anyOf(targets.nodes, check)
+	}
+	texts := make([]*textSet, len(ref.places))
+	for i, leaves := range allowed {
+		texts[i] = leaves.leafTexts()
+	}
+	texts[len(allowed)] = value.textSet()
+	about := func() string {
+		key := fmt.Sprintf("%d %s", target, value.answerKey())
+		for i, leaves := range allowed {
+			if len(texts[i].texts) == 1 && !slices.ContainsFunc(leaves.nodes, (*xnode).needsMoreThanText) {
+				key += "\x00=" + texts[i].texts[0]
+			} else {
+				key += fmt.Sprintf("\x00%p", leaves)
+			}
+		}
+		return key
+	}
+	return v.anyWith(targets, texts, about, check)
+}
+
+// needsMoreThanText reports whether the comparison of the leaf n with another one depends
+// on more than the text of n.
+func (n *xnode) needsMoreThanText() bool {
+	for r := range n.possible {
+		if r.isUnknownPath() || r.hasOpenKeys() {
+			return !n.absent
+		}
+	}
+	return n.inUse != nil
+}
+
+// hasSameText reports whether one of the leaves has the same text as l.
+func (v *dataView) hasSameText(leaves *nodeSet, l *xnode) (existence, error) {
+	return v.forValue(l, func(value leafValue) (existence, error) {
+		check := func(n *xnode) (existence, error) { return v.matches(n, value, v.sameText) }
+		if len(leaves.nodes) <= fewNodes {
+			return v.anyOf(leaves.nodes, check)
+		}
+		return v.anyWith(leaves, []*textSet{value.textSet()}, value.answerKey, check)
+	})
+}
+
+// answerKey returns a text that is only the same for values that a comparison cannot tell
+// apart, as long as the tree has not decided more about them.
+func (v leafValue) answerKey() string {
+	if v.hasOpenKeys() {
+		return fmt.Sprintf("%p", v.about)
+	}
+	return v.key()
+}
+
+// selected returns the leaves that a path selects for the leaf n.
+func (v *dataView) selected(n *xnode, path *leafRefPath) (*nodeSet, error) {
+	start := v.root
+	if path.up >= 0 {
+		start = n
+		for i := 0; i < path.up && start != nil; i++ {
+			start = start.parent
+		}
+	}
+	if start == nil {
+		return nil, errLeafRefPath
+	}
+	key := setStart{start: start, path: path}
+	if s, ok := v.sets[key]; ok {
+		return s, nil
+	}
+	nodes, err := appendSelected(nil, start, path.steps)
+	if err != nil {
+		return nil, err
+	}
+	if len(nodes) > 0 && !nodes[0].leaf {
+		return nil, errLeafRefPath
+	}
+	s := &nodeSet{nodes: nodes, places: []leafPlace{{}}}
+	v.sets[key] = s
+	return s, nil
+}
+
+func appendSelected(out []*xnode, n *xnode, steps []nodeKey) ([]*xnode, error) {
+	if n.leaf {
+		return nil, errLeafRefPath // before the end of the path
+	}
+	found := n.childrenNamed(steps[0])
+	if len(steps) == 1 {
+		if out == nil {
+			return found, nil
+		}
+		return append(out, found...), nil
+	}
+	for _, k := range found {
+		var err error
+		if out, err = appendSelected(out, k, steps[1:]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }

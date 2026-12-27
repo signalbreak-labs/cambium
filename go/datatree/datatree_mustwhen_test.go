@@ -63,10 +63,10 @@ func TestMustCountAbsolutePath(t *testing.T) {
 }
 
 // TestMustUnsupportedFunctionSkipped guards the safety rule: a must using a
-// function the engine does not implement (deref, the one remaining YANG XPath
-// function) is SKIPPED, not reported. If deref() gets implemented, this test
-// must be consciously repointed or replaced, exactly as the re-match version
-// of this guard was.
+// function the engine does not implement (here deref; enum-value is another
+// YANG function, and TestXPathUnsupportedIsSkipped lists the rest) is SKIPPED,
+// not reported. If deref() gets implemented, this test must be consciously
+// repointed or replaced, exactly as the re-match version of this guard was.
 func TestMustUnsupportedFunctionSkipped(t *testing.T) {
 	mod := loadModSrc(t, `module mws {
         namespace "urn:mws"; prefix mws;

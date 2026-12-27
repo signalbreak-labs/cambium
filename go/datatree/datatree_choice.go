@@ -5,6 +5,7 @@ package datatree
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/signalbreak-labs/cambium/go/cambium"
 )
@@ -145,28 +146,25 @@ func effectiveCase(choice cambium.SchemaNodeRef, present levelIndex) (cambium.Sc
 // nodes, so those are read from one of the choice's data nodes, keeping the
 // ones inherited from a subtree rooted at or above the choice. Every one of
 // them is evaluated with the choice's closest data ancestor as context.
-func choiceActive(root, parent *xnode, choice cambium.SchemaNodeRef) (bool, error) {
-	whens := choice.Whens()
+func choiceActive(view *dataView, parent *xnode, choice cambium.SchemaNodeRef) (bool, error) {
+	whens := conditions(choice)
 	if data := appendFlattened(nil, choice); len(data) > 0 {
 		above := map[cambium.SchemaNodeRef]bool{choice: true}
 		for _, a := range choice.Ancestors() {
 			above[a] = true
 		}
-		for _, w := range data[0].Whens() {
-			for _, r := range w.ExcludedSubtreeRoots() {
-				if above[r] {
-					whens = append(whens, w)
-					break
-				}
+		for _, w := range conditions(data[0]) {
+			if slices.ContainsFunc(w.excluded, func(r cambium.SchemaNodeRef) bool { return above[r] }) {
+				whens = append(whens, w)
 			}
 		}
 	}
 	for _, w := range whens {
-		contextNode := missingConstraintContext(parent, nil, max(w.ContextAncestorDepth(), 1))
+		contextNode := missingConstraintContext(parent, nil, w.depth)
 		if contextNode == nil {
 			return false, nil
 		}
-		ev := constraintEvaluator(root, contextNode, contextNode, w.SourceModule(), choice.Module(), w.ExcludedSubtreeRoots())
+		ev := constraintEvaluator(view, contextNode, w.holder, w.PrefixScope(), w.excluded)
 		disposition, err := constraintDisposition(ev, w.Expression(), ectx{node: contextNode, pos: 1, size: 1})
 		if err != nil {
 			return false, fmt.Errorf("%s: when %q: %w", xnodePath(dummyMissingNode(parent, choice)), w.Expression(), err)

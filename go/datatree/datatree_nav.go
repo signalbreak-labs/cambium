@@ -63,12 +63,14 @@ func (nd Node) AnyValue() (string, bool) {
 // LeafValue returns a leaf's value as its JSON_IETF token, in canonical form
 // whatever format it was parsed from (e.g. `"hi"`, `7`, `true`, or `"45.5"` for
 // a decimal64 written 45.50), and false if the node is not a leaf. A value
-// that is invalid for its type is kept as written.
+// that is invalid for its type is kept as written. If a union has a leafref or
+// instance-identifier that needs an instance, the form is that of the member which
+// accepts the value in the tree as it was last parsed, validated or given defaults.
 func (nd Node) LeafValue() (string, bool) {
 	if nd.n.kind != kindLeaf {
 		return "", false
 	}
-	return string(nd.n.value), true
+	return string(nd.n.value.token), true
 }
 
 // LeafListValues returns a leaf-list's values in order (canonical value order
@@ -81,7 +83,7 @@ func (nd Node) LeafListValues() []string {
 	}
 	out := make([]string, len(nd.n.values))
 	for i, v := range nd.n.values {
-		out[i] = string(v)
+		out[i] = string(v.token)
 	}
 	return out
 }

@@ -60,3 +60,100 @@ func topLevelModules(mods []cambium.Module) ([]cambium.Module, error) {
 	}
 	return out, nil
 }
+
+// schemaSet has what the values of a tree need from the schema: their types, and
+// the modules and nodes that names in them can mean. Its maps are lookup caches.
+type schemaSet struct {
+	bound  []cambium.Module // modules of the tree
+	known  map[cambium.Module][]cambium.Module
+	top    map[cambium.Module][]cambium.SchemaNodeRef
+	types  map[cambium.SchemaNodeRef]*leafType
+	levels map[cambium.SchemaNodeRef]*schemaLevel // the zero node has the top level
+
+	unsettled bool // some value has readings, or a form to select (see valueDetails)
+}
+
+func newSchemaSet(mods []cambium.Module) *schemaSet {
+	return &schemaSet{
+		bound:  mods,
+		known:  make(map[cambium.Module][]cambium.Module),
+		top:    make(map[cambium.Module][]cambium.SchemaNodeRef),
+		types:  make(map[cambium.SchemaNodeRef]*leafType),
+		levels: make(map[cambium.SchemaNodeRef]*schemaLevel),
+	}
+}
+
+// level returns the children of a list or container, or for the zero node the
+// top-level nodes of the tree.
+func (s *schemaSet) level(sn cambium.SchemaNodeRef) *schemaLevel {
+	l := s.levels[sn]
+	if l == nil {
+		l = &schemaLevel{}
+		if sn == (cambium.SchemaNodeRef{}) {
+			l.nodes = flattenTopLevel(s.bound...)
+		} else {
+			l.nodes = entrySchema(sn)
+		}
+		s.levels[sn] = l
+	}
+	return l
+}
+
+func (s *schemaSet) leafType(sn cambium.SchemaNodeRef) *leafType {
+	t := s.types[sn]
+	if t == nil {
+		ti, _ := sn.LeafType()
+		made := newLeafType(ti, sn.Module())
+		t = &made
+		t.linkMembers()
+		t.ordered = hasOrder(sn)
+		s.types[sn] = t
+	}
+	return t
+}
+
+// knownTo returns the modules that a name can belong to if it is used in module
+// m: the modules of the tree, m, and all that these import. The schema has no
+// other way to tell which modules there are.
+func (s *schemaSet) knownTo(m cambium.Module) []cambium.Module {
+	mods, ok := s.known[m]
+	if !ok {
+		mods = moduleClosure(append(slices.Clone(s.bound), m))
+		s.known[m] = mods
+	}
+	return mods
+}
+
+// topLevel returns the top-level data nodes of m (see flattenTopLevel).
+func (s *schemaSet) topLevel(m cambium.Module) []cambium.SchemaNodeRef {
+	nodes, ok := s.top[m]
+	if !ok {
+		nodes = flattenTopLevel(m)
+		s.top[m] = nodes
+	}
+	return nodes
+}
+
+// moduleClosure returns the given modules and every module they import,
+// transitively, in breadth-first order.
+func moduleClosure(mods []cambium.Module) []cambium.Module {
+	var out []cambium.Module
+	seen := make(map[cambium.Module]bool, len(mods))
+	add := func(m cambium.Module) {
+		if !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	for _, m := range mods {
+		add(m)
+	}
+	for i := 0; i < len(out); i++ {
+		for _, imp := range out[i].Imports() {
+			if dep, ok := out[i].ResolvePrefix(imp.Prefix); ok {
+				add(dep)
+			}
+		}
+	}
+	return out
+}

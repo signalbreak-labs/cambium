@@ -878,6 +878,14 @@ Backend/data-tier fixtures where both sides have a comparable backend.
     `ErrorMessage()`, `ErrorAppTag()`, `Description()`, and `Reference()`.
   - `WhenConstraint` exposes `Expression() string`, plus optional
     `Description()` and `Reference()`.
+  - `MustConstraint.PrefixScope()` and `WhenConstraint.PrefixScope()` return the
+    prefixes that the expression can use: those of the module or submodule in
+    which it is written, also for a grouping of another module, a refine, an
+    augment, or a deviation. `PrefixScope.Module()` returns the module,
+    `ResolvePrefix(prefix)` the module bound to a prefix, and `PrefixOf(module)`
+    the prefix bound to a module. The last two have a success flag. An empty
+    prefix and the name of the module itself resolve to the module. Two scopes
+    are equal if they are of one module or submodule.
   - `SchemaNodeRef.Musts()` returns the compiled must restrictions in declaration
     order. `must` metadata children (`error-message`, `error-app-tag`,
     `description`, `reference`) cannot be duplicated on one `must`, including
@@ -1027,7 +1035,11 @@ Backend/data-tier fixtures where both sides have a comparable backend.
     `Tree.ApplyDefaults() error` is transactional: failure leaves all original
     nodes, nested values and ordering unchanged. Successful application preserves
     schema order, keys-first order, user order, canonical system order and
-    idempotence. Guards see the initial tree view, without fixed-point reevaluation.
+    idempotence. Guards see the other defaults, and the result satisfies the guard of
+    every default in it. Defaults whose guards cannot be decided, because each of them
+    needs the result of another one in a circle, are omitted, and so are those whose
+    guards need to know about them. The result depends only on the data that was given,
+    not on schema order or on earlier calls.
     Callers must handle the returned error. Ordinary Go call statements remain
     legal, but method values typed `func()` and interfaces declaring
     `ApplyDefaults()` must migrate to the error-returning signature; this is a real

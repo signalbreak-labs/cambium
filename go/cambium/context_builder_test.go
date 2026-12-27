@@ -2197,6 +2197,27 @@ func TestContextBuilderRefImplementedMarksMustReferencedImport(t *testing.T) {
 	}
 }
 
+// The prefixes of an expression are those of the file that it is written in.
+func TestContextBuilderRefImplementedInSubmodule(t *testing.T) {
+	for _, constraint := range []string{"must", "when"} {
+		dir := t.TempDir()
+		for name, src := range map[string]string{
+			"a":    `module a {yang-version 1.1; namespace "urn:a"; prefix a; leaf flag {type string;}}`,
+			"b":    `module b {yang-version 1.1; namespace "urn:b"; prefix b; leaf flag {type string;}}`,
+			"main": `module main {yang-version 1.1; namespace "urn:main"; prefix m; import a {prefix x;} include part;}`,
+			"part": `submodule part {yang-version 1.1; belongs-to main {prefix s;} import b {prefix x;} leaf z {type string; ` + constraint + ` "/x:flag = 'yes'";}}`,
+		} {
+			writeModuleFile(t, filepath.Join(dir, name+".yang"), []byte(src))
+		}
+		ctx := buildContextModule(t, dir, "main", cambium.ContextFlags{RefImplemented: true})
+		names := contextModuleNameSet(ctx)
+		ctx.Close()
+		if !names["main"] || !names["b"] || names["a"] {
+			t.Errorf("%s: got modules %v, want main and b", constraint, names)
+		}
+	}
+}
+
 func TestContextBuilderIdentityRefDefaultRejectsImportOnlyIdentity(t *testing.T) {
 	dir := t.TempDir()
 	target := `module cambium-builder-identity-default-target {

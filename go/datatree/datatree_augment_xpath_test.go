@@ -219,10 +219,10 @@ func TestInstanceIdentifierToAugmentedNode(t *testing.T) {
 	}`
 	mod := loadMultiModSrc(t, "ax-iid-base", base, aug)
 
-	if err := validateOne(t, mod, `{"ax-iid-base:c":{"mode":"up","ax-iid-aug:target":"present","ax-iid-aug:ptr":"/b:c/a:target"}}`); err != nil {
-		t.Fatalf("instance-identifier should resolve augmented target by module prefix: %v", err)
+	if err := validateOne(t, mod, `{"ax-iid-base:c":{"mode":"up","ax-iid-aug:target":"present","ax-iid-aug:ptr":"/ax-iid-base:c/ax-iid-aug:target"}}`); err != nil {
+		t.Fatalf("instance-identifier should resolve augmented target by module name: %v", err)
 	}
-	err := validateOne(t, mod, `{"ax-iid-base:c":{"mode":"up","ax-iid-aug:ptr":"/b:c/a:target"}}`)
+	err := validateOne(t, mod, `{"ax-iid-base:c":{"mode":"up","ax-iid-aug:ptr":"/ax-iid-base:c/ax-iid-aug:target"}}`)
 	if err == nil || !strings.Contains(err.Error(), "non-existent instance") {
 		t.Fatalf("missing augmented instance-id target should be reported, got %v", err)
 	}

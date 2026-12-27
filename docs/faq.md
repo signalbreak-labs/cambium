@@ -57,7 +57,8 @@ the cgo build requirement.
   and internal value representation **will change** (the current raw-JSON-token
   representation is being reworked), and its scope is narrower than the backend: no
   opaque XML `anydata`/`anyxml`, no RPC / action / notification data, and an XPath
-  engine that still omits `deref()`. Reach for it only if you need a
+  engine that skips functions and axes it does not implement, such as `deref()`,
+  `enum-value()`, `translate()`, and explicit axes. Reach for it only if you need a
   cgo-free data round-trip and can tolerate API churn. See
   [guides/data-tree-pure-go.md](./guides/data-tree-pure-go.md) for the exact
   supported surface.
