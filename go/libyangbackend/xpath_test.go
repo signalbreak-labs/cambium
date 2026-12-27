@@ -93,6 +93,7 @@ func TestSelectSortsNodes(t *testing.T) {
 				{"/m:p/m:any//m:x/ancestor::*", []string{"/m:p", "/m:p/any", inAny}},
 				{"/m:q/m:x | /m:p/m:any/m:q/m:x", []string{inAny + "/x", "/m:q/x"}},
 				{"/m:p/m:any/m:q/m:x | /m:p/m:v/m:w", []string{v + "/w", inAny + "/x"}},
+				{"//../m:q", []string{inAny, "/m:p/bare/q", "/m:q"}},
 				{"/m:p/descendant-or-self::*/*", below},
 				{"/m:p/descendant-or-self::*/* | /m:p/m:v/m:w", below},
 				{"(/m:p/descendant-or-self::*/*)[2]", below[1:2]},
@@ -101,6 +102,433 @@ func TestSelectSortsNodes(t *testing.T) {
 				t.Run(tc.expr, func(t *testing.T) { checkSelect(t, tree, tc.expr, tc.want) })
 			}
 		})
+	}
+}
+
+// The search by hash goes through the parents one by one. The children of an
+// inner parent can come before those of an outer one.
+func TestSelectSortsChildrenOfNestedNodes(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {anydata any; leaf x {type string;} list l {key k; leaf k {type union {type uint8; type string;}} leaf v {type string;}}}
+}`)
+	tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(
+		`<p xmlns="urn:m"><any><p><x>inner</x><l><k>1</k><v>inner</v></l></p></any><x>outer</x><l><k>1</k><v>outer</v></l></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	checkSelect(t, tree, "(//m:p/m:x)[1]", []string{"/m:p/any/p/x"})
+	checkSelect(t, tree, "(//m:p/m:l[m:k = '1'])[1]/m:v", []string{"/m:p/any/p/l[k='1']/v"})
+}
+
+// The expected nodes are those that XPath 1.0 selects, in document order.
+func TestSelectSteps(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ import ietf-yang-metadata {prefix md;}
+ md:annotation note {type string;}
+ container a {
+  leaf x {type string;}
+  container b {container c {leaf x {type string;}} leaf y {type string;}}
+  container d {leaf x {type string;}}
+ }
+ container e {leaf x {type string;}}
+}`)
+	tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true, ParseOnly: true}, []byte(
+		`<a xmlns="urn:m"><x>1</x><b xmlns:m="urn:m" m:note="n"><c><x>2</x></c><y>3</y></b><d><x>4</x></d></a><e xmlns="urn:m"><x>5</x></e>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	const a, ab, abc, ad, e = "/m:a", "/m:a/b", "/m:a/b/c", "/m:a/d", "/m:e"
+	for _, tc := range []struct {
+		expr string
+		want []string
+	}{
+		{"/m:a/m:b/m:c/m:x/following::*", []string{ab + "/y", ad, ad + "/x", e, e + "/x"}},
+		{"/m:a/m:b/m:c/m:x/text()/following::m:x", []string{ad + "/x", e + "/x"}},
+		{"/m:a/m:b/@m:note/following::*", []string{abc, abc + "/x", ab + "/y", ad, ad + "/x", e, e + "/x"}},
+		{"/m:e/following::*", nil},
+		{"/following::* | /preceding::*", nil},
+		{"/m:a/m:d/m:x/preceding::*", []string{a + "/x", ab, abc, abc + "/x", ab + "/y"}},
+		{"/m:a/m:d/m:x/text()/preceding::m:x", []string{a + "/x", abc + "/x"}},
+		{"/m:a/m:b/@m:note/preceding::*", []string{a + "/x"}},
+		{"/m:e/preceding::m:x", []string{a + "/x", abc + "/x", ad + "/x"}},
+		{"/m:a/m:b/m:c/preceding::*[1]", []string{a + "/x"}},
+		{"/m:a/m:x/preceding::*", nil},
+		{"//*/*", []string{a + "/x", ab, abc, abc + "/x", ab + "/y", ad, ad + "/x", e + "/x"}},
+		{"(/ | //*)/*", []string{a, a + "/x", ab, abc, abc + "/x", ab + "/y", ad, ad + "/x", e, e + "/x"}},
+		{"(/m:a | /m:a/m:b | /m:a/m:b/@* | /m:e)/m:x", []string{a + "/x", e + "/x"}},
+		{"(//*/*)[3]", []string{abc}},
+		{"(//*/@* | /m:a | /m:a/m:d)/*", []string{a + "/x", ab, ad, ad + "/x"}},
+		{"//*//m:x", []string{a + "/x", abc + "/x", ad + "/x", e + "/x"}},
+		{"//.//m:y", []string{ab + "/y"}},
+		{"/m:a/m:b//node()", []string{abc, abc + "/x", ab + "/y"}},
+		{"/m:a//text()/..", []string{a + "/x", abc + "/x", ab + "/y", ad + "/x"}},
+		{"/m:a/m:x/text()//parent::node()", []string{a + "/x"}},
+		{"/m:a/m:b/@m:note//parent::node()", []string{ab}},
+		{"(/m:a/m:x/text() | /m:a/m:b/@m:note | /m:e)//parent::node()", []string{a + "/x", ab, e, e + "/x"}},
+		{"/m:a/m:b//self::m:x", []string{abc + "/x"}},
+		{"/m:a/m:b//descendant::m:x", []string{abc + "/x"}},
+		{"/m:a/m:b//descendant-or-self::*", []string{ab, abc, abc + "/x", ab + "/y"}},
+		{"/m:a/m:d/m:x/preceding::text()/..", []string{a + "/x", abc + "/x", ab + "/y"}},
+		{"/m:a/m:b/@m:note/following::text()/..", []string{abc + "/x", ab + "/y", ad + "/x", e + "/x"}},
+		{"//m:x/ancestor::*[1]", []string{a, abc, ad, e}},
+		{"//m:x/following::*[1]", []string{ab, ab + "/y", e}},
+		{"//m:x/following::*", []string{ab, abc, abc + "/x", ab + "/y", ad, ad + "/x", e, e + "/x"}},
+		{"/m:a/*/preceding::*", []string{a + "/x", ab, abc, abc + "/x", ab + "/y"}},
+		{"/m:a/*/following-sibling::*", []string{ab, ad}},
+		{"/m:a/*/preceding-sibling::*", []string{a + "/x", ab}},
+	} {
+		t.Run(tc.expr, func(t *testing.T) { checkSelect(t, tree, tc.expr, tc.want) })
+	}
+}
+
+// Counts show nodes that Select cannot return, such as the document root,
+// metadata and text.
+func TestCountSteps(t *testing.T) {
+	for _, tc := range []string{
+		"count(ancestor::*) = 1",
+		"count(ancestor::node()) = 2",
+		"count(/self::*) = 0",
+		"count(/self::node()) = 1",
+		"count(//ancestor-or-self::*) = count(//*)",
+		"count(//*//m:k) = 2",
+		"count(//@*) = 2",
+		"count(//@node()) = 2",
+		"count(//@*/.) = 2",
+		"count(//@*[1]) = 2",
+		"count(//@text()) = 0",
+		"count(../m:l/@*) = 1",
+		// The leaves e and n have no characters, so they have no text node.
+		"count(//text()) = 3",
+		"count(//text()/self::node()) = 3",
+		"count(../node()) = 5",
+		"count(../m:l/m:k/node()) = 2",
+		"count(..//node()) = 10",
+		"count(../descendant-or-self::node()) = 11",
+		"count(../m:l/m:k/following::text()) = 2",
+		"count(../m:l/m:k/preceding::m:k[1]) = 1",
+		"count(../m:l/m:k/following::node()[1]) = 2",
+		"count(//m:k[1]) = 2",
+		"count(..//@*[1]) = 2",
+		// The schema has nothing to match here, so the rest is skipped.
+		"not(/*[starts-with(m:none//*, 'a')])",
+	} {
+		t.Run(tc, func(t *testing.T) {
+			ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ import ietf-yang-metadata {prefix md;}
+ md:annotation note {type string;}
+ container p {
+  list l {key k; leaf k {type string;}}
+  leaf e {type string;}
+  leaf n {type empty;}
+  leaf z {type string; must %q;}
+ }
+}`, tc))
+			tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(
+				`<p xmlns="urn:m" xmlns:m="urn:m"><l><k>1</k></l><l m:note="n"><k m:note="k">2</k></l><e/><n/><z>z</z></p>`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tree.Close()
+		})
+	}
+}
+
+// A predicate counts the nodes of one context node, a filter counts them all.
+func TestSelectPositions(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {list l {key k; leaf k {type string;}}}
+}`)
+	tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(
+		`<p xmlns="urn:m"><l><k>1</k></l><l><k>2</k></l><l><k>3</k></l></p>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	for _, tc := range []struct {
+		expr string
+		keys string
+	}{
+		{"/m:p/m:l/m:k/following::m:k[1]", "23"},
+		{"/m:p/m:l/m:k/preceding::m:k[1]", "12"},
+		{"/m:p/m:l/m:k/preceding::m:k[position() = 2]", "1"},
+		{"/m:p/m:l/m:k/preceding::m:k[1][. > 1]", "2"},
+		{"/m:p/m:l/m:k/preceding::text()[1]/..", "12"},
+		{"/m:p/m:l/m:k/preceding::node()[1]/..", "12"},
+		{"/m:p/m:l/m:k/following::node()[1]/m:k", "23"},
+		{"/m:p/m:l[1]/following-sibling::m:l[following::m:k]/m:k", "2"},
+		{"/m:p/m:l/m:k/following::m:k[last()]", "3"},
+		{"/m:p/m:l//text()[1]/..", "123"},
+		{"/m:p/m:l//text()[2]/..", ""},
+		{"/m:p/m:l/m:k[1]", "123"},
+		{"/m:p/m:l/m:k[2]", ""},
+		{"//m:k[1]", "123"},
+		{"//m:k[-1 + 2]", "123"},
+		{"//m:k[(1)]", "123"},
+		{"//m:k[((2 - 1))]", "123"},
+		{"//m:l[(m:k)]/m:k", "123"},
+		{"//m:l[(m:k)[1]]/m:k", "123"},
+		{"//m:l[m:k[position() = 1]]/m:k", "123"},
+		{"//m:l[(position() = 2)]/m:k", "2"},
+		{"//m:l[(m:k)[. = 3] or position() = 1]/m:k", "13"},
+		{"//m:k[. > 1][1]", "23"},
+		{"//m:k[count(../preceding-sibling::m:l)]", "2"},
+		{"//m:k[not(position() > 1)]", "123"},
+		{"//m:l[2]/m:k", "2"},
+		{"//m:l[last()]/m:k", "3"},
+		{"//m:l[last() - 1]/m:k", "2"},
+		{"//m:l/preceding-sibling::m:l[1]/m:k", "12"},
+		{"(//m:k)[2]", "2"},
+		{"(/m:p/m:l/m:k/following::m:k)[1]", "2"},
+		{"(//m:l/m:k)[last()]", "3"},
+	} {
+		var want []string
+		for _, k := range tc.keys {
+			want = append(want, fmt.Sprintf("/m:p/l[k='%c']/k", k))
+		}
+		t.Run(tc.expr, func(t *testing.T) { checkSelect(t, tree, tc.expr, want) })
+	}
+}
+
+// The engine finds an entry with a hash if a predicate gives its key, which must
+// not change the result.
+func TestSelectKeys(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {
+  leaf x {type string;}
+  leaf y {type uint8;}
+  list l {key k; ordered-by user; leaf k {type string;}}
+  list n {key k; leaf k {type uint8;}}
+  list d {key k; leaf k {type decimal64 {fraction-digits 2;}}}
+  leaf-list e {type string; ordered-by user;}
+ }
+ list g {
+  key k; leaf k {type string;}
+  leaf-list e {type string; ordered-by user;}
+  container c {leaf y {type uint8;} list n {key k; leaf k {type uint8;}}}
+ }
+}`)
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{
+ "m:p":{"x":"1","y":2,"l":[{"k":"1"},{"k":"01"},{"k":"2"},{"k":""},{"k":"true"},{"k":"NaN"}],"n":[{"k":1},{"k":2},{"k":3}],"d":[{"k":"1.0"},{"k":"2.0"}],"e":["b","a","1"]},
+ "m:g":[{"k":"a","c":{"y":1}},{"k":"b","e":["1","2"],"c":{"y":1,"n":[{"k":1},{"k":2}]}},{"k":"c","e":["1","2"],"c":{"y":2,"n":[{"k":1},{"k":2}]}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	const l, n, d, e, gb, gc = "/m:p/l", "/m:p/n", "/m:p/d", "/m:p/e", "/m:g[k='b']/c/n", "/m:g[k='c']/c/n"
+	for _, tc := range []struct {
+		expr string
+		list string
+		keys []string
+	}{
+		{"/m:p/m:l[m:k = '1']", l, []string{"1"}},
+		{"/m:p/m:l[m:k = 1]", l, []string{"1", "01"}},
+		{"/m:p/m:l[m:k = true()]", l, []string{"1", "01", "2", "", "true", "NaN"}},
+		{"/m:p/m:l[m:k = number('x')]", l, nil},
+		{"/m:p/m:l[m:k = ../m:x]", l, []string{"1"}},
+		{"/m:p/m:l[m:k = (../m:x | ../m:y)]", l, []string{"1", "2"}},
+		{"/m:p/m:l[m:k = number(../m:x) + number(false())]", l, []string{"1", "01"}},
+		{"/m:p/m:l[m:k = ../m:none]", l, nil},
+		{"/m:p/m:l[m:k = normalize-space()]", l, []string{"1", "01", "2", "", "true", "NaN"}},
+		{"/m:p/m:n[m:k = 2]", n, []string{"2"}},
+		{"/m:p/m:n[m:k = 1.5]", n, nil},
+		{"/m:p/m:n[m:k = last()]", n, []string{"3"}},
+		{"/m:p/m:n[m:k = position()]", n, []string{"1", "2", "3"}},
+		{"/m:p/m:n[m:k = string(last())]", n, []string{"3"}},
+		{"/m:p/m:n[m:k = /m:p/m:y]", n, []string{"2"}},
+		{"/m:p/m:n[m:k = string-length(/m:p/m:l[3]/m:k)]", n, []string{"1"}},
+		{"/m:p/m:d[m:k = '2']", d, []string{"2.0"}},
+		{"/m:p/m:d[m:k = /m:p/m:y]", d, nil},
+		{"/m:p/m:d[m:k = string(/m:p/m:y)]", d, nil},
+		{"/m:p/m:d[m:k = number(/m:p/m:y)]", d, []string{"2.0"}},
+		{"/m:p/m:e[. = 'a']", e, []string{"a"}},
+		{"/m:p/m:e[. = .]", e, []string{"b", "a", "1"}},
+		{"/m:p/m:e[. = string()]", e, []string{"b", "a", "1"}},
+		{"/m:p/m:e[. = string-length(.)]", e, []string{"1"}},
+		// The second operator compares the result of the first one.
+		{"/m:p/m:n[m:k = 1 != 1]", n, []string{"2", "3"}},
+		{"/m:p/m:e[. = 'a' != 1]", e, []string{"b", "1"}},
+		{"/m:p/m:n[m:k = 2 and m:k = ../m:y]", n, []string{"2"}},
+		{"/m:p/m:l[m:k != string(/m:p/m:x)][m:k = number(/m:p/m:x)]", l, []string{"01"}},
+		{"/m:g[m:k = 'b']/m:c/m:n[m:k = position()]", gb, []string{"1", "2"}},
+		{"/m:g[m:c/m:y = 2]/m:c/m:n[m:k = ../m:y]", gc, []string{"2"}},
+	} {
+		var want []string
+		for _, k := range tc.keys {
+			key := "k"
+			if tc.list == e {
+				key = "."
+			}
+			want = append(want, fmt.Sprintf("%s[%s='%s']", tc.list, key, k))
+		}
+		t.Run(tc.expr, func(t *testing.T) { checkSelect(t, tree, tc.expr, want) })
+	}
+	for expr, want := range map[string][]string{
+		"/m:g/m:c/m:n[m:k = ../m:y]":         {gb + "[k='1']", gc + "[k='2']"},
+		"/m:g/m:c/m:n[m:k = number(../m:y)]": {gb + "[k='1']", gc + "[k='2']"},
+		"/m:g/m:c/m:n[m:k = last()]":         {gb + "[k='2']", gc + "[k='2']"},
+		"/m:g/m:c/m:n[m:k = 1 != 2][1]":      {gb + "[k='2']", gc + "[k='2']"},
+		"/m:g/m:e[. = position()]":           {"/m:g[k='b']/e[.='1']", "/m:g[k='b']/e[.='2']", "/m:g[k='c']/e[.='1']", "/m:g[k='c']/e[.='2']"},
+		"/m:g/m:e[. = last()]":               {"/m:g[k='b']/e[.='2']", "/m:g[k='c']/e[.='2']"},
+		"/m:g/m:c/m:n[m:k = ../m:y and 1]":   {gb + "[k='1']", gc + "[k='2']"},
+	} {
+		t.Run(expr, func(t *testing.T) { checkSelect(t, tree, expr, want) })
+	}
+}
+
+// The language is the one of the entry, not of the first one.
+func TestSelectKeyLanguage(t *testing.T) {
+	ctx := constraintContext(t, "xml", `module xml {
+ yang-version 1.1; namespace "http://www.w3.org/XML/1998/namespace"; prefix xml;
+ import ietf-yang-metadata {prefix md;}
+ md:annotation lang {type string;}
+}`, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ list g {key id; leaf id {type string;} list l {key k; ordered-by user; leaf k {type string;}}}
+}`)
+	tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{"m:g":[{"id":"a"},{"id":"b","l":[
+ {"@":{"xml:lang":"fr"},"k":"true"},{"@":{"xml:lang":"en"},"k":"false"}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tree.Close()
+	checkSelect(t, tree, "/m:g/m:l[m:k = string(lang('en'))][1]", nil)
+	checkSelect(t, tree, "/m:g/m:l[m:k != string(lang('en'))]", []string{"/m:g[id='b']/l[k='true']", "/m:g[id='b']/l[k='false']"})
+}
+
+// A search for a key sees the same nodes as any other predicate, and compares
+// the text of another node as it is.
+func TestConstraintKeyLookup(t *testing.T) {
+	for _, tc := range []struct{ name, key, value, first, second string }{
+		{"state", "type string;", "config false; type string;", "2", "1"},
+		{"state first", "type string;", "config false; type string;", "1", "2"},
+		{"text", "type uint8;", "type string;", "2", "01"},
+		{"text first", "type uint8;", "type string;", "01", "2"},
+	} {
+		for _, step := range []string{"m:l[m:k = ../m:y]", "m:l[m:k = ../m:y][1]", "m:l[m:k = ../m:y and true()]"} {
+			t.Run(tc.name+" "+step, func(t *testing.T) {
+				ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ list g {key id; ordered-by user; leaf id {type string;}
+  container c {leaf y {%s} list l {key k; leaf k {%s}}}}
+ leaf z {type string; must "not(/m:g/m:c/%[3]s)"; when "not(/m:g/m:c/%[3]s)";}
+}`, tc.value, tc.key, step))
+				tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(fmt.Sprintf(
+					`<g xmlns="urn:m"><id>a</id><c><y>%s</y><l><k>1</k></l></c></g>`+
+						`<g xmlns="urn:m"><id>b</id><c><y>%s</y><l><k>1</k></l></c></g><z xmlns="urn:m">z</z>`, tc.first, tc.second)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				tree.Close()
+			})
+		}
+	}
+}
+
+// A step waits only for the conditions of the nodes it selects.
+func TestValidateWhenBelowRoot(t *testing.T) {
+	mode := []string{
+		"text()", "self::text()", "self::text()[1]", "self::m:mode", "self::m:mode[1]", "descendant::m:mode", "descendant-or-self::m:mode[1]",
+		"ancestor-or-self::text()", "ancestor-or-self::text()[1]", "@node()", "@node()[1]", "@*", "@m:n", "@m:n[1]",
+	}
+	nothing := []string{
+		"@text()", "@text()[1]", "parent::text()", "ancestor::text()[1]", "following-sibling::text()", "preceding-sibling::text()",
+	}
+	for _, step := range slices.Concat(mode, nothing) {
+		t.Run(step, func(t *testing.T) {
+			ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m; import ietf-yang-metadata {prefix md;}
+ md:annotation n {type string;}
+ leaf mode {type string;}
+ leaf a {type empty; when %[1]q;}
+ leaf b {type empty; when %[1]q;}
+ container c {when %[1]q; leaf x {type string;}}
+}`, "not(//"+step+" = 'off')"))
+			for mode, valid := range map[string]bool{"on": true, "off": slices.Contains(nothing, step)} {
+				tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(fmt.Sprintf(
+					`{"m:mode":%[1]q,"@m:mode":{"m:n":%[1]q},"m:a":[null],"m:b":[null],"m:c":{"x":"x"}}`, mode)))
+				if tree != nil {
+					tree.Close()
+				}
+				if valid && err != nil {
+					t.Errorf("%s: %v", mode, err)
+				} else if !valid && (err == nil || !strings.Contains(err.Error(), "not satisfied")) {
+					t.Errorf("%s: want an unsatisfied condition, got %v", mode, err)
+				}
+			}
+		})
+	}
+}
+
+// A search below a container does not reach a leaf of the same name next to it.
+func TestWhenDescendantOfContainer(t *testing.T) {
+	for _, path := range []string{"//m:b", "//self::m:b", "//self::m:b[1]", "/descendant::m:b", "/descendant-or-self::m:b"} {
+		t.Run(path, func(t *testing.T) {
+			ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ container p {container q {leaf b {type string;}} leaf c {type string;}}
+ leaf b {type string; when "/m:p%s = 'on'";}
+}`, path))
+			for value, valid := range map[string]bool{"on": true, "off": false} {
+				tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(fmt.Sprintf(
+					`{"m:p":{"q":{"b":%q}},"m:b":"on"}`, value)))
+				if tree != nil {
+					tree.Close()
+				}
+				if (err == nil) != valid {
+					t.Errorf("%s: %v", value, err)
+				}
+			}
+		})
+	}
+}
+
+// The text of the element comes right after its annotations.
+func TestWhenTextAfterMetadata(t *testing.T) {
+	for _, step := range []string{"text()[1]", "node()[1]"} {
+		t.Run(step, func(t *testing.T) {
+			ctx := constraintContext(t, "m", fmt.Sprintf(`module m {
+ yang-version 1.1; namespace "urn:m"; prefix m; import ietf-yang-metadata {prefix md;}
+ md:annotation n {type string;}
+ leaf v {type string;}
+ leaf a {type string; when "/m:b = 'ok'";}
+ leaf b {type string; when "/m:v/@m:n/following::%s = 'on'";}
+}`, step))
+			tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(
+				`<v xmlns="urn:m" xmlns:m="urn:m" m:n="x">on</v><a xmlns="urn:m">a</a><b xmlns="urn:m">ok</b>`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tree.Close()
+		})
+	}
+}
+
+// Conditions with a position wait for the nodes they select, not for each other.
+func TestValidatePositionWhen(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ leaf a {type string; default a; when "count(//m:x[1]) = 2";}
+ leaf b {type string; default b; when "count(//m:x[1]) = 2";}
+ leaf c {type string; default c; when "count(//m:x/text()[1]) = 2";}
+ leaf d {type string; default d; when "count(//self::m:x[1]) = 2";}
+ leaf mode {type string;}
+ grouping g {leaf x {type string; default x;}}
+ container box {when "/m:mode = 'on'"; container in {uses g;} container out {uses g;}}
+}`)
+	for mode, want := range map[string][]string{"on": {"/m:a", "/m:b", "/m:c", "/m:d"}, "off": nil} {
+		tree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(fmt.Sprintf(`{"m:mode":%q}`, mode)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkSelect(t, tree, "/m:a | /m:b | /m:c | /m:d", want)
+		tree.Close()
 	}
 }
 

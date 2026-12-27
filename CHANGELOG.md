@@ -146,6 +146,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `instance-identifier` if the module imports another one with a prefix that is
   the name of the module in the value.
 
+- XPath in the native backend now selects the nodes that XPath 1.0 defines in
+  more cases. Existing `must` and `when` expressions and `Select` queries can
+  give a different result:
+  - A position in a predicate, such as `following::x[1]` or `//x[1]`, counts
+    the nodes found from one context node instead of the whole result. The same
+    holds for `position()` and `last()` in a predicate on a list key.
+  - `following` and `preceding` also work from a node without a sibling on
+    that side, and `preceding` leaves out ancestors.
+  - `node()` and `text()` find the text of leaves and `leaf-list` entries on
+    every axis, and an empty value has no text node. `//` works in front of both.
+  - Using `//` twice in a path no longer returns a node twice, and children of
+    nested nodes come in document order. A named step also finds children
+    inside `anydata` when its context has other nodes.
+  - `*` no longer matches the document root.
+
+  A module whose `when` has a step like `//self::name` or
+  `/top/descendant::name` no longer fails to load because of a node that the
+  step does not reach. Steps from many nodes, such as `//name/ancestor::*` or
+  `//name/following::*`, no longer slow down quadratically, and neither does
+  `[1]` if the node is close. A predicate that starts with an
+  equality, as in `l[v = /top]`, evaluates the right side only once if it does
+  not depend on the node.
+  Other steps with a position are evaluated for each context node, which can be
+  slower than before.
+
 - Native validation now resolves `when` conditions after adding defaults in the
   selected modules and before checking leafrefs. Validation during parsing uses
   the same rules as `DataTree.Validate`, including for LYB. Native XPath

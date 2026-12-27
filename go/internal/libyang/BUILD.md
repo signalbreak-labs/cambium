@@ -41,10 +41,11 @@ validation, so errors for duplicate nodes and choices carry no input line
 number. The edits also fix memory errors in XPath evaluation, for example when
 sorting nodes or reading metadata, compare metadata by the type of its
 annotation, and reject a value whose annotation has a leafref type, because the
-engine never resolves the target of such a type. A checksum on each file stops
-the build if the source changes, so review every edit when moving the pin. The
-yanglint oracle does not have these fixes. It can accept data with a false or
-unresolved `when` that the Go engine rejects, and the reverse.
+engine never resolves the target of such a type. They also correct which nodes
+a step selects and how predicates count positions. A checksum on each file
+stops the build if the source changes, so review every edit when moving the
+pin. The yanglint oracle does not have these fixes. It can accept data with a
+false or unresolved `when` that the Go engine rejects, and the reverse.
 
 The upstream build probes for XXHash. If found, the static engine uses
 the implementation in `xxhash.h` for the selected algorithm so the Go

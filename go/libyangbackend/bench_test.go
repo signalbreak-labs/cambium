@@ -275,6 +275,37 @@ func BenchmarkUnionThatChanges(bm *testing.B) {
 	}
 }
 
+// BenchmarkSelectValue compares every entry with a leaf that comes after them.
+func BenchmarkSelectValue(bm *testing.B) {
+	const entries = 4000
+	ctx := constraintContext(bm, "m", `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ list l {key k; leaf k {type string;} leaf v {type string;}}
+ leaf y {type string;}
+}`)
+	var doc strings.Builder
+	for i := range entries {
+		fmt.Fprintf(&doc, `<l xmlns="urn:m"><k>%d</k><v>%[1]d</v></l>`, i)
+	}
+	doc.WriteString(`<y xmlns="urn:m">300</y>`)
+	tree, err := ctx.Parse(cambium.FormatXML, cambium.ParseMode{Strict: true}, []byte(doc.String()))
+	if err != nil {
+		bm.Fatal(err)
+	}
+	defer tree.Close()
+	for _, expr := range []string{
+		"/m:l[m:v = /m:y]", "/m:l[m:k = number(/m:y)]", "/m:l[m:k = number(../m:y)]", "/m:l[m:v = /m:y + number(false())]",
+	} {
+		bm.Run(expr, func(bm *testing.B) {
+			for bm.Loop() {
+				if _, err := tree.Select(expr); err != nil {
+					bm.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkSelectRepeatedValue finds all the entries of a leaf-list that has one
 // value many times. They have the same hash.
 func BenchmarkSelectRepeatedValue(bm *testing.B) {
