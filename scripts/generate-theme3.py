@@ -4,7 +4,13 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from conformance_lib import add_fixture, add_enabled
+from conformance_lib import (
+    ROOT, assert_yanglint_matches_pin,
+    add_fixture, add_enabled,
+)
+
+# This script writes files of its own before the goldens.
+assert_yanglint_matches_pin(ROOT)
 
 THEME = "type-composition"
 
