@@ -538,8 +538,9 @@ if !diff.IsEmpty() {
 `*DataDiff` reports `IsEmpty`, `IsOrderedByUser`, and `Edits()` (apply-safe
 document order); each `DiffEdit` exposes `Op()` (`DiffOpCreate`, `DiffOpDelete`,
 `DiffOpReplace`), `Path()`, `Value()`, and `IsUserOrdered()`. A reorder of an
-`ordered-by user` list is reported as a single atomic edit flagged
-`IsUserOrdered()`, never decomposed into order-losing scalar replaces.
+`ordered-by user` list has one `DiffOpReplace` edit for each entry that moves,
+without a value and flagged `IsUserOrdered()`. The edits do not say where an
+entry goes. Use `DiffApply` for all of them together, or send the whole list.
 
 When both trees supply different explicit values for the same leaf,
 `Merge` **rejects the change before any mutation** with `CAMBIUM_E0003`

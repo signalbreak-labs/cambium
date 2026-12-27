@@ -1550,24 +1550,6 @@ static LY_ERR cam_read_node(const struct lyxp_set *set, const struct lyxp_set *a
 /**
  * @brief Cast nodes recursively to one string @p str.
 ]=])
-replace_once([=[
-    if ((set->root_type == LYXP_NODE_ROOT_CONFIG) && node && node->schema && (node->schema->flags & LYS_CONFIG_R)) {
-        return LY_SUCCESS;
-    }
-
-    if (!node) {
-        /* fake container */
-]=] [=[
-    if ((set->root_type == LYXP_NODE_ROOT_CONFIG) && node && node->schema && (node->schema->flags & LYS_CONFIG_R)) {
-        return LY_SUCCESS;
-    }
-    if (node && cam_when_hides(set, node)) {
-        return LY_SUCCESS;
-    }
-
-    if (!node) {
-        /* fake container */
-]=])
 # The value of a union was read as a reference whatever its type, which crashed.
 # Targets were returned in reverse, even if the expression must not see them. A
 # target that does not exist is no error, only a type can require it.
@@ -2918,25 +2900,6 @@ replace_once([=[
     assert(!set_sort(set));
 ]=])
 
-# The string of anydata had the whole document in it, and anydata without
-# content crashed.
-replace_range("            any = (struct lyd_node_any *)node;"
-              "                rc = cast_string_realloc(set->ctx, indent * 2 + strlen(line) + 1, str, used, size);" [=[
-            rc = lyd_any_value_str(node, LYD_XML, &buf);
-            LY_CHECK_ERR_RET(rc, free(buf), rc);
-
-            for (line = buf ? strtok_r(buf, "\n", &ptr) : NULL; line; line = strtok_r(NULL, "\n", &ptr)) {
-]=])
-replace_once([=[            } while ((line = strtok_r(NULL, "\n", &ptr)));]=] "            }")
-replace_once([=[
-    struct lyd_node_any *any;
-    LY_ERR rc;
-
-    if ((set->root_type == LYXP_NODE_ROOT_CONFIG)]=] [=[
-    LY_ERR rc;
-
-    if ((set->root_type == LYXP_NODE_ROOT_CONFIG)]=])
-
 # Summing stops at a node without a string value. Free the item first.
 replace_once([=[
         rc = cast_node_set_to_string(&set_item, &str);
@@ -4281,37 +4244,6 @@ replace_once([=[
 ]=])
 # An identity has the text with the prefix of the module that has the expression.
 replace_once([=[
-            value_str = lyd_get_value(node);
-
-            /* print indent */
-]=] [=[
-            LY_CHECK_RET(node->schema ? cam_identity_text(set, &((struct lyd_node_term *)node)->value, &buf) : LY_SUCCESS,
-                    LY_EMEM);
-            value_str = buf ? buf : lyd_get_value(node);
-
-            /* print indent */
-]=])
-replace_once([=[
-            LY_CHECK_RET(cast_string_realloc(set->ctx, indent * 2 + strlen(value_str) + 1, str, used, size));
-]=] [=[
-            rc = cast_string_realloc(set->ctx, indent * 2 + strlen(value_str) + 1, str, used, size);
-            LY_CHECK_ERR_RET(rc, free(buf), rc);
-]=])
-replace_once([=[
-                sprintf(*str + (*used - 1), "%s\n", value_str);
-                *used += strlen(value_str) + 1;
-            }
-
-            break;
-]=] [=[
-                sprintf(*str + (*used - 1), "%s\n", value_str);
-                *used += strlen(value_str) + 1;
-            }
-
-            free(buf);
-            break;
-]=])
-replace_once([=[
         *str = strdup(lyd_get_meta_value(set->val.meta[0].meta));
         if (!*str) {
 ]=] [=[
@@ -4349,13 +4281,19 @@ replace_once("(axis == LYXP_AXIS_CHILD) && !all_desc &&
              "(axis == LYXP_AXIS_CHILD) && !all_desc &&
             (set->type == LYXP_SET_NODE_SET) && !(options & CAM_CHECK_PARENTS)) {")
 
-# The value of an element includes the nodes below it. Wait for the ones that have
-# text and whose condition is still open. Nodes without text add nothing, not even
-# the white space around it. Conditions inside anydata and mounted data are not
-# resolved together with the rest, so there is nothing to wait for.
+# The value of an element is the text of the nodes below it (XPath 1.0, section 5.2), but
+# it had indentation, line breaks and the tags of anydata in it. Wait for the nodes that
+# have text and whose condition is still open. Conditions inside anydata and mounted data
+# are not resolved together with the rest, so there is nothing to wait for.
 replace_once([=[
+ * @param[in] indent Current indent.
+]=] "")
+replace_once("cast_string_recursive(node, set, 0, str, &used, &size)" "cast_string_recursive(node, set, str, &used, &size)")
+replace_range([=[
 static LY_ERR
-cast_string_recursive(const struct lyd_node *node, struct lyxp_set *set, uint32_t indent, char **str, uint32_t *used,
+cast_string_recursive(]=] [=[
+/**
+ * @brief Cast an element into a string.
 ]=] [=[
 static const struct lyd_node *
 cam_validated_in(const struct lyd_node *node)
@@ -4381,14 +4319,14 @@ cam_has_text(const struct lyd_node *node, const struct lyxp_set *set)
     if (cam_when_hides(set, node) ||
             ((set->root_type == LYXP_NODE_ROOT_CONFIG) && node->schema && (node->schema->flags & LYS_CONFIG_R))) {
         return 0;
-    } else if (node->schema && (node->schema->nodetype & LYD_NODE_ANY)) {
+    } else if (node->schema && (node->schema->nodetype & LYD_NODE_ANY) && !lyd_child_any(node)) {
         value = ((const struct lyd_node_any *)node)->value;
-        return ((const struct lyd_node_any *)node)->child || (value && value[0]);
+        return value && value[0];
     } else if (node->schema ? (node->schema->nodetype & LYD_NODE_TERM) : !lyd_child(node)) {
         value = lyd_get_value(node);
         return !value || value[0];
     }
-    LY_LIST_FOR(lyd_child(node), child) {
+    LY_LIST_FOR(lyd_child_any(node), child) {
         if (cam_has_text(child, set)) {
             return 1;
         }
@@ -4431,22 +4369,54 @@ cam_identity_text(const struct lyxp_set *set, struct lyd_value *value, char **te
 }
 
 static LY_ERR
-cast_string_recursive(const struct lyd_node *node, struct lyxp_set *set, uint32_t indent, char **str, uint32_t *used,
-]=])
-replace_once([=[
-    if (node && cam_when_hides(set, node)) {
+cast_string_recursive(const struct lyd_node *node, struct lyxp_set *set, char **str, uint32_t *used, uint32_t *size)
+{
+    const struct lyd_node *child = NULL;
+    enum lyxp_node_type child_type = 0;
+    const char *value;
+    char *text = NULL;
+    LY_ERR rc;
+
+    if (!node) {
+        while (!moveto_axis_node_next(&child, &child_type, NULL, set->root_type, LYXP_AXIS_CHILD, set)) {
+            LY_CHECK_RET(cast_string_recursive(child, set, str, used, size));
+        }
         return LY_SUCCESS;
     }
-]=] [=[
-    if (node && !cam_has_text(node, set)) {
+
+    if (!cam_has_text(node, set)) {
         return LY_SUCCESS;
     }
-    if (set->when_wait && node && (node != set->when_node) && node->schema && lysc_has_when(node->schema) &&
+    if (set->when_wait && (node != set->when_node) && node->schema && lysc_has_when(node->schema) &&
             !(node->flags & LYD_WHEN_TRUE) && (cam_validated_in(node) == cam_validated_in(set->when_node))) {
         return LY_EINCOMPLETE;
     }
-]=])
 
+    if (lyd_child_any(node)) {
+        LY_LIST_FOR(lyd_child_any(node), child) {
+            LY_CHECK_RET(cast_string_recursive(child, set, str, used, size));
+        }
+        return LY_SUCCESS;
+    }
+
+    if (node->schema && (node->schema->nodetype & LYD_NODE_ANY)) {
+        value = ((const struct lyd_node_any *)node)->value;
+    } else {
+        LY_CHECK_RET(node->schema ? cam_identity_text(set, &((struct lyd_node_term *)node)->value, &text) : LY_SUCCESS,
+                LY_EMEM);
+        value = text ? text : lyd_get_value(node);
+    }
+    LY_CHECK_ERR_RET(!value, LOGMEM(set->ctx), LY_EMEM);
+    rc = cast_string_realloc(set->ctx, strlen(value), str, used, size);
+    if (!rc) {
+        strcpy(*str + (*used - 1), value);
+        *used += strlen(value);
+    }
+    free(text);
+    return rc;
+}
+
+]=])
 # A string has the digits that identify a number, not one decimal. Text is only
 # a number if XPath can write it, which leaves out "1e3", "+1" and "inf".
 # Rounding used a cast to an integer, which goes toward zero.

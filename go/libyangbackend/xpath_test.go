@@ -2210,3 +2210,37 @@ func diagnosticsOf(err error) []b.Diagnostic {
 	}
 	return nil
 }
+
+// The text of a node is that of the nodes below it, without anything in between.
+func TestTextOfNodesBelow(t *testing.T) {
+	ctx := constraintContext(t, "m", `module m {yang-version 1.1; namespace "urn:m"; prefix m;
+ identity base; identity red {base base;}
+ container c {
+  leaf a {type string;} leaf b {type string;} leaf e {type empty;}
+  leaf-list n {type uint8;} list l {key k; leaf k {type string;} leaf v {type string;}}
+  container in {leaf i {type identityref {base base;}} container none {}}
+  anydata d; anyxml x;
+  must "not(in/i) or (string(.) = string(/) and starts-with(., concat(a, b)) and string(in) = 'm:red')";
+ }
+}`)
+	for doc, text := range map[string]map[string]string{
+		`<c xmlns="urn:m"><a>A</a><b>B</b><n>1</n><n>2</n><l><k>x</k><v>y</v></l><l><k>z</k></l><in><i>red</i></in><d><a>p</a><o xmlns="urn:o"><q>r</q><q/></o></d></c>`: {
+			"/": "AB12xyzm:redpr", "/m:c": "AB12xyzm:redpr", "/m:c/m:l": "xy", "/m:c/m:l[2]": "z", "/m:c/m:n": "1", "/m:c/m:in": "m:red", "/m:c/m:a": "A", "/m:c/m:d": "pr",
+		},
+		"<c xmlns=\"urn:m\"><a> A </a><e/><b>B\nC</b></c>":                    {"/m:c": " A B\nC", "/": " A B\nC", "/m:c/m:e": ""},
+		`<c xmlns="urn:m"><in/></c>`:                                          {"/m:c": "", "/m:c/m:in": "", "/m:c/m:in/m:none": "", "/": ""},
+		`<c xmlns="urn:m"><d><c><a>p</a><b>q</b><in><none/></in></c></d></c>`: {"/m:c": "pq", "/m:c/m:d": "pq"},
+		`<c xmlns="urn:m"><d/><b>B</b></c>`:                                   {"/m:c": "B", "/m:c/m:d": ""},
+	} {
+		tree, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(doc))
+		if err != nil {
+			t.Fatalf("%s: %v %+v", doc, err, diagnosticsOf(err))
+		}
+		t.Cleanup(tree.Close)
+		for node, want := range text {
+			t.Run(node+" of "+doc, func(t *testing.T) {
+				checkSelect(t, tree, fmt.Sprintf("/m:c[string(%s) = '%s']", node, want), []string{"/m:c"})
+			})
+		}
+	}
+}
