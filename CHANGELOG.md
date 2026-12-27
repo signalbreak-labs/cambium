@@ -444,7 +444,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   stays, but has no defaults if its case or its condition does not permit them.
   `Validate` keeps it too, and returns an error if new data of this kind are beside
   data of another case. It removed both the container and the data.
-- `Merge` keeps the metadata of a node if the tree has only a default for it.
+- `Merge` adds the annotations that a node of the target does not have, and keeps those
+  that it has. It dropped them if the target had the node. They are new data for
+  `Validate`.
+- `Merge` does not add defaults of the source to a leaf-list with given entries or beside
+  data of another case, and given entries replace the defaults of a leaf-list at once
+  (RFC 7950 sections 7.7.2 and 7.9.3).
+- `Validate` returns an error if new data in two cases of a choice are in the tree, also if
+  one of them is in a container or list entry that was there before (RFC 7950 section
+  8.3.1). It removed this container with the new data and returned no error.
+- `Validate` removes an empty container whose condition is false. It returned an error if
+  the container was parsed (RFC 7950 section 7.5.1).
 - `NewPath`, `SetValue` and an insert into a `UserOrderedList` replace the defaults
   of a leaf-list at once (RFC 7950 section 7.7.2). `NewPath` with the value of a default it
   returned no error, but the entry was not printed. A position in the path counts

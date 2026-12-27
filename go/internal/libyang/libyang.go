@@ -54,17 +54,24 @@ static struct lyd_node *cam_lyd_child(const struct lyd_node *node) {
 	return lyd_child(node);
 }
 
+static ly_bool cam_is_leaf(const struct lyd_node *node) {
+    return node->schema ? node->schema->nodetype == LYS_LEAF :
+        !(((const struct lyd_node_opaq *)node)->hints & (LYD_NODEHINT_LEAFLIST | LYD_NODEHINT_LIST));
+}
+
+static ly_bool cam_same_name(const struct lyd_node *node, const struct lyd_node *other) {
+    return lyd_node_module(node) == lyd_node_module(other) && !strcmp(LYD_NAME(node), LYD_NAME(other));
+}
+
 // The next node that a node from NewPath replaces: a default, or the opaque node
 // of a leaf. A leaf-list can have entries of both kinds.
 static struct lyd_node *cam_replaced(const struct lyd_node *added) {
     if (!added) return NULL;
-    ly_bool leaf = added->schema ? added->schema->nodetype == LYS_LEAF :
-        !(((const struct lyd_node_opaq *)added)->hints & (LYD_NODEHINT_LEAFLIST | LYD_NODEHINT_LIST));
+    ly_bool leaf = cam_is_leaf(added);
     if (!leaf && added->schema && (added->schema->nodetype != LYS_LEAFLIST ||
         !((const struct lysc_node_leaflist *)added->schema)->dflts)) return NULL;
     for (struct lyd_node *node = lyd_first_sibling(added); node; node = node->next) {
-        if (node != added && (node->schema ? node->flags & LYD_DEFAULT : leaf) &&
-            lyd_node_module(node) == lyd_node_module(added) && !strcmp(LYD_NAME(node), LYD_NAME(added))) return node;
+        if (node != added && (node->schema ? node->flags & LYD_DEFAULT : leaf) && cam_same_name(node, added)) return node;
     }
     return NULL;
 }
@@ -72,9 +79,10 @@ static struct lyd_node *cam_replaced(const struct lyd_node *added) {
 // Give the annotations of an opaque leaf to the node that replaces it. A valid
 // node can have only valid ones.
 static LY_ERR cam_keep_annotations(struct lyd_node *added) {
-    struct lyd_node *node = cam_replaced(added);
-    while (node && node->schema) node = node->next;
-    if (!node || (added->schema && added->schema->nodetype != LYS_LEAF)) return LY_SUCCESS;
+    if (!added || !cam_is_leaf(added)) return LY_SUCCESS;
+    struct lyd_node *node = lyd_first_sibling(added);
+    while (node && (node == added || node->schema || !cam_same_name(node, added))) node = node->next;
+    if (!node) return LY_SUCCESS;
     struct lyd_node_opaq *old = (struct lyd_node_opaq *)node;
     if (!added->schema) {
         ((struct lyd_node_opaq *)added)->attr = old->attr;

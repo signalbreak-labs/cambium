@@ -734,7 +734,7 @@ cam_resolve_when(struct lyd_node **tree, const struct lys_module *mod, struct ly
     }
     for (i = 0; i < node_when->count; ++i) {
         node = node_when->dnodes[i];
-        node->flags |= (node->flags & LYD_WHEN_TRUE) ? CAM_PREVIOUS_WHEN : 0;
+        node->flags |= ((node->flags & LYD_WHEN_TRUE) || !cam_stays(node, 0)) ? CAM_PREVIOUS_WHEN : 0;
     }
 
     unresolved = NULL;
@@ -873,6 +873,27 @@ replace_once([=[
                 new_given = 1;
                 break;
 ]=])
+# Neither is a node with new data in it: this is data for two cases (RFC 7950 section 8.3.1).
+replace_once([=[
+/**
+ * @brief Validate multiple case data existence with possible autodelete.
+]=] [=[
+/* Whether there is new data in a node, which validation has not accepted yet. */
+static ly_bool
+cam_has_new(const struct lyd_node *node)
+{
+    const struct lyd_node *child;
+
+    LY_CHECK_RET((node->flags & LYD_NEW) && cam_stays(node, 0), 1);
+    LY_LIST_FOR(lyd_child(node), child) {
+        LY_CHECK_RET(cam_has_new(child), 1);
+    }
+    return 0;
+}
+
+/**
+ * @brief Validate multiple case data existence with possible autodelete.
+]=])
 replace_once([=[
     struct lyd_node *match, *to_del;
     ly_bool found;
@@ -884,6 +905,11 @@ replace_once([=[
     if (old_case && new_case) {
         /* auto-delete old case */
 ]=] [=[
+    iter = NULL;
+    match = NULL;
+    while (old_case && new_given && (match = lys_getnext_data(match, *first, &iter, old_case, NULL))) {
+        new_given = !cam_has_new(match);
+    }
     if (old_case && new_case && !new_given) {
         LOG_LOCSET(&choic->node);
         LOGVAL(choic->module->ctx, NULL, LY_VCODE_DUPCASE, old_case->name, new_case->name);
@@ -1121,7 +1147,10 @@ cam_has_no_defaults(const struct lyd_node *node, ly_bool keep_state, ly_bool *no
 {
     *none = 0;
     LY_CHECK_RET(!(node->flags & LYD_DEFAULT) || !cam_stays(node, keep_state), LY_SUCCESS);
-    return cam_default_ended(node, lyd_first_sibling(node), none);
+    for ( ; !*none && node && (node->flags & LYD_DEFAULT); node = node->parent) {
+        LY_CHECK_RET(cam_default_ended(node, lyd_first_sibling(node), none));
+    }
+    return LY_SUCCESS;
 }
 
 uint16_t
@@ -1381,7 +1410,7 @@ ly_bool cam_has_opaque(const struct lyd_node *siblings, const struct lysc_node *
  * empty container is data of the caller, but it selects no case. */
 ly_bool cam_stays(const struct lyd_node *node, ly_bool keep_state);
 
-/* Whether a container that stays has no defaults, because its case has ended. */
+/* Whether a container that stays has no defaults, because its case or one around it has ended. */
 LY_ERR cam_has_no_defaults(const struct lyd_node *node, ly_bool keep_state, ly_bool *none);
 
 /* Mark a node as new in its tree, if it is no default. Validation has not accepted it there yet,
@@ -6886,26 +6915,138 @@ replace_once([=[
                 cam_mark_new(match_trg);
             }
 ]=])
-# A default is no data, so the metadata of the source does not give way to it.
+# The annotations of a node belong to it (RFC 7952 section 5.2.1), so they are merged too. The
+# defaults of a leaf-list are in use only without given entries (RFC 7950 section 7.7.2).
 replace_once([=[
-    if (match_trg) {
-        /* call callback */
+/**
+ * @brief Merge a source sibling into target siblings.
 ]=] [=[
-    if (match_trg && match_trg->schema && (match_trg->flags & LYD_DEFAULT) && !match_trg->meta) {
-        LY_LIST_FOR(sibling_src->meta, meta) {
-            LY_CHECK_RET(lyd_dup_meta_single(meta, match_trg, NULL));
+/* The module of the annotation that an attribute names. */
+static const struct lys_module *
+cam_attr_module(const struct ly_ctx *ctx, const struct lyd_attr *attr)
+{
+    LY_CHECK_RET(!attr->name.module_ns, NULL);
+    return (attr->format == LY_VALUE_XML) ? ly_ctx_get_module_implemented_ns(ctx, attr->name.module_ns) :
+           ly_ctx_get_module_implemented(ctx, attr->name.module_name);
+}
+
+/* Add the annotations that a node does not have. They are new data. */
+static LY_ERR
+cam_merge_annotations(struct lyd_node *trg, const struct lyd_node *src)
+{
+    const struct ly_ctx *ctx = LYD_CTX(trg);
+    const struct lyd_meta *meta, *old_meta;
+    const struct lyd_attr *attr, *old_attr;
+
+    if (!src->schema) {
+        LY_LIST_FOR(((const struct lyd_node_opaq *)src)->attr, attr) {
+            for (old_attr = ((struct lyd_node_opaq *)trg)->attr; old_attr; old_attr = old_attr->next) {
+                if ((old_attr->name.name == attr->name.name) &&
+                        (cam_attr_module(ctx, old_attr) == cam_attr_module(ctx, attr))) {
+                    break;
+                }
+            }
+            LY_CHECK_RET(old_attr ? LY_SUCCESS : lyd_dup_attr_single(attr, trg, NULL));
+        }
+        return LY_SUCCESS;
+    }
+    LY_LIST_FOR(src->meta, meta) {
+        for (old_meta = trg->meta; old_meta && (old_meta->annotation != meta->annotation); old_meta = old_meta->next) {}
+        if (!old_meta) {
+            LY_CHECK_RET(lyd_dup_meta_single(meta, trg, NULL));
+            cam_mark_new(trg);
         }
     }
-    if (match_trg) {
-        /* call callback */
+    return LY_SUCCESS;
+}
+
+/* Remove the default entries of a leaf-list from the target if a given one is merged. */
+static void
+cam_replace_defaults(struct lyd_node **first_trg, const struct lyd_node *src)
+{
+    const struct lyd_node *iter;
+    struct lyd_node *next, *trg;
+
+    LY_LIST_FOR(src, iter) {
+        if (iter->schema != src->schema) {
+            return;
+        } else if (!(iter->flags & LYD_DEFAULT)) {
+            break;
+        }
+    }
+    if (!iter || lyd_find_sibling_schema(*first_trg, src->schema, &trg)) {
+        return;
+    }
+    for ( ; trg && (trg->schema == src->schema); trg = next) {
+        next = trg->next;
+        if (trg->flags & LYD_DEFAULT) {
+            if ((trg == *first_trg) && !trg->parent) {
+                *first_trg = next;
+            }
+            lyd_free_tree(trg);
+        }
+    }
+}
+
+/* Whether two nodes are in different cases of a choice. */
+static ly_bool
+cam_other_case(const struct lysc_node *node1, const struct lysc_node *node2)
+{
+    const struct lysc_node *case1, *case2;
+
+    for (case1 = node1->parent; case1 && (case1->nodetype & (LYS_CASE | LYS_CHOICE)); case1 = case1->parent) {
+        for (case2 = node2->parent; case2 && (case2->nodetype & (LYS_CASE | LYS_CHOICE)); case2 = case2->parent) {
+            LY_CHECK_RET((case1 != case2) && (case1->nodetype == LYS_CASE) && (case1->parent == case2->parent), 1);
+        }
+    }
+    return 0;
+}
+
+/* Whether the target has given data in place of a default node: entries of the same leaf-list
+ * or nodes of another case. */
+static ly_bool
+cam_has_given(const struct lyd_node *siblings, const struct lysc_node *schema)
+{
+    const struct lyd_node *iter;
+
+    if ((schema->nodetype != LYS_LEAFLIST) && !(schema->parent && (schema->parent->nodetype == LYS_CASE))) {
+        return 0;
+    }
+    LY_LIST_FOR(siblings, iter) {
+        if (iter->schema && !(iter->flags & LYD_DEFAULT) &&
+                (((iter->schema == schema) && (schema->nodetype == LYS_LEAFLIST)) || cam_other_case(iter->schema, schema))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * @brief Merge a source sibling into target siblings.
 ]=])
 replace_once([=[
-    struct lyd_node_opaq *opaq_trg, *opaq_src;
-    const struct lyd_node_any *any;
+    sibling_src = *sibling_src_p;
+    if (!sibling_src->schema) {
 ]=] [=[
-    struct lyd_node_opaq *opaq_trg, *opaq_src;
-    const struct lyd_meta *meta;
-    const struct lyd_node_any *any;
+    sibling_src = *sibling_src_p;
+    if (!cam_stays(sibling_src, 0) && !(options & LYD_MERGE_DEFAULTS) &&
+            cam_has_given(*first_trg, sibling_src->schema)) {
+        return LY_SUCCESS;
+    }
+    if (sibling_src->schema && (sibling_src->schema->nodetype == LYS_LEAFLIST) &&
+            (!sibling_src->prev->next || (sibling_src->prev->schema != sibling_src->schema))) {
+        cam_replace_defaults(first_trg, sibling_src);
+    }
+    if (!sibling_src->schema) {
+]=])
+replace_once([=[
+    if (match_trg) {
+        /* call callback */
+]=] [=[
+    if (match_trg) {
+        LY_CHECK_RET(cam_merge_annotations(match_trg, sibling_src));
+
+        /* call callback */
 ]=])
 # Validation passes the first node of a module, not that of the whole data, to search only
 # there. A default without a node to insert before was put after the module before this one.

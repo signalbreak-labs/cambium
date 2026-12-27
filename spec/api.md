@@ -1453,8 +1453,11 @@ Backend/data-tier fixtures where both sides have a comparable backend.
   A node has no defaults if its condition or that of an ancestor is false (sections 7.6.1 and 7.7.2).
   A given entry replaces the defaults of its leaf-list at once. Opaque nodes come after all other siblings.
   Data of another tree (`merge`, list inserts, `Slice`, `unlink_path`) and changed values are new data for
-  validation. So a false condition of such a node is an error (section 8.3.1), and only a node that was
-  valid in this tree before is removed (section 8.2).
+  validation, until the next one has checked them, successfully or not. A false condition of a new node is
+  an error (section 8.3.1). If the condition of a node was true before, the node is removed with all nodes
+  in it (section 8.2). New data in one case of a choice remove the older data of the other cases (sections
+  7.9 and 8.2). New data in two cases are an error, also if one of them is in a container that was there
+  before (section 8.3.1).
   The native Go backend's `DataTree.Slice(paths)` copies the union of exact
   instance subtrees and their ancestor chains, including ancestor keys, into
   an independent tree. Preserve source order, metadata and selected subtree
@@ -1514,7 +1517,8 @@ Backend/data-tier fixtures where both sides have a comparable backend.
 - **G · Diff / merge / dup (Backend/data tier).** `diff`/`diff_apply`/`merge`/`duplicate`. `DataDiff` flags
   `is_ordered_by_user` edits and preserves libyang's `yang:insert` metadata so a consumer carries
   user-ordered changes **atomically**, never as N scalar updates (I6). `merge` preserves user-ordered
-  order; a conflicting leaf value is an error. This is instance-data diffing; schema/module diffing
+  order; a conflicting leaf value is an error. It adds the annotations that a node of the target does not
+  have, and keeps those that it has. Implicit nodes of the source do not replace given ones of the target. This is instance-data diffing; schema/module diffing
   is part of the Schema-IR tier contract above.
 - **H · Typed-struct codegen.** `generate(ctx, module, opts)` emits typed structs + a per-struct
   field-order manifest (keys-first, declaration order) and a **native** serializer (D-4).
