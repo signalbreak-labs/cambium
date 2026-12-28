@@ -13,8 +13,6 @@ import (
 // Example parses generic instance data against a schema and reads it back, with
 // no libyang and no cgo. The input members arrive out of schema order; the data
 // tree normalizes them to schema declaration order (z before a) on the way out.
-//
-// datatree is experimental: its API and value representation will change.
 func Example() {
 	const src = `module dt {
   namespace "urn:dt";

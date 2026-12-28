@@ -59,7 +59,7 @@ func TestYangParseRawStatementPreservesCrossKindOrder(t *testing.T) {
 }
 
 func TestPureGoNoCGODependencyClosure(t *testing.T) {
-	cmd := exec.Command("go", "list", "-deps", "./cambium", "./codegen", "./compat")
+	cmd := exec.Command("go", "list", "-deps", "./cambium", "./codegen", "./compat", "./datatree")
 	cmd.Dir = filepath.Join(repoRoot(t), "go")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	out, err := cmd.CombinedOutput()
@@ -75,7 +75,7 @@ func TestPureGoNoCGODependencyClosure(t *testing.T) {
 		}
 	}
 
-	cmd = exec.Command("go", "list", "-deps", "-f", "{{if .CgoFiles}}{{.ImportPath}} {{.CgoFiles}}{{end}}", "./cambium", "./codegen", "./compat")
+	cmd = exec.Command("go", "list", "-deps", "-f", "{{if .CgoFiles}}{{.ImportPath}} {{.CgoFiles}}{{end}}", "./cambium", "./codegen", "./compat", "./datatree")
 	cmd.Dir = filepath.Join(repoRoot(t), "go")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	out, err = cmd.CombinedOutput()
@@ -85,7 +85,12 @@ func TestPureGoNoCGODependencyClosure(t *testing.T) {
 	if strings.TrimSpace(string(out)) != "" {
 		t.Fatalf("default dependency closure contains packages with cgo files:\n%s", out)
 	}
-	assertNoImportC(t, filepath.Join(repoRoot(t), "go", "cambium"), filepath.Join(repoRoot(t), "go", "codegen"), filepath.Join(repoRoot(t), "go", "compat"))
+	assertNoImportC(t,
+		filepath.Join(repoRoot(t), "go", "cambium"),
+		filepath.Join(repoRoot(t), "go", "codegen"),
+		filepath.Join(repoRoot(t), "go", "compat"),
+		filepath.Join(repoRoot(t), "go", "datatree"),
+	)
 }
 
 func TestDefaultPackageHasNoCGOTaggedTests(t *testing.T) {
@@ -114,6 +119,7 @@ func TestPureGoDefaultPackagesDoNotImportUnsafe(t *testing.T) {
 		filepath.Join(root, "go", "cambium"),
 		filepath.Join(root, "go", "codegen"),
 		filepath.Join(root, "go", "compat"),
+		filepath.Join(root, "go", "datatree"),
 	} {
 		pkg := parsePackageFiles(t, dir)
 		for _, file := range pkg.files {
@@ -127,7 +133,7 @@ func TestPureGoDefaultPackagesDoNotImportUnsafe(t *testing.T) {
 }
 
 func TestPureGoNoGoyangDependencyClosure(t *testing.T) {
-	cmd := exec.Command("go", "list", "-deps", "./cambium", "./codegen", "./compat")
+	cmd := exec.Command("go", "list", "-deps", "./cambium", "./codegen", "./compat", "./datatree")
 	cmd.Dir = filepath.Join(repoRoot(t), "go")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	out, err := cmd.CombinedOutput()
@@ -209,6 +215,7 @@ func TestPureGoPublicSurfaceDoesNotExposeBackendHandles(t *testing.T) {
 		filepath.Join(root, "go", "cambium"),
 		filepath.Join(root, "go", "codegen"),
 		filepath.Join(root, "go", "compat"),
+		filepath.Join(root, "go", "datatree"),
 	}
 
 	for _, dir := range scanDirs {
@@ -809,6 +816,7 @@ import (
 
 	"github.com/signalbreak-labs/cambium/go/cambium"
 	"github.com/signalbreak-labs/cambium/go/compat"
+	"github.com/signalbreak-labs/cambium/go/datatree"
 )
 
 func main() {
@@ -852,6 +860,25 @@ func main() {
 	}
 	if got != want {
 		fmt.Fprintf(os.Stderr, "children = %s, want %s\n", got, want)
+		os.Exit(1)
+	}
+	tree, err := datatree.Parse(mod, datatree.FormatJSONIETF, []byte(` + "`" + `{"cambium-pure-go-smoke:root":{"a":["x"],"middle":{"value":2},"z":"1"}}` + "`" + `))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "datatree Parse failed: %v\n", err)
+		os.Exit(1)
+	}
+	if err := tree.Validate(); err != nil {
+		fmt.Fprintf(os.Stderr, "datatree Validate failed: %v\n", err)
+		os.Exit(1)
+	}
+	dtOut, err := tree.Serialize(datatree.FormatJSONIETF)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "datatree Serialize failed: %v\n", err)
+		os.Exit(1)
+	}
+	const wantDT = ` + "`" + `{"cambium-pure-go-smoke:root":{"z":"1","middle":{"value":2},"a":["x"]}}` + "`" + `
+	if string(dtOut) != wantDT {
+		fmt.Fprintf(os.Stderr, "datatree JSON = %s, want %s\n", dtOut, wantDT)
 		os.Exit(1)
 	}
 	entry := compat.FromModule(mod)

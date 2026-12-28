@@ -12,7 +12,7 @@ stays cgo-free. For the structural "why it's shaped this way" treatment, read
 | Tier | Packages | cgo? | What it does | Stability |
 |---|---|---|---|---|
 | **Schema-IR** | `cambium`, `codegen`, `compat` | no | parse YANG → ordered schema IR, introspect, schema-level static validation, typed-struct codegen | stable |
-| **Pure-Go data tree** | `datatree` | no | generic data: parse/serialize JSON_IETF + XML, validate, defaults — without libyang (primary active focus) | **experimental** |
+| **Pure-Go data tree** | `datatree`, `gnmi` (pure-Go helper) | no | generic data: parse/serialize JSON_IETF + XML, ops, opaque, metadata, with-defaults, validation, defaults, CRUD, positional handles, `Diff`/`Merge`, gNMI I6 — without libyang | **stable** |
 | **libyang backend** | `libyangbackend` | yes | frozen cgo data engine: parse/validate/serialize/diff/merge/LYB ([ADR 0007](../adr/0007-deprecate-libyangbackend-focus-datatree.md)) | **deprecated (frozen)** |
 
 ## Which tier do I need?
@@ -28,12 +28,10 @@ Start from what you are trying to do, not from a package name.
   [schema introspection](../guides/schema-introspection.md) and
   [codegen](../guides/codegen.md) guides.
 
-- **"I need to parse, validate, and serialize generic instance data."** → All
-  new data-tier investment is in the pure-Go **`datatree` tier** (experimental,
-  cgo-free). It parses/serializes JSON_IETF and XML and validates without a C
-  toolchain, though its API and value representation will still change and it
-  does not yet cover opaque XML `anydata`/`anyxml`, RPC/action/notification data,
-  or the full XPath function set. See the
+- **"I need to parse, validate, and serialize generic instance data."** → Use the
+  stable pure-Go **`datatree` tier** (`CGO_ENABLED=0`), plus
+  `go/gnmi.JSONIETFAtomicUpdateTree` for atomic gNMI JSON_IETF updates (I6). No
+  C toolchain required. See the
   [pure-Go data tree guide](../guides/data-tree-pure-go.md) and
   [roadmap](../contributing/roadmap.md).
 
@@ -58,11 +56,11 @@ Start from what you are trying to do, not from a package name.
    (cambium/codegen/compat)    the frozen oracle during transition?
    pure Go, no cgo                 │
                           ┌────────┴─────────┐
-                        YES                  NO — active focus
+                        YES                  NO — primary data tier
                          │                   (pure Go, cgo-free)
                   libyang backend                  │
                (deprecated, frozen;          datatree tier
-                removed at parity)           (experimental)
+                pending removal)               (stable)
 ```
 
 ## What the cgo boundary costs

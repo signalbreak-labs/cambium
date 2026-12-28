@@ -105,20 +105,20 @@ existence), and generate typed structs with native order-correct XML/JSON_IETF
 toolchain, no cgo build. Guarantees **I2/I3/I4** at the schema level. The cgo-free
 import closure is machine-enforced by `scripts/check-go-default-pure.sh`.
 
-### Pure-Go data tree tier — experimental, `CGO_ENABLED=0`
+### Pure-Go data tree tier — stable, `CGO_ENABLED=0`
 
-Package `datatree`. A generic, cgo-free data tree: parse and serialize JSON_IETF
-and XML, validate (mandatory, cardinality, uniqueness, leafref existence,
-`must`/`when` over a growing XPath subset), preserve opaque `anydata`/`anyxml` in
-JSON_IETF, and apply defaults — all without libyang.
-For its supported constructs it preserves **I1/I2/I3/I5**.
-
-> **Experimental.** `datatree`'s public API and internal value representation **will
-> change**, and its scope is narrower than the libyang backend (opaque
-> `anydata`/`anyxml` are JSON_IETF-only, no RPC/action/notification data, partial
-> XPath). Do not depend on its API yet — the
-> [pure-Go data tree guide](guides/data-tree-pure-go.md) has the exact supported
-> surface and [the roadmap](contributing/roadmap.md) tracks status.
+Package `datatree` (plus the pure-Go `go/gnmi.JSONIETFAtomicUpdateTree` helper).
+A generic, cgo-free data tree: parse and serialize JSON_IETF and XML,
+operations (RPC/action/notification), structured opaque `anydata`/`anyxml`, RFC
+7952 metadata annotations, RFC 6243 with-defaults output modes, validation
+(mandatory, cardinality, uniqueness, predicated leafrefs, `must`/`when` over
+XPath 1.0 + YANG 1.1, opt-in `StrictValidation`), defaults, mutable
+path-addressed CRUD, generation-checked `NodeRef` handles, positional
+`ordered-by user` handles, `Select`, `Slice`, `Diff`/`DiffApply`/`Merge`, and
+atomic gNMI JSON_IETF updates — all without libyang. Guarantees
+**I1/I2/I3/I4/I5/I6**. See the
+[pure-Go data tree guide](guides/data-tree-pure-go.md) and
+[the roadmap](contributing/roadmap.md).
 
 ### libyang data backend tier — deprecated (frozen), requires cgo
 
@@ -139,10 +139,9 @@ backend-tier `go/gnmi` helper carries **I6** as one atomic JSON_IETF payload
 value without adding a gNMI client or transport.
 
 **Choosing a tier.** Schema and codegen only → Schema-IR tier, no C build. All
-new generic data-tree development → the pure-Go `datatree` tier (still
-experimental, primary active focus). The deprecated, frozen libyang backend is
-kept only for existing consumers and as a temporary differential oracle until
-`datatree` reaches parity ([ADR 0007](adr/0007-deprecate-libyangbackend-focus-datatree.md)).
+generic data-tree workflows → the stable pure-Go `datatree` tier (`CGO_ENABLED=0`).
+The deprecated, frozen libyang backend is kept temporarily pending CI workflow
+cutover and removal ([ADR 0007](adr/0007-deprecate-libyangbackend-focus-datatree.md)).
 
 ## Relationship to goyang
 
