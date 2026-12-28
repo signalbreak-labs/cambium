@@ -468,12 +468,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   order, non-canonical value and RFC 7952 annotation string spellings, short/empty/all-null
   leaf-list `@name` metadata arrays, empty child list/leaf-list arrays, and valid RFC 7952
   annotations for XPath and XML round-trips) round-trip (including LYB), diff and merge
-  verbatim (reconciling descendant annotations on merge and refusing duplicate literal `"@"`
-  conflicts without mutating the target, updating leaf-list/list-key values in place via
-  `SetValue`/`NewPath` without reordering arrays or disturbing untouched descendants,
-  replacing or refusing conflicting literal JSON members on `NewPath` without duplicate
-  member names, clearing raw value spellings on `SetValue`/`NewPath` updates, and restoring
-  canonical child ordering when unlinking subtrees out of `anyxml`), quoted JSON `int64`/`uint64` strings with leading zeros parse
+  verbatim (reconciling descendant annotations on merge and refusing duplicate literal
+  `"@"`/`"@name"` or opaque-downgrade annotation conflicts without mutating the target,
+  updating leaf-list/list-key values in place via `SetValue`/`NewPath` without reordering
+  arrays or disturbing untouched descendants, preserving leaf-list metadata array length
+  across moves, inserts, and removals, replacing or refusing conflicting literal JSON
+  members on `NewPath` including `Opaque` updates without overwriting unrelated unprefixed
+  members or emitting duplicate member names, keeping empty child list/leaf-list arrays and
+  paired empty metadata arrays invisible to XPath/XML and stripping them when unlinking
+  subtrees out of `anyxml`, clearing raw value spellings on `SetValue`/`NewPath` updates,
+  and restoring canonical child ordering when unlinking subtrees out of `anyxml`), quoted JSON `int64`/`uint64` strings with leading zeros parse
   as decimal integers rather than octal (RFC 7951 section 6.1, RFC 7950 section 9.2.1),
   XML serialization rejects non-XML member names
   and raw JSON arrays cleanly, `anydata` annotations serialize inside `"@"` (RFC 7952
