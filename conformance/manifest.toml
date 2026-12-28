@@ -3374,6 +3374,7 @@ input = "fixtures/linkage-deviation-delete/input.xml"
 input-format = "xml"
 serialize-defaults = "all"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/linkage-deviation-delete/output.xml"
 json = "golden/linkage-deviation-delete/output.json"
@@ -3386,6 +3387,7 @@ input = "fixtures/linkage-refine-default/input.xml"
 input-format = "xml"
 serialize-defaults = "all"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/linkage-refine-default/output.xml"
 json = "golden/linkage-refine-default/output.json"
@@ -3398,6 +3400,7 @@ input = "fixtures/linkage-deviation-replace-default-config/input.xml"
 input-format = "xml"
 serialize-defaults = "all"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/linkage-deviation-replace-default-config/output.xml"
 json = "golden/linkage-deviation-replace-default-config/output.json"

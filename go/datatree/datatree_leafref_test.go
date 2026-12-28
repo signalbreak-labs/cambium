@@ -371,9 +371,19 @@ func TestValidateLeafRefPredicatesDefaults(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tree := parseModules(t, mods, datatree.FormatJSONIETF, tc.data)
-			err := tree.ValidateWithOptions(opts)
-			if v, ok := errors.AsType[*datatree.ValidationError](err); !ok || len(v.Violations) != 1 || !strings.Contains(v.Violations[0], "no matching instance") {
+			before, err := tree.Serialize(datatree.FormatJSONIETF)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tree.ValidateWithOptions(opts); err != nil {
 				t.Fatalf("validation before applying defaults: %v", err)
+			}
+			after, err := tree.Serialize(datatree.FormatJSONIETF)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(before) != string(after) {
+				t.Fatalf("ValidateWithOptions mutated tree: before=%s after=%s", before, after)
 			}
 			if err := tree.ApplyDefaults(); err != nil {
 				t.Fatal(err)

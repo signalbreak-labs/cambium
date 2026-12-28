@@ -48,7 +48,8 @@ type openValue struct {
 // openDefault is a default of which it is not known whether it is in use.
 type openDefault struct {
 	question
-	stored *leafValue // in the tree
+	stored *leafValue // in the tree (leaves and leaf-lists)
+	node   *node      // in the tree (absent non-presence containers)
 }
 
 // wait notes that the current result depends on q.

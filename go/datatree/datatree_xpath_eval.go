@@ -35,6 +35,7 @@ type xnode struct {
 	open      *openValue   // nil once the value has been decided (see dataView.settle)
 	inUse     *openDefault // for a default, nil once it has been decided whether it is in use
 	absent    bool         // a default that is not in use
+	added     bool         // materialized default leaf/leaf-list or absent NP container
 
 	name      string
 	ns        string // namespace URI
@@ -248,19 +249,22 @@ func (v *dataView) build(level *schemaLevel, data []*node, parent *xnode) []*xno
 		case sn.IsLeaf(), sn.IsLeafList():
 			first := len(out)
 			if sn.IsLeaf() && !v.isDropped(dn.value) {
-				out = append(out, v.newLeaf(sn, &dn.value, parent, i))
+				out = append(out, v.newLeaf(sn, &dn.value, parent, i, dn.added))
 			}
 			for j := range dn.values {
 				if !v.isDropped(dn.values[j]) {
-					out = append(out, v.newLeaf(sn, &dn.values[j], parent, i))
+					out = append(out, v.newLeaf(sn, &dn.values[j], parent, i, dn.added))
 				}
 			}
 			if v.filling && dn.added {
 				v.addDefaults(sn, dn, out[first:])
 			}
 		case sn.IsContainer():
-			xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i}
+			xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i, added: dn.added}
 			xn.kids = v.build(v.schema.level(sn), dn.children, xn)
+			if v.filling && dn.added && len(conditions(sn)) > 0 {
+				v.addDefaultContainer(sn, dn, xn)
+			}
 			out = append(out, xn)
 		case sn.IsList():
 			for _, entry := range dn.entries {
@@ -281,8 +285,28 @@ func (v *dataView) build(level *schemaLevel, data []*node, parent *xnode) []*xno
 // closeDefault).
 func (v *dataView) isDropped(value leafValue) bool { return v.forms != nil && value.isZero() }
 
-func (v *dataView) newLeaf(sn cambium.SchemaNodeRef, value *leafValue, parent *xnode, at int) *xnode {
-	n := &xnode{name: sn.Name(), ns: sn.Namespace(), leaf: true, schema: sn, hasSchema: true, parent: parent, at: at}
+// pruneAbsentXNodes removes nodes marked absent by settle recursively,
+// returning whether any node was removed.
+func pruneAbsentXNodes(n *xnode) bool {
+	removed := false
+	out := n.kids[:0]
+	for _, k := range n.kids {
+		if k.absent {
+			removed = true
+			continue
+		}
+		if pruneAbsentXNodes(k) {
+			removed = true
+		}
+		out = append(out, k)
+	}
+	clear(n.kids[len(out):])
+	n.kids = out
+	return removed
+}
+
+func (v *dataView) newLeaf(sn cambium.SchemaNodeRef, value *leafValue, parent *xnode, at int, added bool) *xnode {
+	n := &xnode{name: sn.Name(), ns: sn.Namespace(), leaf: true, schema: sn, hasSchema: true, parent: parent, at: at, added: added}
 	if v.forms != nil {
 		value = v.again(n, value)
 	}
@@ -1180,7 +1204,7 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 	var more, all int64
 	mayBe := func(n *xnode, q *question) {
 		ev.wait(q)
-		if leaves {
+		if leaves || !n.leaf {
 			more = earlier(more, n.place())
 		}
 		all = earlier(all, n.place())
@@ -1243,6 +1267,10 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 			}
 			var walk func(n *xnode) error
 			walk = func(n *xnode) error {
+				if !n.leaf && n.inUse != nil {
+					mayBe(n, &n.inUse.question)
+					return nil
+				}
 				if err := add(n); err != nil {
 					return err
 				}

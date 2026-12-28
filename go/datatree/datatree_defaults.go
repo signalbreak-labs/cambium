@@ -84,9 +84,10 @@ func cloneNodes(nodes []*node) []*node {
 // defaulter adds all defaults to a tree that may be in use. Then dataView.settle decides
 // about them, and prune drops the others.
 type defaulter struct {
-	schema *schemaSet
-	open   bool            // some may not be in use
-	empty  map[*node]*node // given leaf-lists without values, by the default in their place
+	schema        *schemaSet
+	open          bool            // some may not be in use
+	materializeNP bool            // materialize absent non-presence containers (validation view only)
+	empty         map[*node]*node // given leaf-lists without values, by the default in their place
 }
 
 func (d *defaulter) level(schema []cambium.SchemaNodeRef, data []*node) ([]*node, error) {
@@ -108,7 +109,7 @@ func (d *defaulter) appendDefaults(out []*node, schema []cambium.SchemaNodeRef, 
 						return nil, err
 					}
 				} else {
-					out = appendCaseData(out, c, present, ok)
+					out = appendCaseData(out, c, present, ok || d.materializeNP)
 				}
 			}
 			continue
@@ -119,6 +120,14 @@ func (d *defaulter) appendDefaults(out []*node, schema []cambium.SchemaNodeRef, 
 				return nil, err
 			}
 			out = append(out, dn)
+			continue
+		}
+		if d.materializeNP && sn.IsContainer() && !sn.IsPresenceContainer() {
+			added, err := d.defaultContainer(sn)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, added)
 			continue
 		}
 		added, err := d.defaultNode(sn)
@@ -175,6 +184,40 @@ func (d *defaulter) below(sn cambium.SchemaNodeRef, dn *node) error {
 	return nil
 }
 
+// defaultContainer returns a synthetic non-presence container with all
+// active-candidate defaults and nested non-presence containers below it.
+func (d *defaulter) defaultContainer(sn cambium.SchemaNodeRef) (*node, error) {
+	n := newNode(sn)
+	n.kind = kindContainer
+	n.added = true
+	var err error
+	if n.children, err = d.level(levelSchema(sn), nil); err != nil {
+		return nil, err
+	}
+	d.open = d.open || len(conditions(sn)) > 0
+	return n, nil
+}
+
+// validationView returns a settled view containing active defaults and active
+// absent non-presence containers without mutating t.
+func (t *Tree) validationView() (*dataView, error) {
+	filled := *t
+	d := defaulter{schema: t.schema, materializeNP: true}
+	var err error
+	if filled.roots, err = d.level(topLevelSchema(t.schema.bound...), cloneNodes(t.roots)); err != nil {
+		return nil, err
+	}
+	view, err := filled.view(true)
+	if err != nil {
+		return nil, err
+	}
+	if pruneAbsentXNodes(view.root) {
+		view.root.setOrder(orderGap)
+		clear(view.sets)
+	}
+	return view, nil
+}
+
 // defaultNode returns a node with the default of an absent leaf or leaf-list, or nil if
 // it has none.
 func (d *defaulter) defaultNode(sn cambium.SchemaNodeRef) (*node, error) {
@@ -227,10 +270,27 @@ func (v *dataView) addDefaults(sn cambium.SchemaNodeRef, dn *node, leaves []*xno
 	}
 }
 
-// tryDefault decides whether a default is in use, if it can: its conditions hold, and it
-// is none of the values before it in a leaf-list.
+// addDefaultContainer registers a conditional absent non-presence container
+// whose when conditions decide whether it and its subtree exist.
+func (v *dataView) addDefaultContainer(_ cambium.SchemaNodeRef, dn *node, xn *xnode) {
+	try := func() error { return v.tryDefault(xn, nil) }
+	xn.inUse = &openDefault{question: question{try: try, ofDefault: true}, node: dn}
+	v.defaults = append(v.defaults, xn)
+}
+
+// tryDefault decides whether a default is in use, if it can: its parent exists,
+// its conditions hold, and it is none of the values before it in a leaf-list.
 func (v *dataView) tryDefault(n *xnode, before []*xnode) error {
-	inUse, err := conditionsHold(v, n.parent, n.schema)
+	inUse := v.presence(n.parent)
+	if inUse == missing {
+		v.closeDefault(n, false)
+		return nil
+	}
+	if inUse == undecided {
+		return nil
+	}
+	var err error
+	inUse, err = conditionsHold(v, n.parent, n.schema)
 	if err != nil {
 		return err
 	}
@@ -254,19 +314,47 @@ func (v *dataView) tryDefault(n *xnode, before []*xnode) error {
 	return nil
 }
 
-// closeDefault notes whether a default is in use. If not, its value in the tree is a mark
-// for prune.
+// closeDefault notes whether a default is in use. If not, its value (or node)
+// in the tree is marked for prune and any descendants are marked absent.
 func (v *dataView) closeDefault(n *xnode, inUse bool) {
 	open := n.inUse
 	n.inUse, n.absent = nil, !inUse
 	if n.absent {
-		*open.stored = leafValue{}
+		if open.stored != nil {
+			*open.stored = leafValue{}
+		}
+		if open.node != nil {
+			open.node.dropped = true
+		}
 		if n.open != nil {
 			v.finish(&n.open.question)
 			n.open = nil
 		}
+		v.markSubtreeAbsent(n)
 	}
 	v.finish(&open.question)
+}
+
+func (v *dataView) markSubtreeAbsent(n *xnode) {
+	for _, k := range n.kids {
+		k.absent = true
+		if k.inUse != nil {
+			open := k.inUse
+			k.inUse = nil
+			if open.stored != nil {
+				*open.stored = leafValue{}
+			}
+			if open.node != nil {
+				open.node.dropped = true
+			}
+			v.finish(&open.question)
+		}
+		if k.open != nil {
+			v.finish(&k.open.question)
+			k.open = nil
+		}
+		v.markSubtreeAbsent(k)
+	}
 }
 
 // prune returns the nodes without the defaults that are not in use.
@@ -274,6 +362,9 @@ func (d *defaulter) prune(nodes []*node) []*node {
 	out := nodes[:0]
 	notInUse := func(value leafValue) bool { return value.isZero() }
 	for _, n := range nodes {
+		if n.added && n.dropped {
+			continue
+		}
 		n.children = d.prune(n.children)
 		for i, entry := range n.entries {
 			n.entries[i] = d.prune(entry)
@@ -292,11 +383,12 @@ func (d *defaulter) prune(nodes []*node) []*node {
 }
 
 // defaultValue returns the canonical value of a leaf or leaf-list default,
-// resolving its prefixes in the module that declared it.
+// resolving its prefixes in the module or submodule that declared it.
 func (s *schemaSet) defaultValue(sn cambium.SchemaNodeRef, def cambium.DefaultValue) (leafValue, error) {
-	source := def.SourceModule()
-	if source.Name() == "" {
-		source = sn.Module()
+	scope := def.PrefixScope()
+	fallback := def.SourceModule()
+	if fallback.Name() == "" {
+		fallback = sn.Module()
 	}
-	return s.readLeaf(sn, valueReader{names: s.names(sn.Module(), defaultScope{module: source}), in: rawInput{wire: rawText, text: def.Value()}, isDefault: true})
+	return s.readLeaf(sn, valueReader{names: s.names(sn.Module(), defaultScope{scope: scope, fallback: fallback}), in: rawInput{wire: rawText, text: def.Value()}, isDefault: true})
 }

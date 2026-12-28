@@ -43,11 +43,12 @@ type ValidationOptions struct {
 // cause preserved. Any prior ordinary violations are joined to that error.
 //
 // Constraints follow the data tree RFC 7950 describes: only the case of a
-// choice whose data exists is validated, and a non-presence container exists
-// whenever its parent does, so the constraints below an absent one still apply
-// (libyang instantiates it). Values are compared in canonical form. The top
-// level of every module the tree is bound to is checked, with or without data
-// in the document (see ParseModules).
+// choice whose data exists is validated, a non-presence container exists
+// whenever its parent does, so the constraints below an absent one still apply,
+// and must, when, leafref, and instance-identifier checks see active schema
+// defaults and absent non-presence containers without mutating the tree.
+// Values are compared in canonical form. The top level of every module the tree
+// is bound to is checked, with or without data in the document (see ParseModules).
 //
 // Validate silently skips any must/when expression, leafref path or
 // instance-identifier check it does not support. Examples include explicit
@@ -65,7 +66,7 @@ func (t *Tree) Validate() error {
 // A leafref path evaluation error stops validation before the must/when pass.
 // Earlier ordinary violations are joined to the evaluation error.
 func (t *Tree) ValidateWithOptions(opts ValidationOptions) error {
-	view, err := t.view(false)
+	view, err := t.validationView()
 	if err != nil {
 		return err
 	}
@@ -116,7 +117,7 @@ func (v *validator) nodes(parent *xnode, schema []cambium.SchemaNodeRef, present
 		}
 		childPath := path + "/" + sn.Name()
 		dn := present.node(sn)
-		if dn == nil || !instantiated(dn) {
+		if dn == nil || dn.added || !instantiated(dn) {
 			if err := v.missing(parent, sn, childPath); err != nil {
 				return err
 			}
@@ -125,11 +126,9 @@ func (v *validator) nodes(parent *xnode, schema []cambium.SchemaNodeRef, present
 		switch {
 		case sn.IsList():
 			checkElements(sn, len(dn.entries), childPath, v.out)
-			checkListKeys(sn, dn, childPath, v.out)
 			listNodes := matchingChildXNodes(parent, sn)
-			if err := v.checkUnique(sn, dn, listNodes, childPath); err != nil {
-				return err
-			}
+			checkListKeys(sn, dn, listNodes, childPath, v.out)
+			v.checkUnique(sn, dn, listNodes, childPath)
 			for i, entry := range dn.entries {
 				var listParent *xnode
 				if i < len(listNodes) {
@@ -143,7 +142,7 @@ func (v *validator) nodes(parent *xnode, schema []cambium.SchemaNodeRef, present
 			checkElements(sn, len(dn.values), childPath, v.out)
 			if sn.RepresentsConfigurationData() {
 				// RFC 7950 §7.7.1: state leaf-lists may repeat a value.
-				checkLeafListUnique(dn, childPath, v.out)
+				checkLeafListUnique(dn, matchingChildXNodes(parent, sn), childPath, v.out)
 			}
 			fallthrough
 		case sn.IsLeaf():
@@ -168,12 +167,16 @@ func (v *validator) leafValues(parent *xnode, sn cambium.SchemaNodeRef, dn *node
 		values = []leafValue{dn.value}
 	}
 	var referring []*xnode
-	if t.leafRef != nil {
-		if referring = matchingChildXNodes(parent, sn); len(referring) != len(values) {
-			return fmt.Errorf("%s: cannot locate referring instances for leafref path %q", path, t.leafRef.text)
-		}
+	if t.leafRef != nil || len(values) > 0 {
+		referring = matchingChildXNodes(parent, sn)
+	}
+	if t.leafRef != nil && len(referring) != len(values) {
+		return fmt.Errorf("%s: cannot locate referring instances for leafref path %q", path, t.leafRef.text)
 	}
 	for i, value := range values {
+		if len(referring) == len(values) {
+			value = referring[i].leafValue
+		}
 		valuePath := path
 		if sn.IsLeafList() {
 			valuePath = fmt.Sprintf("%s[%d]", path, i)
@@ -225,8 +228,25 @@ func (v *validator) missing(parent *xnode, sn cambium.SchemaNodeRef, path string
 	if minE, ok := sn.MinElements(); ok && minE > 0 {
 		v.report("%s has 0 entries, fewer than min-elements %d", path, minE)
 	}
+	if sn.IsLeaf() || sn.IsLeafList() {
+		if t := v.schema.leafType(sn); t.leafRef != nil {
+			for i, defNode := range matchingChildXNodes(parent, sn) {
+				valuePath := path
+				if sn.IsLeafList() {
+					valuePath = fmt.Sprintf("%s[%d]", path, i)
+				}
+				if err := v.checkLeafRef(defNode, t.leafRef, valuePath); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	if sn.IsContainer() && !sn.IsPresenceContainer() {
-		if err := v.level(dummyMissingNode(parent, sn), levelSchema(sn), nil, path); err != nil {
+		childXNode := firstMatchingChildXNode(parent, sn)
+		if childXNode == nil {
+			childXNode = dummyMissingNode(parent, sn)
+		}
+		if err := v.level(childXNode, levelSchema(sn), nil, path); err != nil {
 			return err
 		}
 	}
@@ -352,7 +372,7 @@ func checkElements(sn cambium.SchemaNodeRef, count int, path string, out *[]stri
 // checkListKeys verifies every list entry carries all key leaves and that the
 // key tuples are unique across entries (invariant-neutral: key order in the
 // tuple follows key-statement order, and entries are not reordered).
-func checkListKeys(sn cambium.SchemaNodeRef, dn *node, path string, out *[]string) {
+func checkListKeys(sn cambium.SchemaNodeRef, dn *node, listNodes []*xnode, path string, out *[]string) {
 	keys := childRefs(sn.ListKeys())
 	if len(keys) == 0 {
 		return
@@ -365,6 +385,10 @@ func checkListKeys(sn cambium.SchemaNodeRef, dn *node, path string, out *[]strin
 		for _, e := range entry {
 			byKey[dataNodeKey(e)] = e
 		}
+		var listParent *xnode
+		if i < len(listNodes) {
+			listParent = listNodes[i]
+		}
 		tuple := make([]string, 0, len(keys))
 		var joined strings.Builder
 		complete := true
@@ -375,8 +399,12 @@ func checkListKeys(sn cambium.SchemaNodeRef, dn *node, path string, out *[]strin
 				complete = false
 				continue
 			}
-			tuple = append(tuple, string(encodeLeafJSON(kn.value, k)))
-			joined.WriteString(kn.value.key() + "\x00")
+			val := kn.value
+			if xn := listParent.leafNamed(schemaNodeKey(k)); xn != nil {
+				val = xn.leafValue
+			}
+			tuple = append(tuple, string(encodeLeafJSON(val, k)))
+			joined.WriteString(val.key() + "\x00")
 		}
 		if !complete {
 			continue
@@ -388,9 +416,12 @@ func checkListKeys(sn cambium.SchemaNodeRef, dn *node, path string, out *[]strin
 	}
 }
 
-func checkLeafListUnique(dn *node, path string, out *[]string) {
+func checkLeafListUnique(dn *node, settled []*xnode, path string, out *[]string) {
 	seen := make(map[string]bool, len(dn.values))
 	for i, v := range dn.values {
+		if len(settled) == len(dn.values) {
+			v = settled[i].leafValue
+		}
 		value := v.key()
 		if seen[value] {
 			*out = append(*out, fmt.Sprintf("%s[%d] has a duplicate leaf-list value", path, i))

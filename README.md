@@ -132,7 +132,7 @@ differential conformance oracle pending removal once `datatree` reaches full
 parity ([ADR 0007](docs/adr/0007-deprecate-libyangbackend-focus-datatree.md)).
 All active data-tier work is focused on the pure-Go `datatree` tier, which is
 still **experimental** — its API and value representation will change; its
-supported subset (191/222 data cases) is gated against the frozen backend by a
+supported subset (194/222 data cases) is gated against the frozen backend by a
 differential conformance lane. Current work and known gaps are tracked in
 [docs/contributing/roadmap.md](docs/contributing/roadmap.md). gNMI support is a
 deliberately small, payload-only helper (`go/gnmi`): it emits `ordered-by user`

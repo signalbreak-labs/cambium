@@ -14,9 +14,9 @@ import (
 // values, must differ between all entries in which every referenced leaf
 // exists or has a default value in use. Entries are compared in list order and
 // each duplicate entry is reported against the first entry it repeats.
-func (v *validator) checkUnique(list cambium.SchemaNodeRef, dn *node, listNodes []*xnode, path string) error {
+func (v *validator) checkUnique(list cambium.SchemaNodeRef, dn *node, listNodes []*xnode, path string) {
 	if len(dn.entries) < 2 {
-		return nil
+		return
 	}
 	for _, u := range list.UniqueConstraints() {
 		leafs := u.Leafs()
@@ -30,10 +30,7 @@ func (v *validator) checkUnique(list cambium.SchemaNodeRef, dn *node, listNodes 
 			if i < len(listNodes) {
 				entryNode = listNodes[i]
 			}
-			tuple, ok, err := v.uniqueTuple(list, leafs, entry, entryNode)
-			if err != nil {
-				return err
-			}
+			tuple, ok := v.uniqueTuple(list, leafs, entry, entryNode)
 			if !ok {
 				continue // an entry missing a referenced leaf is not constrained
 			}
@@ -44,25 +41,21 @@ func (v *validator) checkUnique(list cambium.SchemaNodeRef, dn *node, listNodes 
 			seen[tuple] = i
 		}
 	}
-	return nil
 }
 
 // uniqueTuple returns the comparison key of an entry's unique leaf values, or
 // false when one of the leaves has no value in the entry.
-func (v *validator) uniqueTuple(list cambium.SchemaNodeRef, leafs []cambium.SchemaNodeRef, entry []*node, entryNode *xnode) (value string, present bool, err error) {
+func (v *validator) uniqueTuple(list cambium.SchemaNodeRef, leafs []cambium.SchemaNodeRef, entry []*node, entryNode *xnode) (value string, present bool) {
 	var b strings.Builder
 	for _, leaf := range leafs {
-		value, ok, err := v.entryLeafValue(list, leaf, entry, entryNode)
-		if err != nil {
-			return "", false, err
-		}
+		value, ok := v.entryLeafValue(list, leaf, entry, entryNode)
 		if !ok {
-			return "", false, nil
+			return "", false
 		}
 		b.WriteString(value)
 		b.WriteByte(0)
 	}
-	return b.String(), true, nil
+	return b.String(), true
 }
 
 // entryLeafValue returns the comparison key of a descendant leaf's value in a
@@ -70,7 +63,7 @@ func (v *validator) uniqueTuple(list cambium.SchemaNodeRef, leafs []cambium.Sche
 // use (RFC 7950 §7.6.1) — every container on the way exists or is a
 // non-presence one, every case on the way is the effective case of its
 // choice, and the when conditions of the absent nodes hold.
-func (v *validator) entryLeafValue(list, leaf cambium.SchemaNodeRef, entry []*node, entryNode *xnode) (value string, present bool, err error) {
+func (v *validator) entryLeafValue(list, leaf cambium.SchemaNodeRef, entry []*node, entryNode *xnode) (value string, present bool) {
 	data, parent := entry, entryNode
 	chain := schemaChainBelow(list, leaf)
 	for i, sn := range chain {
@@ -78,7 +71,7 @@ func (v *validator) entryLeafValue(list, leaf cambium.SchemaNodeRef, entry []*no
 			// The next node on the way is one of the choice's cases (see
 			// choiceCases); it must be the one in effect.
 			if c, ok := effectiveCase(sn, indexLevel(data)); !ok || i+1 == len(chain) || c != chain[i+1] {
-				return "", false, nil
+				return "", false
 			}
 			continue
 		}
@@ -92,41 +85,33 @@ func (v *validator) entryLeafValue(list, leaf cambium.SchemaNodeRef, entry []*no
 				break
 			}
 		}
-		if n != nil {
+		if n != nil && !n.added {
 			if sn.IsLeaf() {
-				return n.value.key(), true, nil
+				if xn := firstMatchingChildXNode(parent, sn); xn != nil {
+					return xn.key(), true
+				}
+				return n.value.key(), true
 			}
 			data, parent = n.children, firstMatchingChildXNode(parent, sn)
 			continue
 		}
-		active, err := schemaNodeActiveForMissing(v.view, parent, sn)
-		if err != nil {
-			return "", false, err
-		}
-		if !active {
-			return "", false, nil
-		}
 		if sn.IsLeaf() {
-			def, ok := sn.DefaultEntry()
-			if !ok {
-				return "", false, nil
+			xn := firstMatchingChildXNode(parent, sn)
+			if xn == nil {
+				return "", false
 			}
-			value, err := v.schema.defaultValue(sn, def)
-			if err != nil {
-				return "", false, err
-			}
-			readings, err := v.view.read(dummyMissingNode(parent, sn), value.allReadings())
-			if err != nil {
-				return "", false, err
-			}
-			return readings[0].key(), true, nil
+			return xn.key(), true
 		}
 		if !sn.IsContainer() || sn.IsPresenceContainer() {
-			return "", false, nil
+			return "", false
 		}
-		data, parent = nil, dummyMissingNode(parent, sn)
+		xn := firstMatchingChildXNode(parent, sn)
+		if xn == nil {
+			return "", false
+		}
+		data, parent = nil, xn
 	}
-	return "", false, nil
+	return "", false
 }
 
 // schemaChainBelow returns the schema nodes from just below ancestor down to

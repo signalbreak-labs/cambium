@@ -1599,6 +1599,14 @@ func (m *moduleData) sourceRootForStatement(st *yangparse.Statement) *yangparse.
 	for parent := m.statementParents[top]; parent != nil; parent = m.statementParents[top] {
 		top = parent
 	}
+	if top == m.stmt {
+		return m.stmt
+	}
+	for _, sub := range m.submodules {
+		if sub.stmt != nil && top == sub.stmt {
+			return sub.stmt
+		}
+	}
 	if m.stmt != nil {
 		for _, child := range m.stmt.SubStatements() {
 			if child == top {
@@ -3434,7 +3442,11 @@ func validateIdentityRefDefaultValue(n *schemaNodeData, def DefaultValue, resolv
 	if source == nil {
 		return fmt.Errorf("default %q is not valid for identityref %s %q", value, nodeStatementKeyword(n), n.name)
 	}
-	id := source.identityForQNameFrom(value, n.stmt)
+	from := n.stmt
+	if def.scope.root != nil && def.scope.module == source {
+		from = def.scope.root
+	}
+	id := source.identityForQNameFrom(value, from)
 	// RFC 7950 §9.10.2: a value must be derived from every required base;
 	// a base itself is not one of its own derived identities.
 	if id == nil || !identityStrictlyDerivedFromAll(id, resolved.Bases()) {
@@ -3456,7 +3468,7 @@ func validateIdentityRefDefaultValue(n *schemaNodeData, def DefaultValue, resolv
 		// The node is instantiated in an implemented module, so its default
 		// implements the identity's module even when the grouping or
 		// typedef that wrote it belongs to an import-only module.
-		if source.ctx != nil && source.ctx.refImplemented && source.resolveSourceQNameModuleFrom(value, n.stmt) == idModule {
+		if source.ctx != nil && source.ctx.refImplemented && source.resolveSourceQNameModuleFrom(value, from) == idModule {
 			source.ctx.markImplemented(idModule)
 		}
 		if !idModule.implemented {
@@ -4330,6 +4342,26 @@ func (s PrefixScope) PrefixOf(m Module) (string, bool) {
 	return "", false
 }
 
+// Imports returns the import statements declared in this scope's module or
+// submodule, in declaration order.
+func (s PrefixScope) Imports() []Import {
+	if s.module == nil || s.root == nil {
+		return nil
+	}
+	imps := direct(s.root, "import")
+	out := make([]Import, 0, len(imps))
+	for _, imp := range imps {
+		out = append(out, Import{
+			Prefix:      childArg(imp, "prefix"),
+			Name:        imp.Argument,
+			Revision:    childArg(imp, "revision-date"),
+			description: childArg(imp, "description"),
+			reference:   childArg(imp, "reference"),
+		})
+	}
+	return out
+}
+
 // DeviatedBy returns the names of modules that deviate this module.
 func (m Module) DeviatedBy() []string {
 	if m.mod == nil {
@@ -4509,6 +4541,7 @@ func (i Identity) Derived() []Identity {
 type DefaultValue struct {
 	value        string
 	sourceModule *moduleData
+	scope        PrefixScope
 	origin       DefaultOrigin
 }
 
@@ -4553,6 +4586,18 @@ func (d DefaultValue) SourceModule() Module {
 		return Module{}
 	}
 	return Module{mod: d.sourceModule}
+}
+
+// PrefixScope returns the lexical prefix scope of the module or submodule
+// whose statement supplied the default.
+func (d DefaultValue) PrefixScope() PrefixScope {
+	if d.scope.module != nil {
+		return d.scope
+	}
+	if d.sourceModule != nil {
+		return PrefixScope{module: d.sourceModule, root: d.sourceModule.stmt}
+	}
+	return PrefixScope{}
 }
 
 func (d DefaultValue) sourceOr(fallback *moduleData) *moduleData {
@@ -6078,7 +6123,7 @@ func (m *moduleData) lookupScopedGrouping(name string, from *yangparse.Statement
 func defaultValuesFor(m *moduleData, st *yangparse.Statement) []DefaultValue {
 	var out []DefaultValue
 	for _, d := range direct(st, "default") {
-		out = append(out, DefaultValue{value: d.Argument, sourceModule: m})
+		out = append(out, DefaultValue{value: d.Argument, sourceModule: m, scope: m.prefixScope(d)})
 	}
 	if len(out) > 0 {
 		return out

@@ -245,8 +245,8 @@ var wideCases = map[string]func(n int) (schema, doc string){
 		return `module m {
  yang-version 1.1; namespace "urn:m"; prefix m;
  identity base; identity i1 {base base;} identity i2 {base base;}
- leaf-list l {type union {type enumeration {enum i1;} type identityref {base base;} type string;}}
-}`, `{"m:l":[` + repeated(`"m:i1"`, n) + `]}`
+ leaf-list l {config false; type union {type enumeration {enum i1;} type identityref {base base;} type string;}}
+}`, `{"m:l":[` + strings.TrimSuffix(strings.Repeat(`"m:i1",`, n), ",") + `]}`
 	},
 	"open keys": func(n int) (schema, doc string) {
 		return `module m {

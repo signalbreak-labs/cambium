@@ -321,9 +321,10 @@ Within the supported subset, validation applies the following RFC 7950 rules.
 Defaults are in use as RFC 7950 §7.6.1 and §7.9.3 define: in a choice, only in
 the case whose data exists or, when no case has data, in the default case
 (recursively through nested choices). `ordered-by system` leaf-list defaults are
-put in canonical order. In `Validate`, `must` and `when` do not yet see default values
-or absent non-presence containers the way libyang, which instantiates them before
-validating, does.
+put in canonical order. `Validate` evaluates `must`, `when`, `leafref`, and
+`instance-identifier` checks against active default values and active absent
+non-presence containers without mutating the tree (and resolves default value
+prefixes in the defining module or submodule).
 
 ### Unions
 

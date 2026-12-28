@@ -76,7 +76,7 @@ func applyRefine(source *moduleData, n *schemaNodeData, refine *yangparse.Statem
 		return
 	}
 	if len(defaults) == 1 {
-		n.defaults = []DefaultValue{{value: defaults[0].Argument, sourceModule: source, origin: DefaultOriginRefine}}
+		n.defaults = []DefaultValue{{value: defaults[0].Argument, sourceModule: source, scope: source.prefixScope(defaults[0]), origin: DefaultOriginRefine}}
 	}
 	if description := n.singletonProperty(refine, "description"); description != nil && n.textMetadataPropertyAllowed(description) {
 		n.description = description.Argument
@@ -629,7 +629,7 @@ func (m *moduleData) addDeviationProperty(target *schemaNodeData, prop *yangpars
 			target.recordSchemaError(fmt.Errorf("deviate add default %q for %q already exists at %s", prop.Argument, target.name, prop.Location()))
 			return
 		}
-		target.defaults = append(target.defaults, DefaultValue{value: prop.Argument, sourceModule: m, origin: DefaultOriginDeviation})
+		target.defaults = append(target.defaults, DefaultValue{value: prop.Argument, sourceModule: m, scope: m.prefixScope(prop), origin: DefaultOriginDeviation})
 	case "units":
 		if !target.unitsPropertyAllowed(prop) {
 			return
@@ -692,7 +692,7 @@ func (m *moduleData) replaceDeviationProperty(target *schemaNodeData, prop *yang
 			target.recordSchemaError(fmt.Errorf("deviate replace default for %q has no existing default at %s", target.name, prop.Location()))
 			return
 		}
-		target.defaults = []DefaultValue{{value: prop.Argument, sourceModule: m, origin: DefaultOriginDeviation}}
+		target.defaults = []DefaultValue{{value: prop.Argument, sourceModule: m, scope: m.prefixScope(prop), origin: DefaultOriginDeviation}}
 	case "units":
 		if !target.unitsPropertyAllowed(prop) {
 			return
