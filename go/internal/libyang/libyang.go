@@ -72,6 +72,7 @@ const struct lysc_node *cam_anyxml_opaq_snode(const struct lyd_node *opaq);
 const struct lysc_node *cam_opaque_schema(const struct lyd_node *parent_trg, const struct lyd_node *src);
 ly_bool cam_opaq_matches_schema(const struct lyd_node *opaq, const struct lysc_node *schema);
 LY_ERR cam_check_unlink_tree(const struct lyd_node *node);
+LY_ERR cam_check_insert_into_anyxml(const struct lyd_node *node);
 
 static ly_bool cam_anyxml_has_dup_inst(const struct lyd_node *first_sib, const struct lyd_node *candidate) {
     if (!candidate || !candidate->schema || lysc_is_dup_inst_list(candidate->schema)) return 0;
@@ -84,9 +85,11 @@ static ly_bool cam_anyxml_has_dup_inst(const struct lyd_node *first_sib, const s
     return 0;
 }
 
-static const struct lysc_node *cam_anyxml_leaf_schema(const struct lyd_node *node) {
-    if (!node || !cam_tree_in_anyxml(lyd_parent(node))) return NULL;
-    const struct lysc_node *s = node->schema ? node->schema : cam_anyxml_opaq_snode(node);
+static const struct lysc_node *cam_leaf_schema(const struct lyd_node *node) {
+    if (!node) return NULL;
+    if (node->schema) return (node->schema->nodetype == LYS_LEAF) ? node->schema : NULL;
+    const struct lysc_node *s = cam_anyxml_opaq_snode(node);
+    if (!s) s = cam_opaque_schema(lyd_parent(node), node);
     return (s && s->nodetype == LYS_LEAF) ? s : NULL;
 }
 
@@ -118,13 +121,12 @@ static ly_bool cam_same_name(const struct lyd_node *node, const struct lyd_node 
 static struct lyd_node *cam_replaced(const struct lyd_node *added) {
     if (!added) return NULL;
     ly_bool leaf = cam_is_leaf(added);
-    ly_bool anyxml_leaf = cam_anyxml_leaf_schema(added) != NULL;
+    ly_bool schema_leaf = cam_leaf_schema(added) != NULL;
     const struct lysc_node *any_arr_snode = NULL;
-    if (cam_tree_in_anyxml(lyd_parent(added))) {
-        const struct lysc_node *s = added->schema ? added->schema : cam_anyxml_opaq_snode(added);
-        if (s && (s->nodetype & (LYS_LIST | LYS_LEAFLIST))) {
-            any_arr_snode = s;
-        }
+    const struct lysc_node *s = added->schema ? added->schema : cam_anyxml_opaq_snode(added);
+    if (!s && !added->schema) s = cam_opaque_schema(lyd_parent(added), added);
+    if (s && (s->nodetype & (LYS_LIST | LYS_LEAFLIST))) {
+        any_arr_snode = s;
     }
     if (!leaf && !any_arr_snode && added->schema && (added->schema->nodetype != LYS_LEAFLIST ||
         !((const struct lysc_node_leaflist *)added->schema)->dflts)) return NULL;
@@ -132,7 +134,7 @@ static struct lyd_node *cam_replaced(const struct lyd_node *added) {
         if (node == added) continue;
         if (any_arr_snode && !node->schema && cam_is_empty_json_array_opaq(node) &&
             cam_opaq_matches_schema(node, any_arr_snode)) return node;
-        if ((node->schema ? node->flags & LYD_DEFAULT : (leaf && (anyxml_leaf || cam_is_leaf(node)))) &&
+        if ((node->schema ? node->flags & LYD_DEFAULT : (leaf && (schema_leaf || cam_is_leaf(node)))) &&
             cam_same_name(node, added)) return node;
     }
     return NULL;
@@ -142,9 +144,9 @@ static struct lyd_node *cam_replaced(const struct lyd_node *added) {
 // node can have only valid ones.
 static LY_ERR cam_keep_annotations(struct lyd_node *added) {
     if (!added || !cam_is_leaf(added)) return LY_SUCCESS;
-    ly_bool anyxml_leaf = cam_anyxml_leaf_schema(added) != NULL;
+    ly_bool schema_leaf = cam_leaf_schema(added) != NULL;
     struct lyd_node *node = lyd_first_sibling(added);
-    while (node && (node == added || node->schema || (!anyxml_leaf && !cam_is_leaf(node)) || !cam_same_name(node, added))) node = node->next;
+    while (node && (node == added || node->schema || (!schema_leaf && !cam_is_leaf(node)) || !cam_same_name(node, added))) node = node->next;
     if (!node) return LY_SUCCESS;
     struct lyd_node_opaq *old = (struct lyd_node_opaq *)node;
     if (!added->schema) {
@@ -2001,6 +2003,10 @@ func (l *RawUserOrderedList) take(entry *RawDataTree) (*C.struct_lyd_node, error
 	}
 	if C.cam_tree_in_anyxml(C.cam_lyd_parent(l.entry)) != 0 && C.cam_anyxml_has_dup_inst(l.entry, node) != 0 {
 		return nil, errors.New("duplicate instance in anyxml list")
+	}
+	if C.cam_tree_in_anyxml(C.cam_lyd_parent(l.entry)) != 0 && C.cam_tree_in_anyxml(C.cam_lyd_parent(node)) == 0 &&
+		C.cam_check_insert_into_anyxml(node) != C.LY_SUCCESS {
+		return nil, errors.New("conflicting JSON member names in anyxml list entry")
 	}
 	C.cam_mark_tree(node, 1)
 	entry.intoRaw()
