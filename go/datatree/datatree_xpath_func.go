@@ -383,13 +383,23 @@ func (ev *evaluator) derefTargets(n *xnode, ref *leafRef) (xval, error) {
 		if err != nil {
 			return xval{}, err
 		}
+		targets.places = ref.places
 		allowed := make([]*nodeSet, len(ref.keys))
 		for i := range ref.keys {
 			if allowed[i], err = ev.selected(n, &ref.keys[i].value); err != nil {
 				return xval{}, err
 			}
 		}
-		for _, cand := range targets.nodes {
+		pool := targets.nodes
+		if len(targets.nodes) > fewNodes {
+			texts := make([]*textSet, len(ref.places))
+			for i, leaves := range allowed {
+				texts[i] = leaves.leafTexts()
+			}
+			texts[len(allowed)] = n.leafValue.textSet()
+			pool = ev.withTexts(targets, texts)
+		}
+		for _, cand := range pool {
 			ok := exists
 			for i := 0; i < len(allowed) && ok != missing; i++ {
 				key := ref.places[i].of(cand)

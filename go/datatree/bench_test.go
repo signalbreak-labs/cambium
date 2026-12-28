@@ -321,6 +321,45 @@ var wideCases = map[string]func(n int) (schema, doc string){
  container c {` + s.String() + ` leaf last {type string;}}
 }`, `{"m:c":{"last":"x"}}`
 	},
+	"xpath key predicate": func(n int) (schema, doc string) {
+		count := n / 3
+		entries := make([]string, count)
+		for i := range count {
+			if i+1 < count {
+				entries[i] = fmt.Sprintf(`{"k":"k%04d","next":"k%04d","v":"ok"}`, i, i+1)
+			} else {
+				entries[i] = fmt.Sprintf(`{"k":"k%04d","v":"ok"}`, i)
+			}
+		}
+		return `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ list l {key k; leaf k {type string;} leaf next {type string;} leaf v {type string;}
+  must "not(m:next) or /m:l[m:k=current()/m:next]/m:v = 'ok'";}
+}`, fmt.Sprintf(`{"m:l":[%s]}`, strings.Join(entries, ","))
+	},
+	"xpath composite key predicate": func(n int) (schema, doc string) {
+		return `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ list a {key "j k"; leaf j {type string;} leaf k {type string;} leaf v {type string;}}
+ list l {key k; leaf j {type string;} leaf k {type string;}
+  must "/m:a[m:j=current()/m:j][m:k=current()/m:k]/m:v = 'ok'";}
+}`, fmt.Sprintf(`{"m:a":[%s],"m:l":[%s]}`, repeated(`{"j":"j","k":"v%04d","v":"ok"}`, n/6), repeated(`{"j":"j","k":"v%04d"}`, n/6))
+	},
+	"xpath deref lookup": func(n int) (schema, doc string) {
+		count := n / 6
+		a := make([]string, count)
+		l := make([]string, count)
+		for i := range count {
+			a[i] = fmt.Sprintf(`{"k":"v%04d","v":"ok"}`, i)
+			l[i] = fmt.Sprintf(`{"k":"v%04d","ref":"v%04d"}`, i, i)
+		}
+		return `module m {
+ yang-version 1.1; namespace "urn:m"; prefix m;
+ list a {key k; leaf k {type string;} leaf v {type string;}}
+ list l {key k; leaf k {type string;} leaf ref {type leafref {path "/m:a/m:k";}}
+  must "deref(m:ref)/../m:v = 'ok'";}
+}`, fmt.Sprintf(`{"m:a":[%s],"m:l":[%s]}`, strings.Join(a, ","), strings.Join(l, ","))
+	},
 	"absent containers": func(n int) (schema, doc string) {
 		var s strings.Builder
 		s.WriteString(`module m {yang-version 1.1; namespace "urn:m"; prefix m;`)
@@ -361,6 +400,7 @@ func TestValidateWideAllocations(t *testing.T) {
 		"keys that both neighbours decide", "leafref with open selectors", "leafrefs with settled selectors",
 		"instance-identifiers", "instance-identifiers in a union", "instance-identifiers with one unresolved", "instance-identifiers, all unresolved",
 		"conditions on defaults", "open keys", "names in anydata", "identities",
+		"xpath key predicate", "xpath composite key predicate", "xpath deref lookup",
 	} {
 		allocs := func(n int) map[string]float64 {
 			schema, doc := wideCases[name](n)
@@ -392,9 +432,8 @@ func TestValidateWideAllocations(t *testing.T) {
 	}
 }
 
-// A condition that looks for an entry by its key takes time for each entry of the list. But
-// no condition may be evaluated again and again because it depends on a long chain of
-// other ones, or because some of them form circles.
+// Conditions that look up list entries by key must scale linearly in ApplyDefaults,
+// and no condition may be evaluated repeatedly along a chain or inside circles.
 func TestApplyDefaultsAllocations(t *testing.T) {
 	for name, tc := range map[string]struct {
 		leaves  string
@@ -434,9 +473,9 @@ func TestApplyDefaultsAllocations(t *testing.T) {
 				}
 			})
 		}
-		few, many := allocs(30), allocs(120)
-		if many > 16*few {
-			t.Errorf("%s: %.0f allocations for 30 entries, %.0f for 120", name, few, many)
+		few, many := allocs(100), allocs(800)
+		if many > 12*few {
+			t.Errorf("%s: %.0f allocations for 100 entries, %.0f for 800", name, few, many)
 		}
 	}
 }
