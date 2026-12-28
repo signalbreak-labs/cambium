@@ -411,7 +411,7 @@ func writeXMLNode(b *bytes.Buffer, schema *schemaSet, n *node, parentNS string) 
 			text, decls := xmlLeafText(v, n.schema.Module())
 			writeXMLLeaf(b, n, parentNS, text, decls)
 		}
-	case kindContainer:
+	case kindContainer, kindRPC, kindAction, kindNotification:
 		writeXMLOpen(b, n, parentNS)
 		for _, c := range n.children {
 			if err := writeXMLNode(b, schema, c, n.namespace); err != nil {

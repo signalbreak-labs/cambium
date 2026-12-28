@@ -41,6 +41,7 @@ type xnode struct {
 	leaf      bool
 	hasSchema bool
 	isText    bool // the text node of a leaf, which is its parent
+	isOp      bool // RPC, action, or notification root in an operation tree
 	schema    cambium.SchemaNodeRef
 	parent    *xnode
 	kids      []*xnode
@@ -202,6 +203,7 @@ type dataView struct {
 	leaves map[*leafValue]*xnode
 
 	// The state of settle.
+	opType   OpType
 	filling  bool        // the tree has all defaults, also those that may not be in use
 	strict   bool        // return ErrUnsupportedValidation instead of skipping
 	open     []*xnode    // the leaves with a value that is a question
@@ -215,6 +217,7 @@ type dataView struct {
 // ApplyDefaults has added all defaults, and still has to decide which ones are in use.
 func (t *Tree) view(filling bool) (*dataView, error) {
 	v := newDataView(t.schema)
+	v.opType = t.opType
 	v.filling = filling
 	if err := v.fill(t.roots); err != nil {
 		return nil, err
@@ -247,11 +250,62 @@ func newDataView(schema *schemaSet) *dataView {
 
 // fill adds the nodes of a tree to an empty view, and settles everything.
 func (v *dataView) fill(roots []*node) error {
-	v.root.kids = v.build(v.schema.level(cambium.SchemaNodeRef{}), roots, v.root)
+	if v.opType != OpTypeData {
+		v.root.kids = v.buildOp(v.schema.opLevel(cambium.SchemaNodeRef{}, v.opType), roots, v.root)
+	} else {
+		v.root.kids = v.build(v.schema.level(cambium.SchemaNodeRef{}), roots, v.root)
+	}
 	v.root.setOrder(orderGap)
 	err := v.settle()
 	v.filling = false
 	return err
+}
+
+func (v *dataView) buildOp(level *schemaLevel, data []*node, parent *xnode) []*xnode {
+	present := make(map[nodeKey]*node, len(data))
+	for _, d := range data {
+		present[dataNodeKey(d)] = d
+	}
+	parent.level = level
+	var out []*xnode
+	for i, sn := range level.nodes {
+		dn := present[schemaNodeKey(sn)]
+		if dn == nil {
+			continue
+		}
+		switch {
+		case sn.IsRPC(), sn.IsAction(), sn.IsNotification():
+			xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: dn.opPayload, hasSchema: true, parent: parent, at: i, isOp: true}
+			xn.kids = v.build(v.schema.level(dn.opPayload), dn.children, xn)
+			out = append(out, xn)
+		case sn.IsLeaf(), sn.IsLeafList():
+			first := len(out)
+			if sn.IsLeaf() && !v.isDropped(dn.value) {
+				out = append(out, v.newLeaf(sn, &dn.value, parent, i, dn.added))
+			}
+			for j := range dn.values {
+				if !v.isDropped(dn.values[j]) {
+					out = append(out, v.newLeaf(sn, &dn.values[j], parent, i, dn.added))
+				}
+			}
+			if v.filling && dn.added {
+				v.addDefaults(sn, dn, out[first:])
+			}
+		case sn.IsContainer():
+			xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i, added: dn.added}
+			xn.kids = v.buildOp(v.schema.opLevel(sn, v.opType), dn.children, xn)
+			out = append(out, xn)
+		case sn.IsList():
+			for _, entry := range dn.entries {
+				xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i}
+				xn.kids = v.buildOp(v.schema.opLevel(sn, v.opType), entry, xn)
+				out = append(out, xn)
+			}
+		case sn.IsAnyData(), sn.IsAnyXML():
+			out = append(out, &xnode{any: dn.any, name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i})
+		}
+	}
+	return out
 }
 
 // build returns the children of parent for a level, parallel to the schema, so

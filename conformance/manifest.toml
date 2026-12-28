@@ -210,6 +210,7 @@ input = "fixtures/rpc-order/input.xml"
 input-format = "xml"
 op-type = "rpc"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/rpc-order/output.xml"
 json = "golden/rpc-order/output.json"
@@ -3416,6 +3417,7 @@ input = "fixtures/rpc-input-only/input.xml"
 input-format = "xml"
 op-type = "rpc"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/rpc-input-only/output.xml"
 json = "golden/rpc-input-only/output.json"
@@ -3428,6 +3430,7 @@ input = "fixtures/rpc-output-only/input.xml"
 input-format = "xml"
 op-type = "reply"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/rpc-output-only/output.xml"
 json = "golden/rpc-output-only/output.json"
@@ -3440,6 +3443,7 @@ input = "fixtures/rpc-input-output-interleaved/input.xml"
 input-format = "xml"
 op-type = "rpc"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/rpc-input-output-interleaved/output.xml"
 json = "golden/rpc-input-output-interleaved/output.json"
@@ -3452,6 +3456,7 @@ input = "fixtures/rpc-io-heterogeneous-nodes/input.xml"
 input-format = "xml"
 op-type = "rpc"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/rpc-io-heterogeneous-nodes/output.xml"
 json = "golden/rpc-io-heterogeneous-nodes/output.json"
@@ -3464,6 +3469,7 @@ input = "fixtures/rpc-io-nested-containers/input.xml"
 input-format = "xml"
 op-type = "rpc"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/rpc-io-nested-containers/output.xml"
 json = "golden/rpc-io-nested-containers/output.json"
@@ -3476,6 +3482,7 @@ input = "fixtures/rpc-io-with-anyxml/input.xml"
 input-format = "xml"
 op-type = "rpc"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/rpc-io-with-anyxml/output.xml"
 
@@ -3486,6 +3493,7 @@ input = "fixtures/rpc-io-decimal64-numeric-types/input.xml"
 input-format = "xml"
 op-type = "rpc"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/rpc-io-decimal64-numeric-types/output.xml"
 json = "golden/rpc-io-decimal64-numeric-types/output.json"
@@ -3498,6 +3506,7 @@ input = "fixtures/action-container-simple/input.xml"
 input-format = "xml"
 op-type = "rpc"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/action-container-simple/output.xml"
 json = "golden/action-container-simple/output.json"
@@ -3510,6 +3519,7 @@ input = "fixtures/action-list-keys-context/input.xml"
 input-format = "xml"
 op-type = "rpc"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/action-list-keys-context/output.xml"
 json = "golden/action-list-keys-context/output.json"
@@ -3522,6 +3532,7 @@ input = "fixtures/action-nested-containers/input.xml"
 input-format = "xml"
 op-type = "rpc"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/action-nested-containers/output.xml"
 json = "golden/action-nested-containers/output.json"
@@ -3534,6 +3545,7 @@ input = "fixtures/action-io-heterogeneous/input.xml"
 input-format = "xml"
 op-type = "rpc"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/action-io-heterogeneous/output.xml"
 json = "golden/action-io-heterogeneous/output.json"
@@ -3546,6 +3558,7 @@ input = "fixtures/action-container-wide-siblings/input.xml"
 input-format = "xml"
 op-type = "rpc"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/action-container-wide-siblings/output.xml"
 json = "golden/action-container-wide-siblings/output.json"
@@ -3558,6 +3571,7 @@ input = "fixtures/notification-top-level/input.xml"
 input-format = "xml"
 op-type = "notification"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/notification-top-level/output.xml"
 json = "golden/notification-top-level/output.json"
@@ -3570,6 +3584,7 @@ input = "fixtures/notification-nested-container/input.xml"
 input-format = "xml"
 op-type = "notification"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/notification-nested-container/output.xml"
 json = "golden/notification-nested-container/output.json"
@@ -3582,6 +3597,7 @@ input = "fixtures/notification-nested-list/input.xml"
 input-format = "xml"
 op-type = "notification"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/notification-nested-list/output.xml"
 json = "golden/notification-nested-list/output.json"
@@ -3594,6 +3610,7 @@ input = "fixtures/notification-with-container-leaflist/input.xml"
 input-format = "xml"
 op-type = "notification"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/notification-with-container-leaflist/output.xml"
 json = "golden/notification-with-container-leaflist/output.json"
@@ -3618,6 +3635,7 @@ input = "fixtures/rpc-action-notification-coexistence/input.xml"
 input-format = "xml"
 op-type = "rpc"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/rpc-action-notification-coexistence/output.xml"
 json = "golden/rpc-action-notification-coexistence/output.json"

@@ -45,7 +45,12 @@ func (t *Tree) ApplyDefaults() error {
 	filled := *t
 	d := defaulter{schema: t.schema}
 	var err error
-	if filled.roots, err = d.level(topLevelSchema(t.schema.bound...), cloneNodes(t.roots)); err != nil {
+	if t.opType != OpTypeData {
+		filled.roots, err = d.opRoots(cloneNodes(t.roots))
+	} else {
+		filled.roots, err = d.level(topLevelSchema(t.schema.bound...), cloneNodes(t.roots))
+	}
+	if err != nil {
 		return err
 	}
 	if t.schema.unsettled || d.open {
@@ -204,7 +209,12 @@ func (t *Tree) validationView(strict bool) (*dataView, error) {
 	filled := *t
 	d := defaulter{schema: t.schema, materializeNP: true}
 	var err error
-	if filled.roots, err = d.level(topLevelSchema(t.schema.bound...), cloneNodes(t.roots)); err != nil {
+	if t.opType != OpTypeData {
+		filled.roots, err = d.opRoots(cloneNodes(t.roots))
+	} else {
+		filled.roots, err = d.level(topLevelSchema(t.schema.bound...), cloneNodes(t.roots))
+	}
+	if err != nil {
 		return nil, err
 	}
 	view, err := filled.view(true)

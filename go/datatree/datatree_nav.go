@@ -53,6 +53,15 @@ func (nd Node) IsAnyData() bool { return nd.n.kind == kindAnyData }
 // IsAnyXML reports whether the node is anyxml.
 func (nd Node) IsAnyXML() bool { return nd.n.kind == kindAnyXML }
 
+// IsRPC reports whether the node is an RPC operation node.
+func (nd Node) IsRPC() bool { return nd.n.kind == kindRPC }
+
+// IsAction reports whether the node is a YANG 1.1 action node.
+func (nd Node) IsAction() bool { return nd.n.kind == kindAction }
+
+// IsNotification reports whether the node is a notification node.
+func (nd Node) IsNotification() bool { return nd.n.kind == kindNotification }
+
 // AnyValue returns an anydata/anyxml node's opaque content in its source
 // representation (compact JSON for JSON_IETF-parsed nodes, inner XML or text
 // for XML-parsed nodes), and false if the node is neither anydata nor anyxml.
@@ -133,13 +142,15 @@ func (nd Node) LeafListValues() []string {
 	return out
 }
 
-// Children returns a container's child nodes in declaration order; nil if the
-// node is not a container.
+// Children returns a container or operation node's child nodes in declaration
+// order; nil for other node kinds.
 func (nd Node) Children() []Node {
-	if nd.n.kind != kindContainer {
+	switch nd.n.kind {
+	case kindContainer, kindRPC, kindAction, kindNotification:
+		return wrapNodes(nd.n.children)
+	default:
 		return nil
 	}
-	return wrapNodes(nd.n.children)
 }
 
 // Entries returns a list's entries in order (canonical key order for an
@@ -174,10 +185,12 @@ func (t *Tree) Find(path string) (Node, bool) {
 		if i == len(segments)-1 {
 			return Node{n: match}, true
 		}
-		if match.kind != kindContainer {
+		switch match.kind {
+		case kindContainer, kindRPC, kindAction, kindNotification:
+			level = match.children
+		default:
 			return Node{}, false // cannot descend into a non-container mid-path
 		}
-		level = match.children
 	}
 	return Node{}, false
 }
