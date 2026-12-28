@@ -46,6 +46,7 @@ type xnode struct {
 	schema    cambium.SchemaNodeRef
 	annotDef  *annotationDef
 	parent    *xnode
+	target    *nodeTarget
 	attrs     []*xnode
 	kids      []*xnode
 	level     *schemaLevel        // schema of kids
@@ -243,14 +244,16 @@ type dataView struct {
 	leaves map[*leafValue]*xnode
 
 	// The state of settle.
-	opType   OpType
-	filling  bool        // the tree has all defaults, also those that may not be in use
-	strict   bool        // return ErrUnsupportedValidation instead of skipping
-	open     []*xnode    // the leaves with a value that is a question
-	defaults []*xnode    // those that may not be in use
-	queue    []*question // to try
-	waits    []*question // that the current result depends on
-	marks    int         // see keepWaits
+	opType       OpType
+	filling      bool // the tree has all defaults, also those that may not be in use
+	strict       bool // return ErrUnsupportedValidation instead of skipping
+	trackTargets bool // populate xnode.target for Tree.Select
+	readOnly     bool // copy leafValues instead of aliasing Tree nodes
+	open         []*xnode
+	defaults     []*xnode    // those that may not be in use
+	queue        []*question // to try
+	waits        []*question // that the current result depends on
+	marks        int         // see keepWaits
 }
 
 // view returns the view of a tree in which everything is settled. filling tells that
@@ -301,6 +304,13 @@ func (v *dataView) fill(roots []*node) error {
 	return err
 }
 
+func (v *dataView) makeTarget(parent *xnode, dn *node, elemIdx int) *nodeTarget {
+	if !v.trackTargets {
+		return nil
+	}
+	return &nodeTarget{parent: parent.target, node: dn, elemIdx: elemIdx}
+}
+
 func (v *dataView) buildOp(level *schemaLevel, data []*node, parent *xnode) []*xnode {
 	present := make(map[nodeKey]*node, len(data))
 	for _, d := range data {
@@ -315,7 +325,7 @@ func (v *dataView) buildOp(level *schemaLevel, data []*node, parent *xnode) []*x
 		}
 		switch {
 		case sn.IsRPC(), sn.IsAction(), sn.IsNotification():
-			xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: dn.opPayload, hasSchema: true, parent: parent, at: i, isOp: true}
+			xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: dn.opPayload, hasSchema: true, parent: parent, target: v.makeTarget(parent, dn, 0), at: i, isOp: true}
 			xn.attrs = v.buildAttrs(dn.annots, xn)
 			xn.kids = v.build(v.schema.level(dn.opPayload), dn.children, xn)
 			out = append(out, xn)
@@ -323,12 +333,14 @@ func (v *dataView) buildOp(level *schemaLevel, data []*node, parent *xnode) []*x
 			first := len(out)
 			if sn.IsLeaf() && !v.isDropped(dn.value) {
 				ln := v.newLeaf(sn, &dn.value, parent, i, dn.added)
+				ln.target = v.makeTarget(parent, dn, 0)
 				ln.attrs = v.buildAttrs(dn.annots, ln)
 				out = append(out, ln)
 			}
 			for j := range dn.values {
 				if !v.isDropped(dn.values[j]) {
 					ln := v.newLeaf(sn, &dn.values[j], parent, i, dn.added)
+					ln.target = v.makeTarget(parent, dn, j)
 					ln.attrs = v.buildAttrs(annotsAt(dn.valueAnnots, j), ln)
 					out = append(out, ln)
 				}
@@ -337,19 +349,19 @@ func (v *dataView) buildOp(level *schemaLevel, data []*node, parent *xnode) []*x
 				v.addDefaults(sn, dn, out[first:])
 			}
 		case sn.IsContainer():
-			xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i, added: dn.added}
+			xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, target: v.makeTarget(parent, dn, 0), at: i, added: dn.added}
 			xn.attrs = v.buildAttrs(dn.annots, xn)
 			xn.kids = v.buildOp(v.schema.opLevel(sn, v.opType), dn.children, xn)
 			out = append(out, xn)
 		case sn.IsList():
 			for entryIdx, entry := range dn.entries {
-				xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i}
+				xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, target: v.makeTarget(parent, dn, entryIdx), at: i}
 				xn.attrs = v.buildAttrs(annotsAt(dn.entryAnnots, entryIdx), xn)
 				xn.kids = v.buildOp(v.schema.opLevel(sn, v.opType), entry, xn)
 				out = append(out, xn)
 			}
 		case sn.IsAnyData(), sn.IsAnyXML():
-			xn := &xnode{any: dn.any, name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i}
+			xn := &xnode{any: dn.any, name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, target: v.makeTarget(parent, dn, 0), at: i}
 			xn.attrs = v.buildAttrs(dn.annots, xn)
 			out = append(out, xn)
 		}
@@ -376,12 +388,14 @@ func (v *dataView) build(level *schemaLevel, data []*node, parent *xnode) []*xno
 			first := len(out)
 			if sn.IsLeaf() && !v.isDropped(dn.value) {
 				ln := v.newLeaf(sn, &dn.value, parent, i, dn.added)
+				ln.target = v.makeTarget(parent, dn, 0)
 				ln.attrs = v.buildAttrs(dn.annots, ln)
 				out = append(out, ln)
 			}
 			for j := range dn.values {
 				if !v.isDropped(dn.values[j]) {
 					ln := v.newLeaf(sn, &dn.values[j], parent, i, dn.added)
+					ln.target = v.makeTarget(parent, dn, j)
 					ln.attrs = v.buildAttrs(annotsAt(dn.valueAnnots, j), ln)
 					out = append(out, ln)
 				}
@@ -390,7 +404,7 @@ func (v *dataView) build(level *schemaLevel, data []*node, parent *xnode) []*xno
 				v.addDefaults(sn, dn, out[first:])
 			}
 		case sn.IsContainer():
-			xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i, added: dn.added}
+			xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, target: v.makeTarget(parent, dn, 0), at: i, added: dn.added}
 			xn.attrs = v.buildAttrs(dn.annots, xn)
 			xn.kids = v.build(v.schema.level(sn), dn.children, xn)
 			if v.filling && dn.added && len(conditions(sn)) > 0 {
@@ -399,7 +413,7 @@ func (v *dataView) build(level *schemaLevel, data []*node, parent *xnode) []*xno
 			out = append(out, xn)
 		case sn.IsList():
 			for entryIdx, entry := range dn.entries {
-				xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i}
+				xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, target: v.makeTarget(parent, dn, entryIdx), at: i}
 				xn.attrs = v.buildAttrs(annotsAt(dn.entryAnnots, entryIdx), xn)
 				xn.kids = v.build(v.schema.level(sn), entry, xn)
 				out = append(out, xn)
@@ -407,7 +421,7 @@ func (v *dataView) build(level *schemaLevel, data []*node, parent *xnode) []*xno
 		case sn.IsAnyData(), sn.IsAnyXML():
 			// Opaque: visible to XPath for existence and for when/must on the node
 			// itself. An expression that needs the content fails.
-			xn := &xnode{any: dn.any, name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i}
+			xn := &xnode{any: dn.any, name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, target: v.makeTarget(parent, dn, 0), at: i}
 			xn.attrs = v.buildAttrs(dn.annots, xn)
 			out = append(out, xn)
 		}
@@ -441,7 +455,10 @@ func pruneAbsentXNodes(n *xnode) bool {
 
 func (v *dataView) newLeaf(sn cambium.SchemaNodeRef, value *leafValue, parent *xnode, at int, added bool) *xnode {
 	n := &xnode{name: sn.Name(), ns: sn.Namespace(), leaf: true, schema: sn, hasSchema: true, parent: parent, at: at, added: added}
-	if v.forms != nil {
+	if v.readOnly {
+		cp := *value
+		value = &cp
+	} else if v.forms != nil {
 		value = v.again(n, value)
 	}
 	n.setValue(*value)
@@ -451,7 +468,7 @@ func (v *dataView) newLeaf(sn cambium.SchemaNodeRef, value *leafValue, parent *x
 		n.open = &openValue{question: question{try: try, leaf: n}, readings: about.readings, stored: value}
 		v.open = append(v.open, n)
 	}
-	if slices.ContainsFunc(value.allReadings(), isWritten) {
+	if !v.readOnly && slices.ContainsFunc(value.allReadings(), isWritten) {
 		v.spelt = append(v.spelt, spelling{leaf: n, stored: value})
 	}
 	return n
@@ -466,7 +483,10 @@ func (v *dataView) buildAttrs(annots []annotation, parent *xnode) []*xnode {
 		a := &annots[i]
 		n := &xnode{name: a.def.name, ns: a.def.namespace, leaf: true, isAttr: true, annotDef: a.def, parent: parent}
 		value := &a.value
-		if v.forms != nil {
+		if v.readOnly {
+			cp := *value
+			value = &cp
+		} else if v.forms != nil {
 			value = v.again(n, value)
 		}
 		n.setValue(*value)
@@ -476,7 +496,7 @@ func (v *dataView) buildAttrs(annots []annotation, parent *xnode) []*xnode {
 			n.open = &openValue{question: question{try: try, leaf: n}, readings: about.readings, stored: value}
 			v.open = append(v.open, n)
 		}
-		if slices.ContainsFunc(value.allReadings(), isWritten) {
+		if !v.readOnly && slices.ContainsFunc(value.allReadings(), isWritten) {
 			v.spelt = append(v.spelt, spelling{leaf: n, stored: value})
 		}
 		out[i] = n
@@ -685,13 +705,21 @@ func parseXPathNumber(s string) float64 {
 
 type evaluator struct {
 	*dataView
-	prefixes   cambium.PrefixScope
-	unprefixed cambium.Module // module of a name without a prefix
-	excluded   map[cambium.SchemaNodeRef]bool
-	configOnly bool // the expression does not see state data (RFC 7950 §6.4.1)
-	current    *xnode
-	dummy      *xnode // stands for all instances of its schema node (see kids)
-	derefDepth int    // guards against recursive deref() chains
+	prefixes     cambium.PrefixScope
+	unprefixed   cambium.Module // module of a name without a prefix
+	excluded     map[cambium.SchemaNodeRef]bool
+	configOnly   bool // the expression does not see state data (RFC 7950 §6.4.1)
+	byModuleName bool // resolve prefixes as YANG module names (Tree.Select)
+	current      *xnode
+	dummy        *xnode // stands for all instances of its schema node (see kids)
+	derefDepth   int    // guards against recursive deref() chains
+}
+
+func (ev *evaluator) resolvePrefix(prefix string) (cambium.Module, bool) {
+	if ev.byModuleName {
+		return ev.schema.moduleByName(prefix)
+	}
+	return ev.prefixes.ResolvePrefix(prefix)
 }
 
 type ectx struct {
@@ -702,11 +730,14 @@ type ectx struct {
 
 func (ev *evaluator) resolveStepName(qname string) (cambium.Module, string, error) {
 	if prefix, local, ok := strings.Cut(qname, ":"); ok {
-		mod, found := ev.prefixes.ResolvePrefix(prefix)
+		mod, found := ev.resolvePrefix(prefix)
 		if !found {
 			return cambium.Module{}, "", fmt.Errorf("unknown prefix %q", prefix)
 		}
 		return mod, local, nil
+	}
+	if ev.byModuleName && ev.unprefixed.Name() == "" {
+		return cambium.Module{}, "", fmt.Errorf("unprefixed node name %q requires module qualifier", qname)
 	}
 	return ev.unprefixed, qname, nil
 }
@@ -795,7 +826,7 @@ func (ev *evaluator) mayHold(n *xnode, test string) bool {
 		name = test
 	}
 	if qualified && name == "*" {
-		mod, ok := ev.prefixes.ResolvePrefix(prefix)
+		mod, ok := ev.resolvePrefix(prefix)
 		if !ok {
 			return true
 		}
@@ -819,7 +850,7 @@ func (ev *evaluator) mayHold(n *xnode, test string) bool {
 	mod := ev.unprefixed
 	if qualified {
 		var ok bool
-		if mod, ok = ev.prefixes.ResolvePrefix(prefix); !ok {
+		if mod, ok = ev.resolvePrefix(prefix); !ok {
 			return true
 		}
 	}
@@ -884,7 +915,7 @@ func (ev *evaluator) validateTestPrefix(test string) error {
 		return nil
 	}
 	if prefix, local, ok := strings.Cut(test, ":"); ok && local == "*" {
-		if _, found := ev.prefixes.ResolvePrefix(prefix); !found {
+		if _, found := ev.resolvePrefix(prefix); !found {
 			return fmt.Errorf("unknown prefix %q", prefix)
 		}
 		return nil
@@ -909,7 +940,7 @@ func (ev *evaluator) matchTest(n *xnode, axis, test string) (bool, error) {
 			return true, nil
 		}
 		if prefix, local, ok := strings.Cut(test, ":"); ok && local == "*" {
-			mod, found := ev.prefixes.ResolvePrefix(prefix)
+			mod, found := ev.resolvePrefix(prefix)
 			if !found {
 				return false, fmt.Errorf("unknown prefix %q", prefix)
 			}
@@ -926,7 +957,7 @@ func (ev *evaluator) matchTest(n *xnode, axis, test string) (bool, error) {
 		return !n.isText && !n.isAttr && n.parent != nil, nil
 	}
 	if prefix, local, ok := strings.Cut(test, ":"); ok && local == "*" {
-		mod, found := ev.prefixes.ResolvePrefix(prefix)
+		mod, found := ev.resolvePrefix(prefix)
 		if !found {
 			return false, fmt.Errorf("unknown prefix %q", prefix)
 		}
@@ -1504,7 +1535,7 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 		}
 		return add(n)
 	}
-	concreteChild := step.axis == "child" && isConcreteQNameTest(step.test)
+	concreteChild := step.axis == "child" && isConcreteQNameTest(step.test) && (!ev.byModuleName || strings.Contains(step.test, ":"))
 	var stepMod cambium.Module
 	var stepLocal string
 	var stepKey nodeKey
@@ -1516,6 +1547,13 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 		stepKey = nodeKey{module: stepMod.Name(), name: stepLocal}
 	}
 	for _, ctxn := range cur.ns {
+		if step.axis == "descendant-or-self" && seen[ctxn] {
+			continue // selected from an ancestor, with all that is below it
+		}
+		prevUnprefixed := ev.unprefixed
+		if ev.byModuleName && ctxn.hasSchema {
+			ev.unprefixed = ctxn.schema.Module()
+		}
 		cand, more, all = cand[:0], 0, 0
 		switch step.axis {
 		case "self":
@@ -1694,6 +1732,7 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 		}
 		// A position counts the nodes of one context node (XPath 1.0 §2.4).
 		kept, more, err := ev.applyPredicates(cand, more, earlier(more, all), step.preds, leaves, reverse)
+		ev.unprefixed = prevUnprefixed
 		if err != nil {
 			return xval{}, err
 		}
@@ -1731,7 +1770,12 @@ func (ev *evaluator) applyPredicates(nodes []*xnode, more, all int64, preds []xE
 					c.pos = 0
 				}
 			}
+			prevUnprefixed := ev.unprefixed
+			if ev.byModuleName && n.hasSchema {
+				ev.unprefixed = n.schema.Module()
+			}
 			keep, err := ev.holds(pred, c)
+			ev.unprefixed = prevUnprefixed
 			switch {
 			case errors.Is(err, errUnknown):
 				all = earlier(all, n.place())

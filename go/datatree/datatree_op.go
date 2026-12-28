@@ -180,7 +180,7 @@ func parseOpTree(mods []cambium.Module, f Format, op OpType, data []byte) (*Tree
 }
 
 func (s *schemaSet) newOpTree(roots []*node, op OpType) (*Tree, error) {
-	t := &Tree{schema: s, roots: roots, opType: op}
+	t := &Tree{schema: s, roots: roots, opType: op, gen: 1}
 	if err := t.settle(); err != nil {
 		return nil, err
 	}

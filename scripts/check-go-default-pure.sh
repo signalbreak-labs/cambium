@@ -10,7 +10,7 @@ pkgs=(./cambium ./codegen ./compat ./datatree ./cmd/cambium-ir)
 # Packages whose cgo-free (!cgo) tests must also run under CGO_ENABLED=0 — these
 # include the nocgo architecture-fitness tests (e.g. conformance/nocgo_test.go,
 # pure_go_boundary_test.go) that the CGO_ENABLED=1 lane silently excludes.
-nocgoTestPkgs=(./cambium ./codegen ./compat ./datatree ./cmd/cambium-ir ./conformance ./internal/...)
+nocgoTestPkgs=(./cambium ./codegen ./compat ./datatree ./gnmi ./cmd/cambium-ir ./conformance ./internal/...)
 
 CGO_ENABLED=0 go vet "${pkgs[@]}"
 CGO_ENABLED=0 go test "${nocgoTestPkgs[@]}"

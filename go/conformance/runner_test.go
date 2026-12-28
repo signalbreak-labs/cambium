@@ -113,6 +113,7 @@ func TestRunDataTreeDifferentialFlaggedCases(t *testing.T) {
 		"json-ietf-with-defaults-modes-trim",
 		"json-ietf-with-defaults-modes-all",
 		"json-ietf-with-defaults-modes-all-tagged",
+		"gnmi-ordered-atomic",
 	} {
 		if !slices.Contains(passed, name) {
 			t.Errorf("%s not in passed list: %v", name, passed)
@@ -129,15 +130,15 @@ func TestRunDataTreeDifferentialSkipsUnflaggedSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	passed, skipped, failed, err := RunDataTreeDifferential(dir, []string{"gnmi-ordered-atomic"})
+	passed, skipped, failed, err := RunDataTreeDifferential(dir, []string{"json-ietf-anydata-anyxml-representation"})
 	if err != nil {
 		t.Fatalf("RunDataTreeDifferential: %v", err)
 	}
 	if len(passed) != 0 || len(failed) != 0 {
 		t.Fatalf("passed = %v, failed = %v, want none", passed, failed)
 	}
-	if !slices.Contains(skipped, "gnmi-ordered-atomic") {
-		t.Errorf("gnmi-ordered-atomic should be skipped as non-datatree case: %v", skipped)
+	if !slices.Contains(skipped, "json-ietf-anydata-anyxml-representation") {
+		t.Errorf("json-ietf-anydata-anyxml-representation should be skipped as non-datatree case: %v", skipped)
 	}
 }
 

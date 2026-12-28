@@ -2597,6 +2597,7 @@ module = "fixtures/gnmi-ordered-atomic/module"
 input = "fixtures/gnmi-ordered-atomic/input.xml"
 input-format = "xml"
 gnmi-path = "/gnmi-ordered-atomic:top/rule"
+datatree = true
 [case.expected]
 gnmi-json-ietf = "golden/gnmi-ordered-atomic/output.gnmi.json"
 

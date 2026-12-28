@@ -374,6 +374,22 @@ func dataTreeCaseOutputs(conformanceDir string, c Case) ([]caseOutput, error) {
 
 	outputs := make([]caseOutput, 0, len(formats))
 	for _, fmtName := range formats {
+		if strings.EqualFold(fmtName, "gnmi-json-ietf") {
+			if c.GNMIPath == "" {
+				return nil, fmt.Errorf("case %q requests gnmi-json-ietf output without gnmi-path", c.Name)
+			}
+			update, err := gnmi.JSONIETFAtomicUpdateTree(tree, c.GNMIPath, datatree.SerializeOptions{WithDefaults: dtWD})
+			if err != nil {
+				return nil, err
+			}
+			actual, err := json.MarshalIndent(update, "", "  ")
+			if err != nil {
+				return nil, fmt.Errorf("marshal gnmi update: %w", err)
+			}
+			actual = append(actual, '\n')
+			outputs = append(outputs, caseOutput{name: fmtName, format: backend.FormatJSONIETF, data: actual})
+			continue
+		}
 		dtFmt, backendFmt, err := parseDataTreeOutputFormat(fmtName)
 		if err != nil {
 			return nil, err

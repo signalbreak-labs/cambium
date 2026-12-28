@@ -41,12 +41,68 @@ import (
 //
 // Matcher operational errors are returned with their original typed cause. On
 // error the tree, including nested values and ordering, is unchanged.
+// ImplicitOpts controls which implicit/default nodes AddDefaults materializes.
+type ImplicitOpts struct {
+	// NoState skips config false state data while adding defaults.
+	NoState bool
+}
+
+// AddDefaults materializes active schema defaults and any absent non-presence
+// containers needed to hold them (marking materialized nodes IsDefault() == true).
+// When opts.NoState is set, config false defaults are skipped. On error the
+// tree is unchanged and handles remain fresh.
+func (t *Tree) AddDefaults(opts ImplicitOpts) error {
+	if t == nil || t.schema == nil {
+		return newError(cambium.RuleCodeDataPath, "add defaults", errNilTree)
+	}
+	filled := *t
+	d := defaulter{schema: t.schema, materializeNP: true, noState: opts.NoState}
+	var err error
+	if t.opType != OpTypeData {
+		filled.roots, err = d.opRoots(cloneNodes(t.roots))
+	} else {
+		filled.roots, err = d.level(topLevelSchema(t.schema.bound...), cloneNodes(t.roots))
+	}
+	if err != nil {
+		return err
+	}
+	if t.schema.unsettled || d.open {
+		if _, err := filled.view(true); err != nil {
+			return err
+		}
+	}
+	filled.roots = pruneEmptyAddedContainers(d.prune(filled.roots))
+	t.roots = filled.roots
+	t.bumpGen()
+	return nil
+}
+
+func pruneEmptyAddedContainers(nodes []*node) []*node {
+	out := nodes[:0]
+	for _, n := range nodes {
+		if n.kind == kindContainer {
+			n.children = pruneEmptyAddedContainers(n.children)
+			if n.added && len(n.children) == 0 && len(n.annots) == 0 {
+				continue
+			}
+		} else if n.kind == kindList {
+			for i, entry := range n.entries {
+				n.entries[i] = pruneEmptyAddedContainers(entry)
+			}
+		}
+		out = append(out, n)
+	}
+	clear(nodes[len(out):])
+	return out
+}
+
 func (t *Tree) ApplyDefaults() error {
 	roots, err := t.filledRoots()
 	if err != nil {
 		return err
 	}
 	t.roots = roots
+	t.bumpGen()
 	return nil
 }
 
@@ -83,6 +139,7 @@ func cloneNodes(nodes []*node) []*node {
 			continue
 		}
 		n := *original
+		n.any = cloneOpaque(original.any)
 		n.children = cloneNodes(original.children)
 		n.values = slices.Clone(original.values)
 		n.annots = cloneAnnotations(original.annots)
@@ -102,7 +159,8 @@ func cloneNodes(nodes []*node) []*node {
 type defaulter struct {
 	schema        *schemaSet
 	open          bool            // some may not be in use
-	materializeNP bool            // materialize absent non-presence containers (validation view only)
+	materializeNP bool            // materialize absent non-presence containers (validation view / AddDefaults)
+	noState       bool            // skip config false defaults (AddDefaults with ImplicitOpts.NoState)
 	empty         map[*node]*node // given leaf-lists without values, by the default in their place
 }
 
@@ -139,6 +197,9 @@ func (d *defaulter) appendDefaults(out []*node, schema []cambium.SchemaNodeRef, 
 			continue
 		}
 		if d.materializeNP && sn.IsContainer() && !sn.IsPresenceContainer() {
+			if d.noState && sn.ReadOnly() {
+				continue
+			}
 			added, err := d.defaultContainer(sn)
 			if err != nil {
 				return nil, err
@@ -243,6 +304,9 @@ func (t *Tree) validationView(strict bool) (*dataView, error) {
 // defaultNode returns a node with the default of an absent leaf or leaf-list, or nil if
 // it has none.
 func (d *defaulter) defaultNode(sn cambium.SchemaNodeRef) (*node, error) {
+	if d.noState && sn.ReadOnly() {
+		return nil, nil
+	}
 	n := newNode(sn)
 	n.added = true
 	var err error

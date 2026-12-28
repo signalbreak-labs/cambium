@@ -70,6 +70,18 @@ type Tree struct {
 	schema *schemaSet
 	roots  []*node
 	opType OpType
+	gen    uint64
+}
+
+func (t *Tree) bumpGen() {
+	t.gen++
+}
+
+func newError(code cambium.RuleCode, op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &cambium.Error{Code: code, Op: op, Err: err}
 }
 
 type nodeKind int
@@ -200,7 +212,7 @@ func parseTree(mods []cambium.Module, f Format, data []byte) (*Tree, error) {
 }
 
 func (s *schemaSet) newTree(roots []*node) (*Tree, error) {
-	t := &Tree{schema: s, roots: roots}
+	t := &Tree{schema: s, roots: roots, gen: 1}
 	if err := t.settle(); err != nil {
 		return nil, err
 	}

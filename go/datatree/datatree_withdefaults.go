@@ -68,6 +68,7 @@ func cloneNodesKeepAdded(nodes []*node) []*node {
 	out := make([]*node, len(nodes))
 	for i, original := range nodes {
 		n := *original
+		n.any = cloneOpaque(original.any)
 		n.children = cloneNodesKeepAdded(original.children)
 		n.values = slices.Clone(original.values)
 		n.annots = cloneAnnotations(original.annots)
