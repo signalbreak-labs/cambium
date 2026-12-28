@@ -109,6 +109,10 @@ func TestRunDataTreeDifferentialFlaggedCases(t *testing.T) {
 		"action-list-keys-context",
 		"notification-nested-list",
 		"metadata-annotation-rfc7952",
+		"json-ietf-with-defaults-modes-explicit",
+		"json-ietf-with-defaults-modes-trim",
+		"json-ietf-with-defaults-modes-all",
+		"json-ietf-with-defaults-modes-all-tagged",
 	} {
 		if !slices.Contains(passed, name) {
 			t.Errorf("%s not in passed list: %v", name, passed)
@@ -125,15 +129,15 @@ func TestRunDataTreeDifferentialSkipsUnflaggedSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	passed, skipped, failed, err := RunDataTreeDifferential(dir, []string{"json-ietf-with-defaults-modes-trim"})
+	passed, skipped, failed, err := RunDataTreeDifferential(dir, []string{"gnmi-ordered-atomic"})
 	if err != nil {
 		t.Fatalf("RunDataTreeDifferential: %v", err)
 	}
 	if len(passed) != 0 || len(failed) != 0 {
 		t.Fatalf("passed = %v, failed = %v, want none", passed, failed)
 	}
-	if !slices.Contains(skipped, "json-ietf-with-defaults-modes-trim") {
-		t.Errorf("json-ietf-with-defaults-modes-trim should be skipped as non-datatree case: %v", skipped)
+	if !slices.Contains(skipped, "gnmi-ordered-atomic") {
+		t.Errorf("gnmi-ordered-atomic should be skipped as non-datatree case: %v", skipped)
 	}
 }
 

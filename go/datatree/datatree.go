@@ -37,7 +37,9 @@
 // RFC 7952 metadata annotations (md:annotation) are stored structurally on each
 // node (and per leaf-list element or list entry), round-trip through XML and
 // JSON_IETF, participate in type and instance-identifier validation, and are
-// queryable through the XPath attribute (@) axis.
+// queryable through the XPath attribute (@) axis. SerializeWithOptions supports
+// non-mutating RFC 6243 with-defaults output modes (explicit, trim, report-all,
+// and report-all-tagged).
 package datatree
 
 import (
@@ -457,15 +459,19 @@ func keysFirst(list cambium.SchemaNodeRef, kids []*node) []*node {
 
 // Serialize encodes the tree in schema declaration order.
 func (t *Tree) Serialize(f Format) ([]byte, error) {
+	return serializeRoots(f, t.schema, t.roots)
+}
+
+func serializeRoots(f Format, schema *schemaSet, roots []*node) ([]byte, error) {
 	switch f {
 	case FormatJSONIETF:
 		var b bytes.Buffer
-		if err := writeObject(&b, t.schema, t.roots, "", nil); err != nil {
+		if err := writeObject(&b, schema, roots, "", nil); err != nil {
 			return nil, err
 		}
 		return b.Bytes(), nil
 	case FormatXML:
-		return t.serializeXML()
+		return serializeXMLRoots(schema, roots)
 	default:
 		return nil, fmt.Errorf("datatree: unsupported format %d", f)
 	}

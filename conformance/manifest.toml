@@ -2871,6 +2871,7 @@ input = "fixtures/json-ietf-with-defaults-modes/input.xml"
 input-format = "xml"
 serialize-defaults = "explicit"
 oracle = true
+datatree = true
 [case.expected]
 json_ietf = "golden/json-ietf-with-defaults-modes-explicit/output.json_ietf"
 
@@ -2881,6 +2882,7 @@ input = "fixtures/json-ietf-with-defaults-modes/input.xml"
 input-format = "xml"
 serialize-defaults = "trim"
 oracle = true
+datatree = true
 [case.expected]
 json_ietf = "golden/json-ietf-with-defaults-modes-trim/output.json_ietf"
 
@@ -2891,6 +2893,7 @@ input = "fixtures/json-ietf-with-defaults-modes/input.xml"
 input-format = "xml"
 serialize-defaults = "all"
 oracle = true
+datatree = true
 [case.expected]
 json_ietf = "golden/json-ietf-with-defaults-modes-all/output.json_ietf"
 
@@ -2901,6 +2904,7 @@ input = "fixtures/json-ietf-with-defaults-modes/input.xml"
 input-format = "xml"
 serialize-defaults = "all-tagged"
 oracle = true
+datatree = true
 [case.expected]
 json_ietf = "golden/json-ietf-with-defaults-modes-all-tagged/output.json_ietf"
 
