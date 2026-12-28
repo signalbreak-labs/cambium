@@ -3,61 +3,23 @@
 
 //go:build cgo
 
-// Package conformance runs Cambium's shared /conformance corpus. It reads
-// manifest.toml, parses each fixture through the libyang backend, and asserts
-// byte-for-byte equality with the golden outputs (after trailing-whitespace
-// normalization). A case with expect = "reject" has no goldens: a validating
-// parse must refuse its input instead.
 package conformance
 
 import (
 	"bytes"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 
-	core "github.com/signalbreak-labs/cambium/go/cambium"
-	"github.com/signalbreak-labs/cambium/go/datatree"
 	"github.com/signalbreak-labs/cambium/go/gnmi"
 	"github.com/signalbreak-labs/cambium/go/internal/confmanifest"
 	backend "github.com/signalbreak-labs/cambium/go/libyangbackend"
 )
-
-// Case is one entry in manifest.toml. Kept as an alias so existing callers
-// continue to work while the parser lives in the cgo-free internal package.
-type Case = confmanifest.Case
-
-// FindConformanceDir walks up from the current directory to locate the shared
-// conformance directory (the one containing manifest.toml).
-func FindConformanceDir() (string, error) {
-	dir, err := os.Getwd()
-	if err != nil {
-		return "", err
-	}
-	for {
-		candidate := filepath.Join(dir, "conformance", "manifest.toml")
-		if _, err := os.Stat(candidate); err == nil {
-			return filepath.Join(dir, "conformance"), nil
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return "", fmt.Errorf("could not locate conformance/manifest.toml above %s", dir)
-		}
-		dir = parent
-	}
-}
-
-// LoadManifest delegates to the shared confmanifest parser.
-func LoadManifest(path string) ([]Case, error) {
-	return confmanifest.Load(path)
-}
 
 // RunCase loads the case's modules, parses its input, and asserts every
 // expected format matches the golden bytes. For a reject case it asserts that
@@ -287,7 +249,7 @@ func RunDataTreeDifferentialCase(conformanceDir string, c Case) error {
 	if err != nil {
 		return fmt.Errorf("datatree: %w", err)
 	}
-	dataByName := make(map[string]caseOutput, len(dataTreeOutputs))
+	dataByName := make(map[string]pureCaseOutput, len(dataTreeOutputs))
 	for _, out := range dataTreeOutputs {
 		dataByName[out.name] = out
 	}
@@ -304,196 +266,6 @@ func RunDataTreeDifferentialCase(conformanceDir string, c Case) error {
 		}
 	}
 	return nil
-}
-
-func dataTreeCaseOutputs(conformanceDir string, c Case) ([]caseOutput, error) {
-	var dtWD datatree.WithDefaultsMode
-	if c.SerializeDefaults != "" {
-		var err error
-		dtWD, err = parseDataTreeWithDefaults(c.SerializeDefaults)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if c.Input == "" {
-		return nil, fmt.Errorf("case %q has no input", c.Name)
-	}
-	if c.InputFormat == "" {
-		return nil, fmt.Errorf("case %q has no input-format", c.Name)
-	}
-
-	moduleDir := filepath.Join(conformanceDir, c.Module)
-	inputPath := filepath.Join(conformanceDir, c.Input)
-	ctx, err := core.NewContext()
-	if err != nil {
-		return nil, err
-	}
-	defer ctx.Close()
-	if err := ctx.SetSearchPath(moduleDir); err != nil {
-		return nil, err
-	}
-	if err := loadModulesInDirPure(ctx, moduleDir); err != nil {
-		return nil, err
-	}
-
-	input, err := os.ReadFile(inputPath)
-	if err != nil {
-		return nil, fmt.Errorf("read input: %w", err)
-	}
-	inFmt, err := parseDataTreeFormat(c.InputFormat)
-	if err != nil {
-		return nil, err
-	}
-	// Bind every implemented module, as the backend parses against its whole
-	// context, so top-level nodes from several modules are accepted.
-	var tree *datatree.Tree
-	if c.OpType != "" {
-		dtOp, err := parseDataTreeOpType(c.OpType)
-		if err != nil {
-			return nil, err
-		}
-		tree, err = datatree.ParseOpModules(ctx.Modules(), inFmt, dtOp, input)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		tree, err = datatree.ParseModules(ctx.Modules(), inFmt, input)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := tree.Validate(); err != nil {
-		return nil, fmt.Errorf("%s: %w", msgRejectedAccept, err)
-	}
-
-	formats := make([]string, 0, len(c.Expected))
-	for f := range c.Expected {
-		formats = append(formats, f)
-	}
-	sort.Strings(formats)
-
-	outputs := make([]caseOutput, 0, len(formats))
-	for _, fmtName := range formats {
-		if strings.EqualFold(fmtName, "gnmi-json-ietf") {
-			if c.GNMIPath == "" {
-				return nil, fmt.Errorf("case %q requests gnmi-json-ietf output without gnmi-path", c.Name)
-			}
-			update, err := gnmi.JSONIETFAtomicUpdateTree(tree, c.GNMIPath, datatree.SerializeOptions{WithDefaults: dtWD})
-			if err != nil {
-				return nil, err
-			}
-			actual, err := json.MarshalIndent(update, "", "  ")
-			if err != nil {
-				return nil, fmt.Errorf("marshal gnmi update: %w", err)
-			}
-			actual = append(actual, '\n')
-			outputs = append(outputs, caseOutput{name: fmtName, format: backend.FormatJSONIETF, data: actual})
-			continue
-		}
-		dtFmt, backendFmt, err := parseDataTreeOutputFormat(fmtName)
-		if err != nil {
-			return nil, err
-		}
-		var data []byte
-		if c.SerializeDefaults != "" {
-			data, err = tree.SerializeWithOptions(dtFmt, datatree.SerializeOptions{WithDefaults: dtWD})
-		} else {
-			data, err = tree.Serialize(dtFmt)
-		}
-		if err != nil {
-			return nil, err
-		}
-		outputs = append(outputs, caseOutput{name: fmtName, format: backendFmt, data: data})
-	}
-	return outputs, nil
-}
-
-func loadModulesInDirPure(ctx *core.Context, dir string) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return fmt.Errorf("read module dir: %w", err)
-	}
-	names := make([]string, 0, len(entries))
-	for _, e := range entries {
-		if filepath.Ext(e.Name()) != ".yang" {
-			continue
-		}
-		if isSubmodule(filepath.Join(dir, e.Name())) {
-			continue
-		}
-		names = append(names, e.Name())
-	}
-	sort.Strings(names)
-	stems := make([]string, 0, len(names))
-	for _, n := range names {
-		stem := strings.TrimSuffix(n, ".yang")
-		if at := strings.IndexByte(stem, '@'); at >= 0 {
-			stem = stem[:at]
-		}
-		if err := ctx.LoadModule(stem); err != nil {
-			return err
-		}
-		stems = append(stems, stem)
-	}
-	// Loading defers the schema build: surface its error here, not as a
-	// module missing from ctx.Modules().
-	for _, stem := range stems {
-		if _, err := ctx.Schema(stem); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func parseDataTreeWithDefaults(s string) (datatree.WithDefaultsMode, error) {
-	switch strings.ToLower(s) {
-	case "", "explicit":
-		return datatree.WithDefaultsExplicit, nil
-	case "trim":
-		return datatree.WithDefaultsTrim, nil
-	case "all", "report-all":
-		return datatree.WithDefaultsReportAll, nil
-	case "all-tagged", "report-all-tagged":
-		return datatree.WithDefaultsReportAllTagged, nil
-	default:
-		return 0, fmt.Errorf("with-defaults serialization mode %q is not supported", s)
-	}
-}
-
-func parseDataTreeOpType(s string) (datatree.OpType, error) {
-	switch strings.ToLower(s) {
-	case "rpc":
-		return datatree.OpTypeRPC, nil
-	case "reply":
-		return datatree.OpTypeReply, nil
-	case "notification":
-		return datatree.OpTypeNotification, nil
-	default:
-		return 0, fmt.Errorf("unsupported datatree op-type: %s", s)
-	}
-}
-
-func parseDataTreeFormat(s string) (datatree.Format, error) {
-	switch strings.ToLower(s) {
-	case "xml":
-		return datatree.FormatXML, nil
-	case "json", "json-ietf", "json_ietf":
-		return datatree.FormatJSONIETF, nil
-	default:
-		return 0, fmt.Errorf("unsupported datatree input format: %s", s)
-	}
-}
-
-func parseDataTreeOutputFormat(s string) (dtFormat datatree.Format, backendFormat backend.Format, err error) {
-	switch strings.ToLower(s) {
-	case "xml":
-		return datatree.FormatXML, backend.FormatXML, nil
-	case "json", "json-ietf", "json_ietf":
-		backendFmt, err := parseFormat(s)
-		return datatree.FormatJSONIETF, backendFmt, err
-	default:
-		return 0, 0, fmt.Errorf("unsupported datatree output format: %s", s)
-	}
 }
 
 func loadModulesInDir(ctx *backend.Context, dir string) error {
@@ -524,14 +296,6 @@ func loadModulesInDir(ctx *backend.Context, dir string) error {
 		}
 	}
 	return nil
-}
-
-func isSubmodule(path string) bool {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return false
-	}
-	return strings.HasPrefix(strings.TrimSpace(string(data)), "submodule ")
 }
 
 // errYanglintFailed marks a yanglint run that exited non-zero: a failure for
@@ -711,41 +475,4 @@ func formatBytesForDifferential(format backend.Format, b []byte) []byte {
 		return compactXMLWhitespace(b)
 	}
 	return b
-}
-
-func compactXMLWhitespace(b []byte) []byte {
-	dec := xml.NewDecoder(bytes.NewReader(b))
-	var out bytes.Buffer
-	enc := xml.NewEncoder(&out)
-	for {
-		tok, err := dec.Token()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return b
-		}
-		if chars, ok := tok.(xml.CharData); ok && strings.TrimSpace(string(chars)) == "" {
-			continue
-		}
-		if err := enc.EncodeToken(tok); err != nil {
-			return b
-		}
-	}
-	if err := enc.Flush(); err != nil {
-		return b
-	}
-	return out.Bytes()
-}
-
-// normalize strips trailing ASCII whitespace, matching the conformance contract.
-func normalize(b []byte) []byte {
-	return bytes.TrimRight(b, " \t\r\n\v\f")
-}
-
-func snippet(b []byte) string {
-	if len(b) > 512 {
-		b = b[:512]
-	}
-	return string(b)
 }

@@ -26,6 +26,25 @@ lands rather than adding another dated file.
   reporting, ordered config-only traversal, and qualified identity. `Build`
   rejects leafref cycles, and range/length bounds are available as resolved
   numbers through the Go API and both JSON exports.
+- **Pure-Go data tree** (`datatree`, plus pure-Go `go/gnmi.JSONIETFAtomicUpdateTree`) —
+  **stable**, pure Go, `CGO_ENABLED=0`, and the primary shipping data tier.
+  Supports JSON_IETF and XML parse/serialize (single- and multi-module), neutral
+  typed `Value` storage, structured opaque `anydata`/`anyxml` across JSON_IETF
+  and XML, RPC/action/notification operations (`ParseOp`/`ParseOpModules`), RFC
+  7952 metadata annotations, RFC 6243 with-defaults output modes
+  (`SerializeWithOptions`), defaults (`ApplyDefaults`/`AddDefaults`), validation
+  (mandatory, cardinality, uniqueness, predicated leafrefs, `deref()`,
+  `must`/`when` over XPath 1.0 + YANG 1.1, opt-in `StrictValidation`), mutable
+  path-addressed CRUD, generation-checked `NodeRef` handles, positional
+  `ordered-by user` handles, `Select`, `Slice`, `Diff`/`DiffApply`/`Merge`, and
+  pure-Go gNMI atomic JSON_IETF updates (invariants I1–I6). 221 of the 222
+  backend/data conformance cases pass directly via `conformance.RunPure`
+  (`CGO_ENABLED=0 go run ./cmd/cambium all`) and `datatree-diff`; the sole
+  remaining case (`json-ietf-anydata-anyxml-representation`) already matches XML
+  byte-for-byte and emits valid RFC 7951 JSON_IETF in
+  `go/conformance/datatree_opaque_test.go`, pending golden repair when the
+  frozen libyang 5.4.9 backend is removed. See the
+  [pure-Go data tree guide](../guides/data-tree-pure-go.md).
 - The shared [conformance corpus](conformance.md) passes, gating the ordering
   invariants across the tiers that implement them. Goldens regenerate only from
   the `/VERSIONS`-pinned, repo-built oracle, and the corpus ships as a versioned
@@ -35,35 +54,14 @@ lands rather than adding another dated file.
 
 - **libyang backend tier** (`libyangbackend`, `internal/libyang`) — **deprecated
   and frozen** per [ADR 0007](../adr/0007-deprecate-libyangbackend-focus-datatree.md).
-  No new features or C-engine patches will land here; maintenance is limited to
-  build/security breakages while it serves as a temporary reference and
-  differential conformance oracle. The backend-tier `gnmi` helper (`go/gnmi`,
-  [ADR 0003](../adr/0003-gnmi-payload-only-helper.md)) moves to pure Go as part
-  of Phase 5 below. Scheduled for removal once `datatree` reaches full parity.
+  No new features or C-engine patches will land here; kept temporarily pending
+  CI workflow cutover and removal (see Phase 6 below).
 
-## Experimental / active work
+## Completed data-tier parity milestones
 
-- **Pure-Go data tree** (`datatree`) — a cgo-free generic data tree and the
-  **primary active development focus** for the data tier. What works today:
-  JSON_IETF and XML parse/serialize for containers, leaves, leaf-lists, and
-  lists, including documents whose top-level nodes come from several modules
-  (`ParseModules`, in libyang's top-level order); structural and type validation
-  with choice/case semantics; leaf-list, list-key, and `unique` uniqueness over
-  canonical values; leafref instance existence; `must`/`when` over a growing
-  XPath subset; opaque `anydata`/`anyxml` across JSON_IETF and XML (including
-  namespaces, attributes, mixed `anyxml`, and representable cross-format
-  conversion); RFC 7952 metadata annotations (`md:annotation` on all node kinds,
-  including typed values and the XPath `@`/`attribute::` axis); RFC 6243
-  with-defaults serialization modes (`SerializeWithOptions`); RPC, action, and
-  notification operations (`ParseOp` / `ParseOpModules`, invariant I4); and
-  apply-defaults. It
-  preserves ordering invariants I1/I2/I3/I4/I5 over what it supports, including
-  libyang's canonical order for `ordered-by system` data and canonical leaf
-  values. See the [pure-Go data tree guide](../guides/data-tree-pure-go.md).
-
-  It is still **experimental** while moving through six phases to parity and
-  stability (today 221 of the 222 backend/data conformance cases are flagged
-  `datatree = true`, including all 24 must-reject cases):
+All six phases of [ADR 0007](../adr/0007-deprecate-libyangbackend-focus-datatree.md)
+have reached stabilization; only the CI workflow cutover PR and subsequent
+removal of the deprecated C stack remain:
 
   1. **Neutral value model & codec boundary (done).** Replaced raw
      `json.RawMessage` leaf storage with a format-neutral typed `Value`
@@ -123,10 +121,21 @@ lands rather than adding another dated file.
        before mutation), concurrent `-race` suite, and expanded
        `FuzzParseJSONIETF` fuzz coverage (JSON_IETF, XML, `Duplicate`, `Diff`,
        and path/CRUD).
-  6. **Stabilization & `libyangbackend` removal.** Freeze the stable `datatree`
-     API, switch `cmd/cambium` to run the conformance corpus in pure Go by
-     default, and remove `go/libyangbackend`, `go/internal/libyang`,
-     `third_party/libyang`, and `third_party/pcre2`.
+  6. **Stabilization & `libyangbackend` removal.**
+     - **6a — API stabilization & pure-Go runner (done).** Removed experimental
+       warnings from `go/datatree`, `spec/api.md`, and docs; added untagged
+       `conformance.RunPure` / `RunPureCase`; made `go/cmd/cambium` run in pure
+       Go under `CGO_ENABLED=0`; added `scripts/test-go-race.sh`; and extended
+       pure-Go boundary checks to `./datatree`.
+     - **6b — Pure-Go CI workflow cutover (next, separate `.github/workflows/` PR).**
+       Switch CI, CodeQL, govulncheck, and OSV workflows to pure Go and drop
+       `vendor-bench.yml`.
+     - **6c — Remove deprecated C stack (after 6b merges).** Delete
+       `go/libyangbackend`, `go/internal/libyang`, `third_party/libyang`,
+       `third_party/pcre2`, `.gitmodules`, `/VERSIONS`, and obsolete C scripts;
+       promote `go/gnmi.JSONIETFAtomicUpdate` to `*datatree.Tree`; repair
+       `json-ietf-anydata-anyxml-representation` golden JSON (`222/222` pure Go);
+       and mark ADR 0007 Implemented.
 
   Graduation is machine-gated: every conformance case marked `datatree = true`
   runs through **both** engines in the differential lane
@@ -170,6 +179,6 @@ lands rather than adding another dated file.
 ## See also
 
 - [Overview](../overview.md) — the three tiers and the design rule.
-- [Pure-Go data tree guide](../guides/data-tree-pure-go.md) — the experimental tier in detail.
+- [Pure-Go data tree guide](../guides/data-tree-pure-go.md) — the pure-Go data tier in detail.
 - [Conformance](conformance.md) — the shared corpus and gating.
 - [Development](development.md) — build/test/lint and the TDD rule.

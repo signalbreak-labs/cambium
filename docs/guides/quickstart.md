@@ -103,15 +103,11 @@ ordering guarantees baked in.
 
 ## Working with instance data
 
-The quickstart so far is schema and codegen — the pure, stable tier. To parse,
-validate, and serialize generic *instance data*, you have two options:
-
-- The experimental, cgo-free [`datatree` tier](data-tree-pure-go.md) — generic data
-  round-trip and validation without a C toolchain, with an unstable API and a
-  narrower feature set.
-- The [libyang backend](data-tree-libyang.md) — the complete RFC-7950 data engine
-  (full `must`/`when`, leafref instance existence, diff/merge, LYB), which requires
-  cgo and a one-time native build.
+The quickstart so far is schema and codegen — the pure-Go schema tier. To parse,
+validate, mutate, diff/merge, and serialize generic *instance data*, use the
+stable, cgo-free [`datatree` tier](data-tree-pure-go.md) (no C toolchain
+needed). The [libyang backend](data-tree-libyang.md) is deprecated (frozen)
+pending CI workflow cutover and removal.
 
 See [tiers & the cgo boundary](../concepts/tiers-and-cgo.md) to choose.
 

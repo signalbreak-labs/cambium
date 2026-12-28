@@ -422,7 +422,7 @@ func (s *schemaSet) bindXMLNode(sn cambium.SchemaNodeRef, group []*xmlElem) (*no
 		}
 		n.any = v
 	default:
-		return nil, fmt.Errorf("datatree: unsupported node kind for %q in this slice", sn.Name())
+		return nil, fmt.Errorf("datatree: unsupported node kind for %q", sn.Name())
 	}
 	return n, nil
 }

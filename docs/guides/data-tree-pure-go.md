@@ -1,31 +1,26 @@
-# Pure-Go data tree (experimental)
+# Pure-Go data tree
 
-> **Experimental — primary active data-tier focus.** All new data-tier
-> development targets `datatree` while the cgo
-> [libyang backend](data-tree-libyang.md) is **deprecated (frozen)** pending
-> removal at parity ([ADR 0007](../adr/0007-deprecate-libyangbackend-focus-datatree.md)).
-> `datatree` is still under active development: its public API is still evolving
-> as it moves through the roadmap toward full parity, and its feature scope is
-> still narrower than the frozen backend. **Do not depend on its API in
-> production yet.** Status and milestones are tracked in the
-> [roadmap](../contributing/roadmap.md).
+The `datatree` package is Cambium's **stable**, pure-Go (`CGO_ENABLED=0`) generic
+data tree for YANG instance data — requiring **no libyang and no cgo**. It
+parses a document against a Cambium schema into an ordered tree, validates it,
+supports path-addressed mutations, positional `ordered-by user` handles,
+`Diff`/`DiffApply`/`Merge`, and serializes it back in effective schema
+declaration order. The cgo [libyang backend](data-tree-libyang.md) is
+**deprecated (frozen)** pending CI workflow cutover and removal
+([ADR 0007](../adr/0007-deprecate-libyangbackend-focus-datatree.md)). Status is
+tracked in the [roadmap](../contributing/roadmap.md).
 
-The `datatree` package is a generic data tree for YANG instance data that needs
-**no libyang and no cgo**. It parses a document against a Cambium schema into an
-ordered tree and serializes it back in effective schema declaration order, so you
-can round-trip and validate generic data while staying in the pure-Go,
-`CGO_ENABLED=0` world the schema tier already lives in. It is the long-term goal —
-a complete data tier with the same portability as the schema tier — under
-construction. The API reference is the package godoc on
+The API reference is the package godoc on
 [pkg.go.dev](https://pkg.go.dev/github.com/signalbreak-labs/cambium/go/datatree).
 
 ## When to use it
 
-Reach for `datatree` when you want generic data parse/serialize/validate without a
-C toolchain, you can tolerate an unstable API, and your models stay inside its
-supported scope (below). When you need production-grade, RFC-complete validation — or the remaining edge
-cases below — use the [libyang backend](data-tree-libyang.md) instead. The
-[tiers & cgo boundary](../concepts/tiers-and-cgo.md) page lays out the trade-off.
+Use `datatree` for all generic instance data parsing, validation, mutation,
+diff/merge, and serialization in Go. It builds with `CGO_ENABLED=0`,
+cross-compiles cleanly, and enforces ordering invariants I1–I6 (with
+`go/gnmi.JSONIETFAtomicUpdateTree` for I6). The
+[tiers & cgo boundary](../concepts/tiers-and-cgo.md) page summarizes how it fits
+alongside the Schema-IR tier and the deprecated cgo backend.
 
 ## Parsing and serializing
 
@@ -286,7 +281,7 @@ if err := tree.ApplyDefaults(); err != nil {
 }
 ```
 
-This experimental method previously returned no value. Ordinary Go call
+This method previously returned no value. Ordinary Go call
 statements remain legal but would discard the error; method values typed `func()`
 and interfaces declaring `ApplyDefaults()` require migration to the new signature.
 String patterns and XPath `re-match` use the shared bounded XSD matcher, including
@@ -435,7 +430,7 @@ accepts the text, whether or not the tree has the node, like libyang.
 
 ## Supported scope and limitations
 
-This is the experimental part. `datatree` currently handles containers, leaves,
+`datatree` handles containers, leaves,
 leaf-lists, lists, opaque `anydata`/`anyxml` values across both JSON_IETF and
 XML (including XML namespaces, attributes, mixed `anyxml` content, and
 cross-format conversion where representable), RFC 7952 metadata annotations (stored

@@ -56,15 +56,16 @@ patches — and kept only as a temporary reference and differential conformance
 oracle until `datatree` reaches full parity
 ([ADR 0007](adr/0007-deprecate-libyangbackend-focus-datatree.md)).
 
-- The pure-Go **`datatree`** tier is cgo-free and the active path forward, but
-  still **experimental**. Its public API and internal value representation **will
-  change**, and it does not yet cover opaque XML `anydata`/`anyxml`, RPC / action
-  / notification data, RFC 7952 metadata, with-defaults output modes, or the full
-  XPath function set. See [guides/data-tree-pure-go.md](./guides/data-tree-pure-go.md)
-  and [contributing/roadmap.md](./contributing/roadmap.md).
-- The **libyang backend** is **deprecated (frozen)** and scheduled for removal
-  once `datatree` hits parity. Do not start new integrations on it unless you
-  specifically need the frozen oracle during the transition.
+- The pure-Go **`datatree`** tier is **stable**, cgo-free, and the primary data
+  tier (covering containers, leaves, leaf-lists, lists, opaque
+  `anydata`/`anyxml`, RPC/action/notification operations, RFC 7952 metadata,
+  RFC 6243 with-defaults, XPath 1.0 + YANG 1.1 `must`/`when`, predicated
+  leafrefs, mutable CRUD, positional `ordered-by user` handles, `Diff`/`Merge`,
+  and pure-Go gNMI atomic updates via `JSONIETFAtomicUpdateTree`). See
+  [guides/data-tree-pure-go.md](./guides/data-tree-pure-go.md) and
+  [contributing/roadmap.md](./contributing/roadmap.md).
+- The **libyang backend** is **deprecated (frozen)** and pending CI workflow
+  cutover and removal. Do not start new integrations on it.
 
 ## What happens to `ordered-by system` device order?
 
@@ -120,7 +121,7 @@ generator builds on, with no NETCONF or Terraform coupling of its own.
 - [overview.md](./overview.md) — the domain problem, the design response, the three tiers
 - [concepts/ordering.md](./concepts/ordering.md) — how order is made structural
 - [concepts/tiers-and-cgo.md](./concepts/tiers-and-cgo.md) — tier boundaries and the cgo-free closure
-- [guides/data-tree-pure-go.md](./guides/data-tree-pure-go.md) — the experimental pure-Go data tier
+- [guides/data-tree-pure-go.md](./guides/data-tree-pure-go.md) — the pure-Go data tier
 - [guides/data-tree-libyang.md](./guides/data-tree-libyang.md) — the libyang data tier
 - [guides/goyang-migration.md](./guides/goyang-migration.md) — the `compat` surface
 - [glossary.md](./glossary.md) — terms used across the docs

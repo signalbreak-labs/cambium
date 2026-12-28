@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 signalbreak-labs
 
-//go:build cgo
-
 // Command cambium runs the Go conformance suite against the shared corpus and
 // exits non-zero if any enabled fixture fails byte parity.
 package main
@@ -180,43 +178,37 @@ func main() {
 		os.Exit(1)
 	}
 	// No args: run the curated enabled set. `all`: run every manifest case.
-	// `datatree-diff`: run the datatree/libyang differential lane. Otherwise:
-	// run exactly the named cases.
+	// `pure [all | names...]`: run the pure-Go datatree lane explicitly.
+	// `datatree-diff`: run the datatree/libyang differential lane (cgo only).
+	// Otherwise: run exactly the named cases.
 	selected := enabled
-	datatreeDiff := false
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "pure":
+			switch {
+			case len(os.Args) == 2:
+				selected = enabled
+			case os.Args[2] == "all":
+				selected = nil
+			default:
+				selected = os.Args[2:]
+			}
+			runPure(dir, selected)
+			return
 		case "datatree-diff":
-			datatreeDiff = true
-			selected = os.Args[2:]
+			runDataTreeDiff(dir, os.Args[2:])
+			return
 		case "all":
 			selected = nil // nil => Run executes every case in the manifest
 		default:
 			selected = os.Args[1:]
 		}
 	}
-	if datatreeDiff {
-		passed, skipped, failed, err := conformance.RunDataTreeDifferential(dir, selected)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "error:", err)
-			os.Exit(1)
-		}
-		for _, name := range passed {
-			fmt.Printf("PASS %s\n", name)
-		}
-		for _, name := range skipped {
-			fmt.Printf("SKIP %s\n", name)
-		}
-		for _, f := range failed {
-			fmt.Printf("FAIL %s\n", f)
-		}
-		fmt.Printf("\ndatatree differential: %d passed, %d skipped, %d failed\n", len(passed), len(skipped), len(failed))
-		if len(failed) > 0 {
-			os.Exit(1)
-		}
-		return
-	}
-	passed, failed, err := conformance.Run(dir, selected)
+	runDefault(dir, selected)
+}
+
+func runPure(dir string, selected []string) {
+	passed, failed, err := conformance.RunPure(dir, selected)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
@@ -227,7 +219,7 @@ func main() {
 	for _, f := range failed {
 		fmt.Printf("FAIL %s\n", f)
 	}
-	fmt.Printf("\nconformance: %d passed, %d failed\n", len(passed), len(failed))
+	fmt.Printf("\nconformance (pure-go): %d passed, %d failed\n", len(passed), len(failed))
 	if len(failed) > 0 {
 		os.Exit(1)
 	}

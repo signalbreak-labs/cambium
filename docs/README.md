@@ -3,8 +3,9 @@
 Cambium is an order-correct YANG toolkit and SDK for Go. It loads YANG, builds a
 schema tree that remembers **effective schema declaration order**, generates typed
 Go structs with order-correct serializers, and parses/validates/serializes generic
-data — either with the experimental pure-Go `datatree` tier or the optional
-libyang-backed backend. It exists for one use case: order-sensitive,
+data — using the stable pure-Go `datatree` tier (`CGO_ENABLED=0`; the cgo
+libyang-backed backend is deprecated and pending removal). It exists for one use
+case: order-sensitive,
 NETCONF-facing workflows where RFC 7950 declaration order is structurally
 meaningful and must survive parse, codegen, and serialization.
 
@@ -56,8 +57,8 @@ This suite has three authorities, with no overlap between them:
 - [guides/codegen.md](guides/codegen.md) — package `codegen`: `GenerateGo`, what it
   emits, and the ordering guarantees baked into generated structs and serializers.
 - [guides/data-tree-pure-go.md](guides/data-tree-pure-go.md) — package `datatree`
-  (**experimental**, primary active data-tier focus): parse, validate, and
-  serialize generic data without cgo.
+  (**stable**, primary pure-Go data tier): parse, validate, mutate, diff/merge,
+  and serialize generic data without cgo.
 - [guides/data-tree-libyang.md](guides/data-tree-libyang.md) — package
   `libyangbackend` (**deprecated, frozen** per
   [ADR 0007](adr/0007-deprecate-libyangbackend-focus-datatree.md)): temporary cgo
@@ -79,8 +80,8 @@ This suite has three authorities, with no overlap between them:
   green-bar gate, the cgo-free purity check, and the TDD rule.
 - [contributing/conformance.md](contributing/conformance.md) — the shared
   `/conformance` corpus, the manifest, the tiers, and how ordering is gated.
-- [contributing/roadmap.md](contributing/roadmap.md) — current work, what is
-  experimental, and known gaps.
+- [contributing/roadmap.md](contributing/roadmap.md) — current status and known
+  gaps.
 - [contributing/adding-a-binding.md](contributing/adding-a-binding.md) — how a new
   language binding attaches as a peer against `/spec` and `/conformance`.
 - [contributing/vendor-yang.md](contributing/vendor-yang.md) — policy for distilling

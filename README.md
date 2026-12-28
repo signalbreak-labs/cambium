@@ -29,8 +29,8 @@ engine requires cgo.
 | Tier | Packages | cgo? | What you get |
 |---|---|---|---|
 | **Schema + codegen** (default) | `cambium`, `codegen`, `compat`, `cmd/cambium-ir` | no | parse YANG → ordered schema IR; introspect it; generate typed Go structs that serialize/parse/validate themselves in declaration order; export the IR as versioned JSON (`cambium.schema-ir.v1`) |
-| **Pure-Go data tree** (experimental, active focus) | `datatree` | no | generic JSON_IETF and XML trees, defaults and partial validation including leafrefs and `must`/`when`. **Unstable API.** Primary focus for all new data-tier work. Validation silently skips unsupported checks, including leafrefs with predicates. [Validation scope](docs/guides/data-tree-pure-go.md#validation-and-defaults) |
-| **libyang data backend** (deprecated, frozen) | `libyangbackend`, `gnmi` | yes | frozen cgo data engine over vendored libyang + PCRE2 and gNMI atomic JSON_IETF helper (I6). No new features or C-engine patches; scheduled for removal once `datatree` reaches full parity ([ADR 0007](docs/adr/0007-deprecate-libyangbackend-focus-datatree.md)) |
+| **Pure-Go data tree** (default) | `datatree`, `gnmi` (pure-Go helper) | no | generic JSON_IETF and XML trees, operations (RPC/action/notification), opaque `anydata`/`anyxml`, RFC 7952 metadata, RFC 6243 with-defaults, validation (including predicated leafrefs, `must`/`when`, and opt-in `StrictValidation`), mutable path-addressed CRUD, positional `ordered-by user` handles, `Select`/`Slice`, `Diff`/`DiffApply`/`Merge`, and pure-Go gNMI atomic JSON_IETF updates (I1–I6). [Guide](docs/guides/data-tree-pure-go.md) |
+| **libyang data backend** (deprecated, frozen) | `libyangbackend`, `gnmi` (cgo wrapper) | yes | frozen cgo data engine over vendored libyang + PCRE2. No new features or C-engine patches; scheduled for removal after the pure-Go CI workflow cutover ([ADR 0007](docs/adr/0007-deprecate-libyangbackend-focus-datatree.md)) |
 
 The first two tiers are in the cgo-free default import closure, verified
 mechanically by `scripts/check-go-default-pure.sh`. The libyang backend stays
@@ -96,8 +96,8 @@ func main() {
 
 From the same ordered IR, `codegen.GenerateGo(ctx, "order-demo")` emits typed Go
 structs with keys-first, declaration-order XML/JSON_IETF serializers. To parse and
-validate generic instance data, use the pure-Go `datatree` tier (experimental) or
-the libyang backend. See the [quickstart](docs/guides/quickstart.md).
+validate generic instance data, use the pure-Go `datatree` tier. See the
+[quickstart](docs/guides/quickstart.md).
 
 ## Documentation
 
@@ -108,8 +108,8 @@ Full docs live in [`docs/`](docs/README.md). Start with the
 - [Install](docs/guides/install.md) · [Quickstart](docs/guides/quickstart.md)
 - [Schema introspection](docs/guides/schema-introspection.md) — package `cambium`
 - [Codegen](docs/guides/codegen.md) — package `codegen`
-- [Pure-Go data tree](docs/guides/data-tree-pure-go.md) — package `datatree` (experimental)
-- [libyang backend](docs/guides/data-tree-libyang.md) — packages `libyangbackend` and the `gnmi` payload helper
+- [Pure-Go data tree](docs/guides/data-tree-pure-go.md) — package `datatree`
+- [libyang backend](docs/guides/data-tree-libyang.md) — deprecated (frozen) `libyangbackend` and the cgo `gnmi` wrapper
 - [Downstream schema consumers](docs/guides/downstream-schema-consumers.md) — the versioned SchemaIR export (`cmd/cambium-ir`)
 - [Migrating from goyang](docs/guides/goyang-migration.md) — package `compat`
 
@@ -125,19 +125,22 @@ API reference is the package godoc, browsable on
 
 ## Project status
 
-The Schema-IR tier (schema + codegen) is stable and the shared conformance
-corpus passes. The optional cgo `libyangbackend` is **deprecated (frozen)** — no
-new features or C-engine patches — and kept only as a temporary reference and
-differential conformance oracle pending removal once `datatree` reaches full
-parity ([ADR 0007](docs/adr/0007-deprecate-libyangbackend-focus-datatree.md)).
-All active data-tier work is focused on the pure-Go `datatree` tier, which is
-still **experimental** — its API and value representation will change; its
-supported subset (194/222 data cases) is gated against the frozen backend by a
-differential conformance lane. Current work and known gaps are tracked in
+The Schema-IR tier (schema + codegen) and the pure-Go `datatree` data tier are
+**stable** and run with `CGO_ENABLED=0` (`go run ./cmd/cambium all`). 221 of the
+222 backend/data conformance cases pass directly in `go/conformance` (`RunPure`)
+and against the frozen differential lane (`datatree-diff`); the sole remaining
+case (`json-ietf-anydata-anyxml-representation`) already matches XML
+byte-for-byte and produces valid RFC 7951 JSON_IETF in pure Go, pending golden
+repair when the frozen libyang 5.4.9 backend is removed. The optional cgo
+`libyangbackend` is **deprecated (frozen)** — no new features or C-engine
+patches — and kept temporarily pending CI workflow cutover and removal
+([ADR 0007](docs/adr/0007-deprecate-libyangbackend-focus-datatree.md)). Current
+status is tracked in
 [docs/contributing/roadmap.md](docs/contributing/roadmap.md). gNMI support is a
 deliberately small, payload-only helper (`go/gnmi`): it emits `ordered-by user`
-data as one atomic JSON_IETF update value (invariant I6) and stops short of any
-client, session, or transport ownership.
+data as one atomic JSON_IETF update value (invariant I6) via
+`JSONIETFAtomicUpdateTree` and stops short of any client, session, or transport
+ownership.
 
 ## Acknowledgements
 

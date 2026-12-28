@@ -1,8 +1,8 @@
 # Cambium SDK API — Contract
 
 > Status: **normative draft v0.2** · Layer: `/spec` (shared, **language-neutral** contract).
-> **Implemented binding today: Go** (`go/cambium`, `go/codegen`, `go/compat`, the experimental
-> `go/datatree`, and optional `go/libyangbackend`). This file specifies **behavior**, not
+> **Implemented binding today: Go** (`go/cambium`, `go/codegen`, `go/compat`, the stable
+> pure-Go `go/datatree`, and deprecated `go/libyangbackend`). This file specifies **behavior**, not
 > signatures: the Go API reference is the package godoc on
 > [pkg.go.dev](https://pkg.go.dev/github.com/signalbreak-labs/cambium/go). Where godoc and this
 > contract disagree on behavior, **`/spec` wins**.
@@ -23,20 +23,27 @@ This API contract is tiered:
 - **Schema-IR tier (pure Go, `CGO_ENABLED=0`):** packages `cambium`, `codegen`, `compat`. Guarantees
   libyang-free public handles, effective schema declaration order, type/constraint metadata,
   module/import/prefix APIs, and codegen input order.
-- **Pure-Go data tier (experimental, primary active focus, `CGO_ENABLED=0`):** package `datatree`. A cgo-free generic data
-  tree (parse/serialize JSON_IETF + XML, validation over a partial RFC-7950 scope, defaults). All new
-  data-tier work targets this package. Its API and value representation are **unstable**, and it does
-  not yet provide the complete data-tier guarantees below. `Validate()` and
+- **Pure-Go data tier (stable, primary shipping tier, `CGO_ENABLED=0`):** package `datatree`. A
+  cgo-free generic data tree providing JSON_IETF and XML parse/serialize, typed immutable `Value`
+  storage, structured opaque `anydata`/`anyxml`, RPC/action/notification operations (`ParseOp` /
+  `ParseOpModules`), RFC 7952 metadata annotations, RFC 6243 with-defaults output modes
+  (`SerializeWithOptions`), defaults (`ApplyDefaults` / `AddDefaults`), validation (mandatory,
+  cardinality, uniqueness, predicated leafrefs, `deref()`, `must`/`when` over XPath 1.0 + YANG 1.1,
+  and opt-in `StrictValidation` returning `ErrUnsupportedValidation`), mutable path-addressed CRUD
+  (`New`, `NewModules`, `Duplicate`, `NewPath`, `SetValue`, `RemovePath`, `UnlinkPath`),
+  generation-checked `NodeRef` handles (`CAMBIUM_E0007`), `Select`, `Slice`, positional-only
+  `UserOrderedList` / `UserOrderedLeafList` handles (`CAMBIUM_E0005`), transactional
+  `Diff`/`DiffApply`, atomic `Merge` (`CAMBIUM_E0003`), and pure-Go gNMI atomic JSON_IETF updates
+  (`go/gnmi.JSONIETFAtomicUpdateTree`, invariant I6). `Validate()` and
   `ValidateWithOptions(ValidationOptions{})` check required leafref leaves and
   leaf-lists with list-key predicates and `deref()` paths against the selected
   rows by default (`LeafRefPredicates` is retained as a compatibility field).
   Unsupported predicated paths return an evaluation error.
   `ValidationOptions{StrictValidation: true}` returns an error wrapping
   `ErrUnsupportedValidation` instead of silently skipping unsupported checks.
-- **Backend/data tier (deprecated, frozen, cgo):** package `libyangbackend`. Guarantees data parsing, full
-  RFC-7950 validation, serialization, diff/merge, and byte-level conformance fixtures. Frozen with no
-  new features or C-engine patches as a temporary reference and differential oracle until `datatree`
-  reaches full parity (see `docs/adr/0007-deprecate-libyangbackend-focus-datatree.md`).
+- **Backend/data tier (deprecated, frozen, cgo):** package `libyangbackend`. Frozen with no
+  new features or C-engine patches pending CI workflow cutover and removal
+  (see `docs/adr/0007-deprecate-libyangbackend-focus-datatree.md`).
 
 The pure-Go default packages MUST build and test with `CGO_ENABLED=0` and MUST NOT import libyang or
 `internal/libyang` through their dependency closure. Byte-for-byte serialization parity applies only
