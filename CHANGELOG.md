@@ -456,8 +456,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the opaque entries of a leaf-list. It replaced the value of the first one. Opaque entries
   of a leaf-list or list stay grouped in one JSON array per module, JSON opaque leaf-lists
   of `empty` (`[[null]]`) keep their outer array, opaque JSON scalars and `anyxml` I-JSON
-  payloads (including `null`, empty/nested/mixed arrays, escaped member names, and literal
-  `"@"` or prefixed keys) round-trip and merge verbatim, `anydata` annotations serialize inside `"@"` (RFC 7952
+  values (including `null`, empty/nested/mixed arrays, empty and escaped member names,
+  UTF-16 surrogate pairs, literal `"@"` or prefixed keys, and modeled subtrees for XPath
+  and XML round-trips) round-trip, diff and merge verbatim while XML serialization rejects
+  non-XML member names and raw JSON arrays cleanly, `anydata` annotations serialize inside `"@"` (RFC 7952
   section 5.2.2) while `anyxml` annotations (including arrays) serialize as a single
   sibling `"@name"` object (section 5.2.3), XML-parsed opaque children
   (including empty strings, whitespace-only containers and `anydata`, and invalid numeric
