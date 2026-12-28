@@ -39,7 +39,11 @@
 // JSON_IETF, participate in type and instance-identifier validation, and are
 // queryable through the XPath attribute (@) axis. SerializeWithOptions supports
 // non-mutating RFC 6243 with-defaults output modes (explicit, trim, report-all,
-// and report-all-tagged).
+// and report-all-tagged). New, NewModules, Duplicate, AddDefaults, Get, TryGet,
+// Exists, RootRefs, Select, Slice, NewPath, SetValue, RemovePath, UnlinkPath,
+// positional UserOrderedList and UserOrderedLeafList handles, Diff, DiffApply,
+// and Merge provide the full pure-Go mutable data-tree API with generation-
+// checked NodeRef handles (CAMBIUM_E0007 when stale).
 package datatree
 
 import (

@@ -71,6 +71,26 @@ func cloneOpaque(o *opaqueValue) *opaqueValue {
 	return &cp
 }
 
+func sameOpaque(a, b *opaqueValue) bool {
+	if a.isEmpty() && b.isEmpty() {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.kind != b.kind || a.name != b.name || a.module != b.module || a.ns != b.ns ||
+		a.text != b.text || a.boolean != b.boolean || !slices.Equal(a.attrs, b.attrs) ||
+		!slices.Equal(a.rawJSON, b.rawJSON) || len(a.children) != len(b.children) {
+		return false
+	}
+	for i := range a.children {
+		if !sameOpaque(a.children[i], b.children[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 func parseOpaqueJSON(raw json.RawMessage) (*opaqueValue, error) {
 	compact, err := compactJSON(raw)
 	if err != nil {

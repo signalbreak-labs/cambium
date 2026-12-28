@@ -15,6 +15,7 @@ import (
 type dataPathParseOpts struct {
 	allowRoot         bool
 	strictSlice       bool
+	allowBareList     bool
 	allowBareLeafList bool
 	allowPositional   bool
 }
@@ -280,6 +281,9 @@ func resolveStepPreds(s *schemaSet, sn cambium.SchemaNodeRef, preds []rawPathPre
 
 func resolveListPreds(s *schemaSet, sn cambium.SchemaNodeRef, preds []rawPathPred, path string, opts dataPathParseOpts) (dataPathStep, error) {
 	step := dataPathStep{schema: sn}
+	if len(preds) == 0 && opts.allowBareList {
+		return step, nil
+	}
 	keys := childRefs(sn.ListKeys())
 	if len(keys) == 0 {
 		if opts.strictSlice {
@@ -449,6 +453,66 @@ func entryMatchesKeys(entry []*node, keys []dataPathKeyPred) bool {
 		}
 	}
 	return true
+}
+
+func sameEntryKeys(keys []cambium.SchemaNodeRef, a, b []*node) bool {
+	for _, k := range keys {
+		want := schemaNodeKey(k)
+		var va, vb leafValue
+		foundA, foundB := false, false
+		for _, c := range a {
+			if c.kind == kindLeaf && dataNodeKey(c) == want {
+				va, foundA = c.value, true
+				break
+			}
+		}
+		for _, c := range b {
+			if c.kind == kindLeaf && dataNodeKey(c) == want {
+				vb, foundB = c.value, true
+				break
+			}
+		}
+		if foundA != foundB || (foundA && !sameParsedValue(va, vb)) {
+			return false
+		}
+	}
+	return true
+}
+
+func entryKeyValues(keys []cambium.SchemaNodeRef, entry []*node) []dataPathKeyPred {
+	out := make([]dataPathKeyPred, 0, len(keys))
+	for _, k := range keys {
+		want := schemaNodeKey(k)
+		for _, c := range entry {
+			if c.kind == kindLeaf && dataNodeKey(c) == want {
+				out = append(out, dataPathKeyPred{schema: k, value: c.value})
+				break
+			}
+		}
+	}
+	return out
+}
+
+func locateNodeWrapper(t *Tree, steps []dataPathStep) (parent *nodeTarget, dn *node, ok bool) {
+	if len(steps) == 0 {
+		return nil, nil, false
+	}
+	var level []*node
+	if len(steps) == 1 {
+		level = t.roots
+	} else {
+		p, pok := locateTarget(t, steps[:len(steps)-1])
+		if !pok {
+			return nil, nil, false
+		}
+		parent = p
+		level = *t.parentSlicePtr(p)
+	}
+	dn = findDataNode(level, steps[len(steps)-1].schema)
+	if dn == nil {
+		return nil, nil, false
+	}
+	return parent, dn, true
 }
 
 func locateTarget(t *Tree, steps []dataPathStep) (*nodeTarget, bool) {
