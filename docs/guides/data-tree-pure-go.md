@@ -1,12 +1,14 @@
 # Pure-Go data tree (experimental)
 
-> **Experimental.** The `datatree` package is under active development. Its public
-> API and its internal value representation **will change** — a raw-JSON-token
-> representation is being reworked into a neutral value model. Its feature scope is
-> narrower than the [libyang backend](data-tree-libyang.md). **Do not depend on its
-> API in production yet.** If you need stable, RFC-complete data handling today, use
-> the [libyang backend](data-tree-libyang.md). Status and direction are tracked in
-> the [roadmap](../contributing/roadmap.md).
+> **Experimental — primary active data-tier focus.** All new data-tier
+> development targets `datatree` while the cgo
+> [libyang backend](data-tree-libyang.md) is **deprecated (frozen)** pending
+> removal at parity ([ADR 0007](../adr/0007-deprecate-libyangbackend-focus-datatree.md)).
+> `datatree` is still under active development: its public API and its internal
+> value representation **will change** — a raw-JSON-token representation is being
+> reworked into a neutral value model — and its feature scope is still narrower
+> than the frozen backend. **Do not depend on its API in production yet.** Status
+> and milestones are tracked in the [roadmap](../contributing/roadmap.md).
 
 The `datatree` package is a generic data tree for YANG instance data that needs
 **no libyang and no cgo**. It parses a document against a Cambium schema into an
@@ -425,7 +427,7 @@ against `datatree` as needing revision when that lands.
 
 ## See also
 
-- [libyang backend](data-tree-libyang.md) — the complete, stable data engine.
+- [libyang backend](data-tree-libyang.md) — deprecated (frozen) cgo reference and differential oracle ([ADR 0007](../adr/0007-deprecate-libyangbackend-focus-datatree.md)).
 - [Tiers & the cgo boundary](../concepts/tiers-and-cgo.md) — choosing a tier.
-- [Architecture](../concepts/architecture.md) — why two data-tree implementations exist.
-- [Roadmap](../contributing/roadmap.md) — `datatree` status and direction.
+- [Architecture](../concepts/architecture.md) — the hexagonal layering and cgo boundary.
+- [Roadmap](../contributing/roadmap.md) — `datatree` status and path to parity.

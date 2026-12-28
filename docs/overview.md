@@ -120,25 +120,29 @@ For its supported constructs it preserves **I1/I2/I3/I5**.
 > [pure-Go data tree guide](guides/data-tree-pure-go.md) has the exact supported
 > surface and [the roadmap](contributing/roadmap.md) tracks status.
 
-### libyang data backend tier — optional, requires cgo
+### libyang data backend tier — deprecated (frozen), requires cgo
 
 Packages `libyangbackend` and `internal/libyang`. A generic `DataTree` over a
 vendored, statically linked libyang + PCRE2: parse, full RFC-7950 semantic
 validation (`must`, `when`, `mandatory`, leafref), serialize, diff, merge, and LYB.
-This is the mature, complete data engine. The cost is real and explicit: it
-requires cgo and a one-time native build (`bash go/internal/libyang/build.sh`),
-stays strictly outside the default cgo-free closure, uses a coarse-grained
-whole-document FFI boundary, treats `ly_ctx` as build-once-then-frozen, and its
-data trees are not concurrency-safe. A frozen context may be shared for schema
-reads and parsing independent trees; trees and borrowed handles require external
-synchronization or per-goroutine copies. Guarantees **I1/I2/I3/I4/I5** over real
-data; the backend-tier `go/gnmi` helper carries **I6** as one atomic JSON_IETF
-payload value without adding a gNMI client or transport.
+This tier is **deprecated and frozen** — no new features or C-engine patches — and
+remains in the tree only as a temporary reference and differential conformance
+oracle until pure-Go `datatree` reaches full parity
+([ADR 0007](adr/0007-deprecate-libyangbackend-focus-datatree.md)). It requires cgo
+and a one-time native build (`bash go/internal/libyang/build.sh`), stays strictly
+outside the default cgo-free closure, uses a coarse-grained whole-document FFI
+boundary, treats `ly_ctx` as build-once-then-frozen, and its data trees are not
+concurrency-safe. A frozen context may be shared for schema reads and parsing
+independent trees; trees and borrowed handles require external synchronization or
+per-goroutine copies. Guarantees **I1/I2/I3/I4/I5** over real data; the
+backend-tier `go/gnmi` helper carries **I6** as one atomic JSON_IETF payload
+value without adding a gNMI client or transport.
 
-**Choosing a tier.** Schema and codegen only → Schema-IR tier, no C build. Generic
-data round-trip and validation without a C toolchain, and you can tolerate an
-unstable API → the experimental `datatree` tier. Production-grade, RFC-complete
-data validation → the libyang backend.
+**Choosing a tier.** Schema and codegen only → Schema-IR tier, no C build. All
+new generic data-tree development → the pure-Go `datatree` tier (still
+experimental, primary active focus). The deprecated, frozen libyang backend is
+kept only for existing consumers and as a temporary differential oracle until
+`datatree` reaches parity ([ADR 0007](adr/0007-deprecate-libyangbackend-focus-datatree.md)).
 
 ## Relationship to goyang
 

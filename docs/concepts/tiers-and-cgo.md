@@ -12,8 +12,8 @@ stays cgo-free. For the structural "why it's shaped this way" treatment, read
 | Tier | Packages | cgo? | What it does | Stability |
 |---|---|---|---|---|
 | **Schema-IR** | `cambium`, `codegen`, `compat` | no | parse YANG → ordered schema IR, introspect, schema-level static validation, typed-struct codegen | stable |
-| **Pure-Go data tree** | `datatree` | no | generic data: parse/serialize JSON_IETF + XML, validate, defaults — without libyang | **experimental** |
-| **libyang backend** | `libyangbackend` | yes | full RFC-7950 data engine: parse/validate/serialize/diff/merge/LYB | stable |
+| **Pure-Go data tree** | `datatree` | no | generic data: parse/serialize JSON_IETF + XML, validate, defaults — without libyang (primary active focus) | **experimental** |
+| **libyang backend** | `libyangbackend` | yes | frozen cgo data engine: parse/validate/serialize/diff/merge/LYB ([ADR 0007](../adr/0007-deprecate-libyangbackend-focus-datatree.md)) | **deprecated (frozen)** |
 
 ## Which tier do I need?
 
@@ -28,19 +28,21 @@ Start from what you are trying to do, not from a package name.
   [schema introspection](../guides/schema-introspection.md) and
   [codegen](../guides/codegen.md) guides.
 
-- **"I need to parse, validate, and serialize generic instance data, with
-  production-grade RFC-7950 semantics."** → **libyang backend.** This is the
-  complete data engine: full `must`/`when` XPath, leafref instance existence over
-  the whole function set, diff/merge, and LYB. It costs a one-time native build and
-  cgo. See the [libyang backend guide](../guides/data-tree-libyang.md).
+- **"I need to parse, validate, and serialize generic instance data."** → All
+  new data-tier investment is in the pure-Go **`datatree` tier** (experimental,
+  cgo-free). It parses/serializes JSON_IETF and XML and validates without a C
+  toolchain, though its API and value representation will still change and it
+  does not yet cover opaque XML `anydata`/`anyxml`, RPC/action/notification data,
+  or the full XPath function set. See the
+  [pure-Go data tree guide](../guides/data-tree-pure-go.md) and
+  [roadmap](../contributing/roadmap.md).
 
-- **"I need generic data round-trip and validation, but I want to stay cgo-free and
-  I can tolerate an unstable API and a narrower feature set."** → the **experimental
-  `datatree` tier.** It parses/serializes JSON_IETF and XML and validates without a
-  C toolchain, but its API and value representation will change, and it does not yet
-  cover opaque XML `anydata`/`anyxml`, RPC/action/notification data, or the full
-  XPath function set. See the [pure-Go data tree guide](../guides/data-tree-pure-go.md). If you
-  need stability today, use the libyang backend instead.
+- **"I already rely on the cgo `libyangbackend`."** → **Deprecated (frozen)** per
+  [ADR 0007](../adr/0007-deprecate-libyangbackend-focus-datatree.md). It remains
+  in the tree with no new features or C-engine patches as a temporary reference
+  and differential conformance oracle until `datatree` reaches full parity, at
+  which point it will be removed. See the
+  [libyang backend guide](../guides/data-tree-libyang.md).
 
 - **"I'm migrating from openconfig/goyang."** → **Schema-IR tier, `compat` package.**
   It mirrors goyang's `pkg/yang` surface. See the
@@ -52,15 +54,15 @@ Start from what you are trying to do, not from a package name.
           ┌───────────────┴────────────────┐
         SCHEMA                            DATA
           │                                │
-   Schema-IR tier              Need full RFC-7950 semantics
-   (cambium/codegen/compat)    and a stable API?
+   Schema-IR tier              Existing cgo caller needing
+   (cambium/codegen/compat)    the frozen oracle during transition?
    pure Go, no cgo                 │
                           ┌────────┴─────────┐
-                        YES                  NO — and want cgo-free,
-                         │                   tolerate experimental
+                        YES                  NO — active focus
+                         │                   (pure Go, cgo-free)
                   libyang backend                  │
-                  (cgo, complete)            datatree tier
-                                             (pure Go, experimental)
+               (deprecated, frozen;          datatree tier
+                removed at parity)           (experimental)
 ```
 
 ## What the cgo boundary costs

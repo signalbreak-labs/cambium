@@ -56,10 +56,12 @@ This suite has three authorities, with no overlap between them:
 - [guides/codegen.md](guides/codegen.md) — package `codegen`: `GenerateGo`, what it
   emits, and the ordering guarantees baked into generated structs and serializers.
 - [guides/data-tree-pure-go.md](guides/data-tree-pure-go.md) — package `datatree`
-  (**experimental**): parse, validate, and serialize generic data without cgo.
+  (**experimental**, primary active data-tier focus): parse, validate, and
+  serialize generic data without cgo.
 - [guides/data-tree-libyang.md](guides/data-tree-libyang.md) — package
-  `libyangbackend`: build the engine, then parse, validate, serialize, diff, merge,
-  and emit LYB over real data; includes the `gnmi` atomic JSON_IETF payload helper.
+  `libyangbackend` (**deprecated, frozen** per
+  [ADR 0007](adr/0007-deprecate-libyangbackend-focus-datatree.md)): temporary cgo
+  reference and differential oracle pending removal at `datatree` parity.
 - [Loading multiple modules](guides/batch-loading.md) and
   [listing implemented names](guides/schema-memory.md) with the native backend.
 - [Compiled constraints](guides/constraint-census.md) and the limits of

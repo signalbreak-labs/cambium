@@ -4,12 +4,16 @@ Agent + contributor guide for **Cambium** (signalbreak-labs) — a modern,
 order-correct **YANG toolkit / SDK**. The **implemented stack today is Go**.
 Successor to openconfig/goyang (the YANG parser/AST library — **not** ygot).
 Cambium loads YANG, builds an order-correct schema tree, generates typed structs,
-and serializes to generic ordered XML / JSON_IETF. Generic RFC-7950 data parsing,
-validation, and serialization are provided two ways: an **experimental pure-Go
-data tree** (`go/datatree`, cgo-free) and the mature **optional libyang-backed
-backend** (`go/libyangbackend`, cgo). A downstream **YANG → Terraform-provider**
-generator that emits NETCONF lives in a **separate repo that consumes Cambium** —
-not a Cambium deliverable (see Non-goals).
+and serializes to generic ordered XML / JSON_IETF. For generic RFC-7950 data
+parsing, validation, and serialization, **pure-Go `go/datatree` (`CGO_ENABLED=0`,
+currently experimental) is the primary active development focus**. The optional
+cgo **libyang-backed backend** (`go/libyangbackend`, `go/internal/libyang`) is
+**deprecated (frozen)** — no new features or C-engine patches — and kept only as
+a temporary reference / differential conformance oracle until `go/datatree`
+reaches full parity (see
+`docs/adr/0007-deprecate-libyangbackend-focus-datatree.md`). A downstream
+**YANG → Terraform-provider** generator that emits NETCONF lives in a **separate
+repo that consumes Cambium** — not a Cambium deliverable (see Non-goals).
 
 `CLAUDE.md` is a symlink to this file; other tools read `AGENTS.md` natively.
 **Edit this file — never `CLAUDE.md` directly.**
@@ -49,19 +53,23 @@ Three tiers, split by what they need to build and run:
   `go/compat`): YANG parse → ordered schema IR, introspection, schema-level static
   validation, and typed-struct **codegen** with native XML/JSON_IETF (de)serializers,
   `Validate()`, with-defaults, and RFC-7952 metadata.
-- **Pure-Go data tier — pure Go, `CGO_ENABLED=0`, EXPERIMENTAL** (`go/datatree`):
-  a generic data tree that parses/serializes JSON_IETF + XML and validates
-  (mandatory, cardinality, uniqueness, leafref existence, `must`/`when` over a core
-  XPath subset) and applies defaults, all cgo-free. In the default purity closure
-  (`scripts/check-go-default-pure.sh`). **API + internal value representation are
-  unstable** and its scope is narrower than the backend (`anydata`/`anyxml` round-trip
-  as opaque content in JSON_IETF only - compact JSON, never schema-validated, and not
-  cross-format-convertible; no opaque XML; no RPC/action/notification data; partial
-  XPath). Not yet a stable public surface.
-- **Backend/data tier — optional, requires cgo** (`go/libyangbackend`,
+- **Pure-Go data tier — pure Go, `CGO_ENABLED=0`, EXPERIMENTAL (primary active focus)**
+  (`go/datatree`): a generic data tree that parses/serializes JSON_IETF + XML and
+  validates (mandatory, cardinality, uniqueness, leafref existence, `must`/`when`
+  over a core XPath subset) and applies defaults, all cgo-free. In the default
+  purity closure (`scripts/check-go-default-pure.sh`). **All new data-tier work
+  belongs here.** **API + internal value representation are unstable** and its
+  scope is still narrower than the frozen backend (`anydata`/`anyxml` round-trip
+  as opaque content in JSON_IETF only - compact JSON, never schema-validated, and
+  not cross-format-convertible; no opaque XML; no RPC/action/notification data;
+  partial XPath). Not yet a stable public surface.
+- **Backend/data tier — deprecated (frozen), requires cgo** (`go/libyangbackend`,
   `go/internal/libyang`): generic `DataTree` parse/validate/serialize/diff/merge/LYB
-  over libyang — the complete, RFC-7950 data engine. Must stay **outside** the
-  default (cgo-free) import closure.
+  over libyang. **Deprecated and frozen** — no new features or C-engine patches;
+  kept temporarily for build/security maintenance and as the differential
+  conformance oracle, scheduled for removal once `go/datatree` reaches full
+  parity (see `docs/adr/0007-deprecate-libyangbackend-focus-datatree.md`). Must
+  stay **outside** the default (cgo-free) import closure.
 
 ## Non-goals (out of scope — downstream consumers, not Cambium)
 Cambium is a library/SDK. It does **not**: send or model NETCONF transport (no
@@ -83,10 +91,10 @@ NETCONF/Terraform coupling) **are** in scope and stay.
                          package cambium  — pure-Go schema IR (cgo-free default)
                          codegen          — pure-Go typed-struct generator (cgo-free)
                          compat           — goyang-compatible surface (cgo-free)
-                         datatree         — experimental pure-Go data tree (cgo-free)
+                         datatree         — experimental pure-Go data tree (cgo-free, active focus)
                          gnmi             — optional gNMI JSON_IETF I6 helper (cgo, outside default closure)
-                         libyangbackend   — optional libyang data tier (cgo, outside default closure)
-                         internal/libyang — cgo engine bindings + static build
+                         libyangbackend   — deprecated (frozen) libyang data tier (cgo, outside default closure)
+                         internal/libyang — deprecated (frozen) cgo engine bindings + static build
                          cmd/cambium      — conformance runner (cgo)
                          cmd/cambium-ir   — SchemaIR JSON exporter (cgo-free)
 /scripts/              green-bar, engine-config + release-flatten checks, conformance authoring

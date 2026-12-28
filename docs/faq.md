@@ -50,25 +50,21 @@ tier boundaries are laid out in
 
 ## Pure-Go data tree vs libyang backend — which should I use?
 
-Both give you a generic instance-data tree; they trade scope and stability against
-the cgo build requirement.
+All new data-tier development is focused on pure-Go **`datatree`**. The cgo
+**libyang backend** is **deprecated (frozen)** — no new features or C-engine
+patches — and kept only as a temporary reference and differential conformance
+oracle until `datatree` reaches full parity
+([ADR 0007](adr/0007-deprecate-libyangbackend-focus-datatree.md)).
 
-- The pure-Go **`datatree`** tier is cgo-free but **experimental**. Its public API
-  and internal value representation **will change** (the current raw-JSON-token
-  representation is being reworked), and its scope is narrower than the backend: no
-  opaque XML `anydata`/`anyxml`, no RPC / action / notification data, and an XPath
-  engine that skips functions and axes it does not implement, such as `deref()`,
-  `enum-value()`, `translate()`, and explicit axes. Reach for it only if you need a
-  cgo-free data round-trip and can tolerate API churn. See
-  [guides/data-tree-pure-go.md](./guides/data-tree-pure-go.md) for the exact
-  supported surface.
-- The **libyang backend** is the complete, stable RFC-7950 data engine — but it
-  needs cgo and a one-time native build. Use it for production-grade data work.
-
-So: cgo-free and you can live with churn → `datatree`; complete and stable →
-the libyang backend. When in doubt, prefer the backend for its stability — accepting
-the one-time cgo build that buys it. The next two questions cover the backend
-specifically.
+- The pure-Go **`datatree`** tier is cgo-free and the active path forward, but
+  still **experimental**. Its public API and internal value representation **will
+  change**, and it does not yet cover opaque XML `anydata`/`anyxml`, RPC / action
+  / notification data, RFC 7952 metadata, with-defaults output modes, or the full
+  XPath function set. See [guides/data-tree-pure-go.md](./guides/data-tree-pure-go.md)
+  and [contributing/roadmap.md](./contributing/roadmap.md).
+- The **libyang backend** is **deprecated (frozen)** and scheduled for removal
+  once `datatree` hits parity. Do not start new integrations on it unless you
+  specifically need the frozen oracle during the transition.
 
 ## What happens to `ordered-by system` device order?
 
@@ -91,19 +87,12 @@ list in the data tier.
 
 ## Do I need the libyang backend?
 
-Only if you need a complete, stable data tier. The **Backend/data tier (optional,
-requires cgo)** — packages `libyangbackend` and `internal/libyang` — provides the
-generic `DataTree` for parsing, validating, serializing, diffing, merging, and LYB
-(de)serialization over real instance data, plus full RFC-7950 semantic validation:
-`must`/`when` XPath constraints and leafref instance existence.
-
-The pure Schema-IR tier's `Validate()` covers structural and type constraints
-(cardinality, range, length, pattern, unique, mandatory, choice) but *not*
-`must`/`when` or leafref existence — those are delegated to libyang. So you need
-the backend when you want production-grade data trees or those semantic checks; you
-do not need it for schema introspection or codegen. If you want a data tree without
-a C toolchain and can tolerate an unstable API, the experimental `datatree` tier
-(above) is the cgo-free alternative.
+No for schema introspection or codegen, and it is **deprecated (frozen)** for
+new data-tier work per
+[ADR 0007](adr/0007-deprecate-libyangbackend-focus-datatree.md). The cgo tier
+(`libyangbackend` and `internal/libyang`) receives no new features or C-engine
+patches and remains in the repository only as a temporary reference and
+differential conformance oracle until pure-Go `datatree` reaches full parity.
 
 Building the backend is a one-time static build of vendored PCRE2 + libyang:
 
