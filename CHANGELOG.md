@@ -451,15 +451,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   that it has, also for the keys of a list. It dropped them if the target had the node.
   They are new data for `Validate`. `Merge` also rejects settled union leaf values of
   different member types that share canonical text (such as `1` and `"1"`) before
-  mutating the target (RFC 7951 section 6.10).
+  mutating the target, and `Diff`/`Merge` distinguish settled union leaf member types
+  inside `anyxml` (RFC 7951 section 6.10). JSON parsing also attaches positional `@name`
+  metadata arrays on system-ordered leaf-lists to their original JSON array positions
+  before canonical sorting (RFC 7952 section 5.2.4).
 - `Merge` keeps opaque nodes with the same name from different modules apart, as well as
   the opaque entries of a leaf-list. It replaced the value of the first one. Opaque entries
   of a leaf-list or list stay grouped in one JSON array per module, JSON opaque leaf-lists
   of `empty` (`[[null]]`) keep their outer array, opaque JSON scalars and `anyxml` I-JSON
   values (including `null`, empty/nested/mixed arrays, empty and escaped member names,
-  UTF-16 surrogate pairs, literal `"@"` or prefixed keys, and modeled subtrees for XPath
-  and XML round-trips) round-trip, diff and merge verbatim while XML serialization rejects
-  non-XML member names and raw JSON arrays cleanly, `anydata` annotations serialize inside `"@"` (RFC 7952
+  UTF-16 surrogate pairs, literal `"@"` or prefixed keys, unrewritten identity/path/numeric
+  strings, literal arrays and nested `anydata`, and modeled subtrees including `empty`
+  leaves/leaf-lists for XPath and XML round-trips) round-trip (including LYB), diff and
+  merge verbatim while XML serialization rejects non-XML member names and raw JSON arrays
+  cleanly, `anydata` annotations serialize inside `"@"` (RFC 7952
   section 5.2.2) while `anyxml` annotations (including arrays) serialize as a single
   sibling `"@name"` object (section 5.2.3), XML-parsed opaque children
   (including empty strings, whitespace-only containers and `anydata`, and invalid numeric
