@@ -67,9 +67,10 @@ static LY_ERR lyd_validate_duplicates(const struct lyd_node *first, const struct
 #define CAM_VALIDATE_NEW_DEFAULTS 0x80000000u /**< only drop newly imported defaults with false conditions */
 #define CAM_PRE_NODE 0x1000u     /**< newly imported default or ancestor during transfer check */
 #define CAM_IMPORTED_DFLT 0x2000u /**< default node newly imported by Merge or UserOrderedList insert */
-#define CAM_OPAQ_INPUT 0x00010000u  /**< opaque node created for RPC/action input */
-#define CAM_OPAQ_OUTPUT 0x00020000u /**< opaque node created for RPC/action output */
-#define CAM_OPAQ_NULL 0x00040000u   /**< JSON opaque node parsed from literal null */
+#define CAM_OPAQ_INPUT 0x00010000u    /**< opaque node created for RPC/action input */
+#define CAM_OPAQ_OUTPUT 0x00020000u   /**< opaque node created for RPC/action output */
+#define CAM_OPAQ_NULL 0x00040000u     /**< JSON opaque node parsed from literal null */
+#define CAM_OPAQ_RAW_JSON 0x00080000u /**< JSON opaque node storing raw JSON array text */
 #define CAM_OPAQ_HINTS_MASK 0x0000FFFFu
 
 static void
@@ -1472,20 +1473,22 @@ cam_fits_schema(const struct lyd_node *node, const struct lysc_node *snode)
     LY_CHECK_RET(!snode, 0);
     raw_hints = opaq->hints & CAM_OPAQ_HINTS_MASK;
     hints = (raw_hints == LYD_HINT_DATA) ? 0 : raw_hints;
-    if (((hints & LYD_NODEHINT_LEAFLIST) && (snode->nodetype != LYS_LEAFLIST)) ||
+    if (((opaq->hints & CAM_OPAQ_RAW_JSON) && (snode->nodetype != LYS_ANYXML)) ||
+            ((hints & LYD_NODEHINT_LEAFLIST) && (snode->nodetype != LYS_LEAFLIST)) ||
             ((hints & LYD_NODEHINT_LIST) && (snode->nodetype != LYS_LIST)) ||
             ((hints & LYD_NODEHINT_CONTAINER) && !(snode->nodetype & (LYS_CONTAINER | LYS_ANYDATA | LYS_ANYXML))) ||
             (opaq->child && !(snode->nodetype & (LYS_CONTAINER | LYS_LIST | LYS_ANYDATA | LYS_ANYXML)))) {
         return 0;
     }
     if (opaq->value && opaq->value[0] && ((opaq->format != LY_VALUE_XML) || !cam_is_xml_ws(opaq->value)) &&
-            (snode->nodetype & (LYS_CONTAINER | LYS_LIST | LYS_ANYDATA))) {
+            ((snode->nodetype & (LYS_CONTAINER | LYS_LIST)) || (snode->nodetype == LYS_ANYDATA))) {
         return 0;
     }
     if ((opaq->format == LY_VALUE_JSON) && (raw_hints != LYD_HINT_DATA)) {
         if (((snode->nodetype == LYS_LIST) && !(hints & LYD_NODEHINT_LIST)) ||
                 ((snode->nodetype == LYS_LEAFLIST) && !(hints & LYD_NODEHINT_LEAFLIST)) ||
-                ((snode->nodetype & (LYS_CONTAINER | LYS_ANYDATA)) && !(hints & LYD_NODEHINT_CONTAINER))) {
+                (((snode->nodetype == LYS_CONTAINER) || (snode->nodetype == LYS_ANYDATA)) &&
+                !(hints & LYD_NODEHINT_CONTAINER))) {
             return 0;
         }
     }
@@ -6094,6 +6097,19 @@ if(NOT digest STREQUAL "0816c1481e7bd0a9f5f4ccdeea2d4cf898bf71607346afdc8eaf654e
     message(FATAL_ERROR "Review the libyang implicit node workaround for this version")
 endif()
 file(READ "${new}" source)
+# Preserve LYD_VALHINT_EMPTY (JSON null vs {}) when copying an empty anyxml/anydata value.
+replace_once([=[
+    if (!child && !value) {
+        /* only free value in this case */
+        return LY_SUCCESS;
+    }
+]=] [=[
+    t->hints = hints;
+    if (!child && !value) {
+        /* only free value in this case */
+        return LY_SUCCESS;
+    }
+]=])
 # A newly created opaque node from lyd_new_path2 is new data until validation checks it.
 replace_once([=[
         if (p[path_idx].ext) {
@@ -7696,11 +7712,13 @@ cam_find_opaque(const struct lyd_node *first_trg, const struct lyd_node *src, co
 {
     const struct lyd_node *iter;
     struct lyd_node *trg;
-    uint32_t count = 0, hints = ((const struct lyd_node_opaq *)src)->hints;
+    uint32_t count = 0, hints = ((const struct lyd_node_opaq *)src)->hints & 0x0000FFFFu;
     ly_bool is_entry;
 
     if (schema) {
-        is_entry = (schema->nodetype & (LYS_LIST | LYS_LEAFLIST)) ? 1 : 0;
+        is_entry = (schema->nodetype & (LYS_LIST | LYS_LEAFLIST)) ||
+                ((schema->nodetype == LYS_ANYXML) && (hints != LYD_HINT_DATA) &&
+                (hints & (LYD_NODEHINT_LIST | LYD_NODEHINT_LEAFLIST))) ? 1 : 0;
     } else {
         /* only JSON tells it */
         is_entry = (hints != LYD_HINT_DATA) && (hints & (LYD_NODEHINT_LIST | LYD_NODEHINT_LEAFLIST));
@@ -7972,6 +7990,43 @@ replace_once([=[
             (*first_sibling_p)->prev = node;
 ]=] [=[
             lyd_first_sibling(*first_sibling_p)->prev = node;
+]=])
+# Opaque JSON null and raw JSON array values must not compare equal to plain strings with the same text.
+replace_once([=[
+    if (opaq1 && opaq2 && (opaq1->format == LY_VALUE_XML) && (opaq2->format == LY_VALUE_XML)) {
+]=] [=[
+    if (opaq1 && opaq2 && ((opaq1->hints & (0x00040000u | 0x00080000u)) !=
+            (opaq2->hints & (0x00040000u | 0x00080000u)))) {
+        return LY_ENOT;
+    }
+    if (opaq1 && opaq2 && (opaq1->format == LY_VALUE_XML) && (opaq2->format == LY_VALUE_XML)) {
+]=])
+# Compare both sides for NULL child/value on anyxml/anydata (avoiding NULL strlen on JSON null vs "")
+# and distinguish JSON null, arrays, numbers, and booleans from empty objects and strings.
+replace_once([=[
+            if (!any1->child && !any1->value && !any2->child && !any2->value) {
+                /* empty */
+                return LY_SUCCESS;
+            }
+            if ((any1->child && !any2->child) || (any1->value && !any2->value)) {
+                /* different value type */
+                return LY_ENOT;
+            }
+]=] [=[
+            if ((any1->hints & (LYD_VALHINT_EMPTY | LYD_VALHINT_DECNUM | LYD_VALHINT_BOOLEAN |
+                    LYD_NODEHINT_LIST | LYD_NODEHINT_LEAFLIST)) !=
+                    (any2->hints & (LYD_VALHINT_EMPTY | LYD_VALHINT_DECNUM | LYD_VALHINT_BOOLEAN |
+                    LYD_NODEHINT_LIST | LYD_NODEHINT_LEAFLIST))) {
+                return LY_ENOT;
+            }
+            if (!any1->child && !any1->value && !any2->child && !any2->value) {
+                /* empty */
+                return LY_SUCCESS;
+            }
+            if ((!!any1->child != !!any2->child) || (!!any1->value != !!any2->value)) {
+                /* different value type */
+                return LY_ENOT;
+            }
 ]=])
 file(WRITE "${parser}" "${source}")
 
@@ -8516,6 +8571,83 @@ replace_once([=[
         return cam_same_opaque(node1, node2, 0);
     }
 ]=])
+# Preserve explicit module prefix on typed children directly under anyxml,
+# and escape JSON member names in json_print_member2 (RFC 8259 section 7) while guarding null parent prefix.
+replace_once([=[
+    if (!snode1 || !node2) {
+        return 1;
+    } else if (snode1 && node2->schema) {
+]=] [=[
+    if (!snode1 || !node2 || (node2->schema && (node2->schema->nodetype == LYS_ANYXML))) {
+        return 1;
+    } else if (snode1 && node2->schema) {
+]=])
+replace_once([=[
+static LY_ERR
+json_print_member2(struct jsonpr_ctx *pctx, const struct lyd_node *parent, LY_VALUE_FORMAT format,
+        const struct ly_opaq_name *name, ly_bool is_attr)
+]=] [=[
+static LY_ERR
+cam_json_print_escaped(struct ly_out *out, const char *text)
+{
+    uint64_t i;
+
+    if (!text) {
+        return LY_SUCCESS;
+    }
+
+    for (i = 0; text[i]; i++) {
+        const unsigned char byte = text[i];
+
+        switch (byte) {
+        case '"':
+            ly_print_(out, "\\\"");
+            break;
+        case '\\':
+            ly_print_(out, "\\\\");
+            break;
+        case '\r':
+            ly_print_(out, "\\r");
+            break;
+        case '\t':
+            ly_print_(out, "\\t");
+            break;
+        default:
+            if (iscntrl(byte)) {
+                ly_print_(out, "\\u%.4X", byte);
+            } else {
+                ly_write_(out, &text[i], 1);
+            }
+            break;
+        }
+    }
+
+    return LY_SUCCESS;
+}
+
+static LY_ERR
+json_print_member2(struct jsonpr_ctx *pctx, const struct lyd_node *parent, LY_VALUE_FORMAT format,
+        const struct ly_opaq_name *name, ly_bool is_attr)
+]=])
+replace_once([=[
+    /* print the member, strcmp because node prefix is in the schema dict, module_name in data dict */
+    node_prefix(parent, parent ? parent->schema : NULL, &pmod_name, NULL);
+    if (module_name && (!parent || strcmp(pmod_name, module_name))) {
+        ly_print_(pctx->out, "%*s\"%s%s:%s\":%s", INDENT, is_attr ? "@" : "", module_name, name_str, DO_FORMAT ? " " : "");
+    } else {
+        ly_print_(pctx->out, "%*s\"%s%s\":%s", INDENT, is_attr ? "@" : "", name_str, DO_FORMAT ? " " : "");
+    }
+]=] [=[
+    /* print the member, strcmp because node prefix is in the schema dict, module_name in data dict */
+    node_prefix(parent, parent ? parent->schema : NULL, &pmod_name, NULL);
+    ly_print_(pctx->out, "%*s\"%s", INDENT, is_attr ? "@" : "");
+    if (module_name && (!parent || !pmod_name || strcmp(pmod_name, module_name))) {
+        cam_json_print_escaped(pctx->out, module_name);
+        ly_write_(pctx->out, ":", 1);
+    }
+    cam_json_print_escaped(pctx->out, name_str);
+    ly_print_(pctx->out, "\":%s", DO_FORMAT ? " " : "");
+]=])
 # The name of an annotation always has its module (RFC 7952 section 5.2.1),
 # and valid XML/JSON attributes format according to their declared md:annotation type.
 replace_once([=[
@@ -8727,7 +8859,7 @@ replace_once([=[
         uint32_t *cam_prev_lo, cam_temp_lo = 0;
         LY_ERR cam_rc;
 
-        if (cam_snode && (cam_snode->nodetype & LYD_NODE_TERM) && !(node->hints & 0x00040000u)) {
+        if (cam_snode && (cam_snode->nodetype & LYD_NODE_TERM) && !(node->hints & (0x00040000u | 0x00080000u))) {
             const char *cam_val = node->value ? node->value : "";
             cam_prev_lo = ly_temp_log_options(&cam_temp_lo);
             lyd_create_term(cam_snode, NULL, cam_val, strlen(cam_val) * 8, 1, 1, NULL, node->format,
@@ -8743,6 +8875,8 @@ replace_once([=[
             ly_print_(pctx->out, "[null]");
         } else if (node->hints & 0x00040000u) {
             ly_print_(pctx->out, "null");
+        } else if (node->hints & 0x00080000u) {
+            ly_print_(pctx->out, "%s", node->value);
         } else if (cam_is_json_literal(node->value, hints)) {
             ly_print_(pctx->out, "%s", node->value);
         } else {
@@ -8907,10 +9041,13 @@ replace_once([=[
 ]=])
 file(WRITE "${json}" "${source}")
 
-# In JSON opaque parsing:
-# - preserve JSON null literals via CAM_OPAQ_NULL (0x00040000u) and allow opaque anyxml arrays
-#   starting with null (RFC 7951 section 5.6) as well as forward-referenced @name annotations
-#   on opaque anyxml object arrays (RFC 7952 section 5.2.3);
+# In JSON opaque and anyxml parsing:
+# - preserve JSON null literals via CAM_OPAQ_NULL (0x00040000u) and opaque/nested anyxml JSON
+#   arrays via CAM_OPAQ_RAW_JSON (0x00080000u) so arbitrary I-JSON arrays (empty, nested, mixed,
+#   leading null, objects with literal "@") round-trip and merge as whole anyxml values
+#   (RFC 7951 section 5.6, RFC 7952 section 5.2.3);
+# - inside anyxml objects, preserve member names verbatim without splitting YANG prefixes or
+#   interpreting "@" as metadata;
 # - distinguish an empty leaf [null] from a leaf-list [[null]] before lydjson_create_opaq
 #   mutates *status_inner_p;
 # - record explicit RPC/action input vs output side on opaque children of an operation.
@@ -8925,6 +9062,56 @@ static LY_ERR
 lydjson_value_type_hint(struct lyd_json_ctx *lydctx, const struct lysc_node *snode, enum LYJSON_PARSER_STATUS *status_p,
 ]=] [=[
 const struct lysc_node *cam_opaque_schema(const struct lyd_node *parent_trg, const struct lyd_node *src);
+const struct lysc_node *cam_find_schema(const struct lysc_node *parent, const struct lys_module *mod, const char *name,
+        uint32_t name_len, uint32_t options);
+
+static ly_bool
+cam_in_anyxml(const struct lyd_json_ctx *lydctx, const struct lyd_node *parent)
+{
+    const struct lyd_node *p;
+    const struct lysc_node *s;
+
+    for (p = parent; p; p = lyd_parent(p)) {
+        s = p->schema ? p->schema : cam_opaque_schema(lyd_parent(p), p);
+        if (s && (s->nodetype & LYD_NODE_ANY)) {
+            return s->nodetype == LYS_ANYXML;
+        }
+    }
+    return lydctx->any_schema && (lydctx->any_schema->nodetype == LYS_ANYXML);
+}
+
+static ly_bool
+cam_is_opaq_anyxml(const struct lyd_json_ctx *lydctx, const struct lyd_node *parent, const char *prefix,
+        uint32_t prefix_len, const char *name, uint32_t name_len)
+{
+    const struct ly_ctx *ctx = lydctx->jsonctx->ctx;
+    const struct lysc_node *sparent = NULL, *snode;
+    const struct lys_module *mod = NULL;
+    uint32_t getnext_opts = (lydctx->int_opts & LYD_INTOPT_REPLY) ? LYS_GETNEXT_OUTPUT : 0;
+
+    if (cam_in_anyxml(lydctx, parent)) {
+        return 1;
+    }
+    if (!name_len || (name[0] == '@')) {
+        return 0;
+    }
+    if (parent) {
+        sparent = parent->schema ? parent->schema : cam_opaque_schema(lyd_parent(parent), parent);
+        if (!sparent) {
+            return 0;
+        }
+    }
+    if (prefix_len) {
+        mod = ly_ctx_get_module_implemented2(ctx, prefix, prefix_len);
+    } else if (sparent) {
+        mod = sparent->module;
+    }
+    if (!mod) {
+        return 0;
+    }
+    snode = cam_find_schema(sparent, mod, name, name_len, getnext_opts);
+    return snode && (snode->nodetype == LYS_ANYXML);
+}
 
 static LY_ERR
 lydjson_value_type_hint(struct lyd_json_ctx *lydctx, const struct lysc_node *snode, enum LYJSON_PARSER_STATUS *status_p,
@@ -8937,6 +9124,17 @@ replace_once([=[
     } else if (*status_p == LYJSON_NULL) {
         *type_hint_p = 0x00040000u;
     } else {
+]=])
+replace_once([=[
+    /* finish linking metadata */
+    LY_LIST_FOR_SAFE(*first_p, next, attr) {
+]=] [=[
+    if (!first_p || !*first_p || cam_in_anyxml(lydctx, lyd_parent(*first_p))) {
+        return LY_SUCCESS;
+    }
+
+    /* finish linking metadata */
+    LY_LIST_FOR_SAFE(*first_p, next, attr) {
 ]=])
 replace_once([=[
                 if (((struct lyd_node_opaq *)node)->hints & LYD_NODEHINT_LIST) {
@@ -8957,10 +9155,35 @@ replace_once([=[
                 }
 ]=])
 replace_once([=[
+    const char *value = NULL, *module_name;
+    uint32_t value_len = 0, module_name_len = 0;
+]=] [=[
+    const char *value = NULL, *module_name = NULL;
+    uint32_t value_len = 0, module_name_len = 0;
+]=])
+replace_once([=[
+    /* get the module name */
+    lydjson_get_node_prefix(parent, prefix, prefix_len, &module_name, &module_name_len);
+    if (!module_name && !parent && lydctx->any_schema) {
+        /* in an anyxml/anydata tree, parsing first node, use the previous any schema node */
+        module_name = lydctx->any_schema->module->name;
+        module_name_len = strlen(module_name);
+    }
+
     /* create node */
     ret = lyd_create_opaq(lydctx->jsonctx->ctx, name, name_len, prefix, prefix_len, module_name, module_name_len, value,
             value_len, &dynamic, LY_VALUE_JSON, NULL, type_hint, node_p);
 ]=] [=[
+    /* get the module name */
+    if (!cam_in_anyxml(lydctx, parent)) {
+        lydjson_get_node_prefix(parent, prefix, prefix_len, &module_name, &module_name_len);
+        if (!module_name && !parent && lydctx->any_schema) {
+            /* in an anyxml/anydata tree, parsing first node, use the previous any schema node */
+            module_name = lydctx->any_schema->module->name;
+            module_name_len = strlen(module_name);
+        }
+    }
+
     if (parent && parent->schema && (parent->schema->nodetype & (LYS_RPC | LYS_ACTION))) {
         if (lydctx->int_opts & LYD_INTOPT_REPLY) {
             type_hint |= 0x00020000u;
@@ -8972,6 +9195,158 @@ replace_once([=[
     /* create node */
     ret = lyd_create_opaq(lydctx->jsonctx->ctx, name, name_len, prefix, prefix_len, module_name, module_name_len, value,
             value_len, &dynamic, LY_VALUE_JSON, NULL, type_hint, node_p);
+]=])
+replace_once([=[
+    if (*status_p == LYJSON_ARRAY) {
+        /* move into the array */
+        LY_CHECK_RET(lyjson_ctx_next(lydctx->jsonctx, &status_inner));
+    } else {
+]=] [=[
+    if ((*status_p == LYJSON_ARRAY) && cam_is_opaq_anyxml(lydctx, parent, prefix, prefix_len, name, name_len)) {
+        struct ly_in in_start;
+        const char *end, *module_name = NULL;
+        uint32_t module_name_len = 0, type_hint = 0x00080000u;
+        char *val = NULL;
+        ly_bool dynamic = 1;
+        LY_ERR ret;
+
+        in_start = *lydctx->jsonctx->in;
+        LY_CHECK_RET(lydjson_data_skip(lydctx->jsonctx));
+        end = lydctx->jsonctx->in->current;
+        while ((end > in_start.current) && is_jsonws(end[-1])) {
+            --end;
+        }
+        if (asprintf(&val, "[%.*s", (int)(end - in_start.current), in_start.current) == -1) {
+            LOGMEM(lydctx->jsonctx->ctx);
+            return LY_EMEM;
+        }
+        if (!cam_in_anyxml(lydctx, parent)) {
+            lydjson_get_node_prefix(parent, prefix, prefix_len, &module_name, &module_name_len);
+            if (!module_name && !parent && lydctx->any_schema) {
+                module_name = lydctx->any_schema->module->name;
+                module_name_len = strlen(module_name);
+            }
+            if (parent && parent->schema && (parent->schema->nodetype & (LYS_RPC | LYS_ACTION))) {
+                if (lydctx->int_opts & LYD_INTOPT_REPLY) {
+                    type_hint |= 0x00020000u;
+                } else if (lydctx->int_opts & (LYD_INTOPT_RPC | LYD_INTOPT_ACTION)) {
+                    type_hint |= 0x00010000u;
+                }
+            }
+        }
+        ret = lyd_create_opaq(lydctx->jsonctx->ctx, name, name_len, prefix, prefix_len, module_name, module_name_len,
+                val, strlen(val), &dynamic, LY_VALUE_JSON, NULL, type_hint, node);
+        if (dynamic) {
+            free(val);
+        }
+        LY_CHECK_RET(ret);
+        return lyd_parser_node_insert(parent, first_p, NULL, lydctx->parse_opts, *node);
+    }
+
+    if (*status_p == LYJSON_ARRAY) {
+        /* move into the array */
+        LY_CHECK_RET(lyjson_ctx_next(lydctx->jsonctx, &status_inner));
+    } else {
+]=])
+replace_once([=[
+    /* parse descendants */
+    if (*status == LYJSON_OBJECT) {
+        if (lydctx->parse_opts & LYD_PARSE_ANYDATA_STRICT) {
+]=] [=[
+    /* parse descendants */
+    if (*status == LYJSON_OBJECT) {
+        if ((snode->nodetype != LYS_ANYXML) && (lydctx->parse_opts & LYD_PARSE_ANYDATA_STRICT)) {
+]=])
+replace_once([=[
+static LY_ERR
+lydjson_subtree_r(struct lyd_json_ctx *lydctx, struct lyd_node *parent, struct lyd_node **first_p, struct ly_set *parsed)
+{
+]=] [=[
+static ly_bool
+cam_anyxml_try_leaf(struct lyd_json_ctx *lydctx, struct lyd_node *parent, const char *raw_name, uint32_t raw_name_len,
+        const char **name_p, uint32_t *name_len_p, const char **prefix_p, uint32_t *prefix_len_p,
+        const struct lysc_node **snode_p, struct lysc_ext_instance **ext_p)
+{
+    const char *cand_name, *cand_prefix = NULL;
+    uint32_t cand_name_len, cand_prefix_len = 0, hints = 0, *prev_lo, temp_lo = 0;
+    ly_bool cand_meta = 0, ok = 0;
+    const struct lysc_node *cand_snode = NULL;
+    struct lysc_ext_instance *cand_ext = NULL;
+    enum LYJSON_PARSER_STATUS peek = 0;
+
+    if (!raw_name_len || (raw_name[0] == '@') || !parent || !parent->schema ||
+            (parent->schema->nodetype != LYS_ANYXML)) {
+        return 0;
+    }
+    lydjson_parse_name(raw_name, raw_name_len, &cand_name, &cand_name_len, &cand_prefix, &cand_prefix_len, &cand_meta);
+    if (!cand_name_len || !cand_prefix_len || cand_meta) {
+        return 0;
+    }
+    prev_lo = ly_temp_log_options(&temp_lo);
+    if (!lydjson_get_snode(lydctx, 0, cand_prefix, cand_prefix_len, cand_name, cand_name_len, parent, &cand_snode,
+            &cand_ext) && cand_snode && (cand_snode->nodetype == LYS_LEAF)) {
+        lyjson_ctx_backup(lydctx->jsonctx);
+        if (!lyjson_ctx_next(lydctx->jsonctx, &peek) && (peek != LYJSON_NULL) &&
+                !lydjson_value_type_hint(lydctx, cand_snode, &peek, &hints) &&
+                !ly_value_validate(NULL, cand_snode, lydctx->jsonctx->value, lydctx->jsonctx->value_len * 8,
+                LY_VALUE_JSON, NULL, hints)) {
+            ok = 1;
+        }
+        lyjson_ctx_restore(lydctx->jsonctx);
+    }
+    ly_temp_log_options(prev_lo);
+    if (!ok) {
+        return 0;
+    }
+    *name_p = cand_name;
+    *name_len_p = cand_name_len;
+    *prefix_p = cand_prefix;
+    *prefix_len_p = cand_prefix_len;
+    *snode_p = cand_snode;
+    *ext_p = cand_ext;
+    return 1;
+}
+
+static LY_ERR
+lydjson_subtree_r(struct lyd_json_ctx *lydctx, struct lyd_node *parent, struct lyd_node **first_p, struct ly_set *parsed)
+{
+]=])
+replace_once([=[
+    /* process the node name */
+    assert(status == LYJSON_OBJECT_NAME);
+    lydjson_parse_name(lydctx->jsonctx->value, lydctx->jsonctx->value_len, &name, &name_len, &prefix, &prefix_len, &is_meta);
+    lyjson_ctx_give_dynamic_value(lydctx->jsonctx, &value);
+
+    if ((lydctx->int_opts & LYD_INTOPT_EVENTTIME) && !parent && !is_meta && name_len && !prefix_len &&
+            !ly_strncmp("eventTime", name, name_len)) {
+]=] [=[
+    /* process the node name */
+    assert(status == LYJSON_OBJECT_NAME);
+    if (cam_in_anyxml(lydctx, parent)) {
+        const char *raw_name = lydctx->jsonctx->value;
+        uint32_t raw_name_len = lydctx->jsonctx->value_len;
+
+        lyjson_ctx_give_dynamic_value(lydctx->jsonctx, &value);
+        name = raw_name;
+        name_len = raw_name_len;
+        prefix = NULL;
+        prefix_len = 0;
+        is_meta = 0;
+        cam_anyxml_try_leaf(lydctx, parent, raw_name, raw_name_len, &name, &name_len, &prefix, &prefix_len, &snode, &ext);
+    } else {
+        lydjson_parse_name(lydctx->jsonctx->value, lydctx->jsonctx->value_len, &name, &name_len, &prefix, &prefix_len, &is_meta);
+        lyjson_ctx_give_dynamic_value(lydctx->jsonctx, &value);
+    }
+
+    if ((lydctx->int_opts & LYD_INTOPT_EVENTTIME) && !parent && !is_meta && name_len && !prefix_len &&
+            !ly_strncmp("eventTime", name, name_len)) {
+]=])
+replace_once([=[
+    } else if (!is_meta || name_len || prefix_len) {
+        /* get the schema node */
+]=] [=[
+    } else if (!cam_in_anyxml(lydctx, parent) && (!is_meta || name_len || prefix_len)) {
+        /* get the schema node */
 ]=])
 replace_once([=[
     LY_ERR ret = LY_SUCCESS;

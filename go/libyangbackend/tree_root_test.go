@@ -4832,3 +4832,161 @@ func TestOpaqueAnyxmlArrayAnnotationsAndNullJSON(t *testing.T) {
 		})
 	}
 }
+
+// Merging identical opaque/typed anyxml arrays and scalars must preserve whole values,
+// and diffing distinct typed anyxml values (including JSON null vs "" and [1,2] vs "[1,2]")
+// must compare both sides safely and distinguish JSON types.
+func TestMergeOpaqueAnyxmlArrays(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ import ietf-yang-metadata {prefix md;}
+ md:annotation note {type string;}
+ container c { presence "yes";
+  anyxml doc;
+  list row { key k;
+   leaf k { type uint8; }
+   anyxml doc;
+  }
+ }
+}`)
+	for _, tc := range []struct {
+		name, body string
+	}{
+		{"same object array", `[{"x":1},{"x":2}]`},
+		{"same disjoint object array", `[{"x":1},{"y":2}]`},
+		{"same scalar array", `[1,2,3]`},
+		{"same leading null array", `[null,true]`},
+		{"same null", `null`},
+		{"same empty object", `{}`},
+	} {
+		for _, k := range []string{`"bad"`, "1"} {
+			t.Run("merge/"+tc.name+"/"+k, func(t *testing.T) {
+				doc := `{"a:c":{"row":[{"k":` + k + `,"doc":` + tc.body + `}]}}`
+				dst, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{ParseOnly: true, Opaque: true}, []byte(doc))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dst.Close()
+				src, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{ParseOnly: true, Opaque: true}, []byte(doc))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer src.Close()
+				if err := dst.Merge(src, b.MergeOpts{}); err != nil {
+					t.Fatal(err)
+				}
+				gotDst, gotSrc := allJSON(t, dst), allJSON(t, src)
+				if gotDst != doc || gotSrc != doc {
+					t.Errorf("dst=%s, src=%s, want both %s", gotDst, gotSrc, doc)
+				}
+				if k == "1" {
+					diff, err := dst.Diff(src, b.DiffOpts{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer diff.Close()
+					if edits := diff.Edits(); len(edits) != 0 {
+						t.Errorf("identical anyxml diff got %d edits, want 0", len(edits))
+					}
+				}
+			})
+		}
+	}
+	for _, tc := range []struct {
+		name, dstBody, srcBody string
+	}{
+		{"replace array", `[{"x":1},{"x":2}]`, `[{"z":9}]`},
+		{"array vs string same text", `[1,2]`, `"[1,2]"`},
+		{"null vs empty string", `null`, `""`},
+		{"empty string vs null", `""`, `null`},
+		{"null vs empty object", `null`, `{}`},
+		{"number vs string", `1`, `"1"`},
+		{"bool vs string", `true`, `"true"`},
+	} {
+		t.Run("diff/"+tc.name, func(t *testing.T) {
+			dstDoc := `{"a:c":{"row":[{"k":1,"doc":` + tc.dstBody + `}]}}`
+			srcDoc := `{"a:c":{"row":[{"k":1,"doc":` + tc.srcBody + `}]}}`
+			dst, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(dstDoc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dst.Close()
+			src, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(srcDoc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer src.Close()
+			diff, err := dst.Diff(src, b.DiffOpts{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer diff.Close()
+			edits := diff.Edits()
+			if len(edits) != 1 || edits[0].Op() != b.DiffOpReplace || edits[0].Path() != "/a:c/row[k='1']/doc" {
+				t.Errorf("got %d edits (%+v), want 1 replace at /a:c/row[k='1']/doc", len(edits), edits)
+			}
+		})
+	}
+}
+
+// Arbitrary I-JSON anyxml payloads keep literal "@" members, escaped member names, distinct
+// prefixed/unprefixed keys, and arbitrary nested/empty/mixed arrays across direct and sliced prints.
+func TestAnyxmlJSONPayloadsAndEscapedMemberNames(t *testing.T) {
+	ctx := constraintContext(t, "a", `module a {yang-version 1.1; namespace "urn:a"; prefix a;
+ import ietf-yang-metadata {prefix md;}
+ md:annotation note {type string;}
+ leaf n { type uint8; }
+ container c { presence "yes";
+  anyxml doc;
+  list row { key k;
+   leaf k { type uint8; }
+   anyxml doc;
+  }
+ }
+}`)
+	for _, tc := range []struct {
+		name, body, want string
+		opaque           bool
+	}{
+		{"opaque array with literal @", `"doc":[{"@":{"a:note":"one"},"x":1},{"@":{"a:note":"two"},"x":2}]`, `"doc":[{"@":{"a:note":"one"},"x":1},{"@":{"a:note":"two"},"x":2}]`, true},
+		{"strict inner @ and outer @doc", `"doc":{"@":{"a:note":"inside"}},"@doc":{"a:note":"outside"}`, `"doc":{"@":{"a:note":"inside"}},"@doc":{"a:note":"outside"}`, false},
+		{"opaque inner @ and outer @doc", `"doc":{"@":{"a:note":"inside"}},"@doc":{"a:note":"outside"}`, `"doc":{"@":{"a:note":"inside"}},"@doc":{"a:note":"outside"}`, true},
+		{"escaped quote in member name", `"doc":{"one\"two":"q"}`, `"doc":{"one\"two":"q"}`, false},
+		{"distinct prefixed arrays", `"doc":{"a:n":[1],"n":[2]}`, `"doc":{"a:n":[1],"n":[2]}`, false},
+		{"distinct prefixed scalars", `"doc":{"a:n":1,"n":2}`, `"doc":{"a:n":1,"n":2}`, false},
+		{"schema leaf invalid fallback", `"doc":{"a:n":"bad","n":2}`, `"doc":{"a:n":"bad","n":2}`, false},
+		{"schema leaf null fallback", `"doc":{"a:n":null,"n":2}`, `"doc":{"a:n":null,"n":2}`, false},
+		{"nested leading null array", `"doc":{"x":[null,"X"]}`, `"doc":{"x":[null,"X"]}`, false},
+		{"nested empty array", `"doc":{"x":[]}`, `"doc":{"x":[]}`, false},
+		{"nested array of arrays", `"doc":{"x":[[1]]}`, `"doc":{"x":[[1]]}`, false},
+		{"opaque empty array", `"doc":[]`, `"doc":[]`, true},
+		{"opaque nested array", `"doc":[[1,2],[3]]`, `"doc":[[1,2],[3]]`, true},
+		{"opaque mixed array with trailing @doc", `"doc":[{"x":"X"},"S"],"@doc":{"a:note":"M"}`, `"doc":[{"x":"X"},"S"],"@doc":{"a:note":"M"}`, true},
+		{"opaque mixed array with leading @doc", `"@doc":{"a:note":"M"},"doc":[{"x":"X"},"S"]`, `"doc":[{"x":"X"},"S"],"@doc":{"a:note":"M"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inBody, wantBody := tc.body, tc.want
+			if tc.opaque {
+				inBody = `"row":[{"k":"bad",` + inBody + `}]`
+				wantBody = `"row":[{"k":"bad",` + wantBody + `}]`
+			}
+			doc := `{"a:c":{` + inBody + `}}`
+			want := `{"a:c":{` + wantBody + `}}`
+			mode := b.ParseMode{Strict: !tc.opaque, Opaque: tc.opaque, ParseOnly: tc.opaque}
+			tr, err := ctx.Parse(b.FormatJSONIETF, mode, []byte(doc))
+			if err != nil {
+				t.Fatalf("Parse(%s) = %v", doc, err)
+			}
+			defer tr.Close()
+			got := allJSON(t, tr)
+			sl, err := tr.Slice([]string{"/"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sl.Close()
+			sliced := allJSON(t, sl)
+			if !json.Valid([]byte(got)) || got != want || sliced != want {
+				t.Errorf("valid=%t got=%s sliced=%s, want %s", json.Valid([]byte(got)), got, sliced, want)
+			}
+		})
+	}
+}
