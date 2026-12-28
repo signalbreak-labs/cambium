@@ -23,16 +23,19 @@ This API contract is tiered:
 - **Schema-IR tier (pure Go, `CGO_ENABLED=0`):** packages `cambium`, `codegen`, `compat`. Guarantees
   libyang-free public handles, effective schema declaration order, type/constraint metadata,
   module/import/prefix APIs, and codegen input order.
-- **Pure-Go data tier (experimental, `CGO_ENABLED=0`):** package `datatree`. A cgo-free generic data
-  tree (parse/serialize JSON_IETF + XML, validation over a partial RFC-7950 scope, defaults). Its API
-  and value representation are **unstable**, and it does not yet provide the complete data-tier
-  guarantees below. Default validation skips predicated leafref paths. The opt-in
+- **Pure-Go data tier (experimental, primary active focus, `CGO_ENABLED=0`):** package `datatree`. A cgo-free generic data
+  tree (parse/serialize JSON_IETF + XML, validation over a partial RFC-7950 scope, defaults). All new
+  data-tier work targets this package. Its API and value representation are **unstable**, and it does
+  not yet provide the complete data-tier guarantees below. Default validation skips predicated
+  leafref paths. The opt-in
   `ValidateWithOptions(ValidationOptions{LeafRefPredicates: true})` checks required
   leafref leaves and leaf-lists with list-key predicates against the selected rows.
   Unsupported predicated paths return an evaluation error. Apply defaults first
   when the lookup depends on them. Union members are outside this option's scope.
-- **Backend/data tier (optional, cgo):** package `libyangbackend`. Guarantees data parsing, full
-  RFC-7950 validation, serialization, diff/merge, and byte-level conformance fixtures.
+- **Backend/data tier (deprecated, frozen, cgo):** package `libyangbackend`. Guarantees data parsing, full
+  RFC-7950 validation, serialization, diff/merge, and byte-level conformance fixtures. Frozen with no
+  new features or C-engine patches as a temporary reference and differential oracle until `datatree`
+  reaches full parity (see `docs/adr/0007-deprecate-libyangbackend-focus-datatree.md`).
 
 The pure-Go default packages MUST build and test with `CGO_ENABLED=0` and MUST NOT import libyang or
 `internal/libyang` through their dependency closure. Byte-for-byte serialization parity applies only

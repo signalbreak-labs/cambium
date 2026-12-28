@@ -26,58 +26,69 @@ lands rather than adding another dated file.
   reporting, ordered config-only traversal, and qualified identity. `Build`
   rejects leafref cycles, and range/length bounds are available as resolved
   numbers through the Go API and both JSON exports.
-- **libyang backend tier** (`libyangbackend`, `internal/libyang`) — the complete
-  RFC-7950 data engine over a vendored, statically linked libyang: parse, full
-  semantic validation, serialize, diff, merge, and LYB. The backend-tier `gnmi`
-  helper emits `ordered-by user` data as one atomic JSON_IETF payload value
-  (invariant I6), payload-only by design
-  ([ADR 0003](../adr/0003-gnmi-payload-only-helper.md)).
 - The shared [conformance corpus](conformance.md) passes, gating the ordering
   invariants across the tiers that implement them. Goldens regenerate only from
   the `/VERSIONS`-pinned, repo-built oracle, and the corpus ships as a versioned
   artifact ([ADR 0004](../adr/0004-conformance-corpus-authority.md)).
 
+## Deprecated (frozen)
+
+- **libyang backend tier** (`libyangbackend`, `internal/libyang`) — **deprecated
+  and frozen** per [ADR 0007](../adr/0007-deprecate-libyangbackend-focus-datatree.md).
+  No new features or C-engine patches will land here; maintenance is limited to
+  build/security breakages while it serves as a temporary reference and
+  differential conformance oracle. The backend-tier `gnmi` helper (`go/gnmi`,
+  [ADR 0003](../adr/0003-gnmi-payload-only-helper.md)) moves to pure Go as part
+  of Phase 5 below. Scheduled for removal once `datatree` reaches full parity.
+
 ## Experimental / active work
 
-- **Pure-Go data tree** (`datatree`) — a cgo-free generic data tree and the current
-  development frontier. What works today: JSON_IETF and XML parse/serialize for
-  containers, leaves, leaf-lists, and lists, including documents whose top-level
-  nodes come from several modules (`ParseModules`, in libyang's top-level
-  order); structural and type validation
+- **Pure-Go data tree** (`datatree`) — a cgo-free generic data tree and the
+  **primary active development focus** for the data tier. What works today:
+  JSON_IETF and XML parse/serialize for containers, leaves, leaf-lists, and
+  lists, including documents whose top-level nodes come from several modules
+  (`ParseModules`, in libyang's top-level order); structural and type validation
   with choice/case semantics; leaf-list, list-key, and `unique` uniqueness over
-  canonical values; leafref instance existence;
-  `must`/`when` over a growing XPath subset; opaque `anydata`/`anyxml` in
-  JSON_IETF; and apply-defaults. It preserves ordering invariants I1/I2/I3/I5
-  over what it supports, including libyang's canonical order for
-  `ordered-by system` data and canonical leaf values. See the
-  [pure-Go data tree guide](../guides/data-tree-pure-go.md).
+  canonical values; leafref instance existence; `must`/`when` over a growing
+  XPath subset; opaque `anydata`/`anyxml` in JSON_IETF; and apply-defaults. It
+  preserves ordering invariants I1/I2/I3/I5 over what it supports, including
+  libyang's canonical order for `ordered-by system` data and canonical leaf
+  values. See the [pure-Go data tree guide](../guides/data-tree-pure-go.md).
 
-  It is **experimental** for concrete reasons, each of which is on the path to
-  stable:
+  It is still **experimental** while moving through six phases to parity and
+  stability (today 190 of the 222 backend/data conformance cases are flagged
+  `datatree = true`, including all 24 must-reject cases):
 
-  - **Value-representation refactor.** Leaf values are currently held as raw JSON
-    tokens with XML conversion layered on top. A neutral value model is planned; it
-    will change the internal representation and the public surface that exposes leaf
-    values.
-  - **Scope gaps.** No opaque XML `anydata`/`anyxml`, no cross-format conversion
-    for opaque content, and no RPC/action/notification (operation) data. The XPath
-    engine now covers the YANG functions `re-match`, `bit-is-set`, `derived-from`,
-    and `derived-from-or-self`; it still **skips** functions and axes it does not
-    implement, such as `deref()`, `enum-value()`, `translate()`, and explicit axes,
-    rather than mis-evaluating them. In `Validate`, `must`/`when` do not yet see
-    default values or absent non-presence containers, which libyang instantiates
-    before validating.
+  1. **Neutral value model & codec boundary.** Replace raw `json.RawMessage`
+     storage with a format-neutral typed `Value`, keeping JSON/XML encoding
+     strictly at the codecs, and close the JSON control-unicode escaping case
+     (1 conformance case).
+  2. **Validation & XPath completeness.** Make defaults and absent non-presence
+     containers visible to `must`/`when` inside `Validate`; eliminate silent
+     skips by implementing remaining XPath functions/axes/predicates
+     (`deref()`, `enum-value()`, `translate()`, explicit axes, etc.); add list
+     indexing for non-quadratic `must`/`when`; fix submodule prefix scoping in
+     identityref defaults; pass the 3 deviation/refine linkage conformance cases.
+  3. **Operations & opaque `anydata`/`anyxml`.** Support RPC, action, and
+     notification data preserving schema order I4 (18 conformance cases) and a
+     structured opaque tree for `anydata`/`anyxml` across XML, XML attributes,
+     JSON_IETF, and cross-format conversion (4 conformance cases).
+  4. **RFC 7952 metadata & with-defaults modes.** First-class annotation storage
+     and codecs (1 conformance case) plus `explicit`, `trim`, `report-all`, and
+     `report-all-tagged` serialization modes (4 conformance cases).
+  5. **Mutable tree API, ordered handles, diff/merge & pure-Go gNMI.**
+     Path-addressed edits, positional `ordered-by user` handles,
+     `Select`/`Slice`/`Duplicate`, pure-Go `Diff`/`DiffApply`/`Merge`, and a
+     pure-Go gNMI atomic JSON_IETF update helper (1 conformance case → 222/222).
+  6. **Stabilization & `libyangbackend` removal.** Freeze the stable `datatree`
+     API, switch `cmd/cambium` to run the conformance corpus in pure Go by
+     default, and remove `go/libyangbackend`, `go/internal/libyang`,
+     `third_party/libyang`, and `third_party/pcre2`.
 
-  The goal is a complete, stable pure-Go data tier so that the full
-  parse → validate → serialize path can run with the same portability the schema
-  tier already has — `go get`, cross-compile, no C toolchain. Graduation is
-  machine-gated: every conformance case marked `datatree = true` runs through
-  **both** engines in the differential lane (`go run ./cmd/cambium datatree-diff`),
-  which byte-compares output after compact-only normalization — element and member
-  order is never normalized away. Growing that flagged subset *is* the path to
-  stable. Today 190 of the 222 backend/data cases are flagged, including all 24
-  must-reject cases; the rest are the scope gaps above, with-defaults output
-  modes, RFC 7952 metadata, gNMI output, and one JSON escape-spelling difference.
+  Graduation is machine-gated: every conformance case marked `datatree = true`
+  runs through **both** engines in the differential lane
+  (`go run ./cmd/cambium datatree-diff`), which byte-compares output after
+  compact-only normalization — element and member order is never normalized away.
 
 ## Not built yet
 

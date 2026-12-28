@@ -119,19 +119,24 @@ to treat it:
   `translate()`, and explicit axes, are skipped rather than mis-evaluated.
 
 Why does a second, pure-Go data tree exist alongside the libyang backend? Because
-the long-term goal is a complete data tier that honors the same cgo-free property
-the schema tier already enjoys — `go get`, cross-compile, no C toolchain. `datatree`
-is that goal under construction. Until it matures, the libyang backend remains the
-reference data engine, and `datatree` is in the codebase (and the cgo-free purity
-gate) so it can be built and tested in the open. See the
+Cambium has standardized on a single pure-Go data tier that honors the same
+cgo-free property the schema tier already enjoys — `go get`, cross-compile, no C
+toolchain. `datatree` is now the **primary active development focus** for data
+handling; `libyangbackend` is **deprecated (frozen)** and kept only as a
+temporary reference and differential conformance oracle pending removal once
+`datatree` reaches full parity
+([ADR 0007](../adr/0007-deprecate-libyangbackend-focus-datatree.md)). See the
 [pure-Go data tree guide](../guides/data-tree-pure-go.md) and the
 [roadmap](../contributing/roadmap.md).
 
-### libyang backend tier — optional, requires cgo
+### libyang backend tier — deprecated (frozen), requires cgo
 
-Packages `libyangbackend` and `internal/libyang`. A generic `DataTree` for real
-RFC-7950 data: parse, full semantic validation, serialize, diff, merge, and LYB,
-backed by a vendored, statically linked libyang + PCRE2.
+Packages `libyangbackend` and `internal/libyang`. A generic `DataTree` over a
+vendored, statically linked libyang + PCRE2. This tier is **deprecated and
+frozen** — no new features or C-engine patches — and kept temporarily for
+existing consumers and as the differential conformance oracle until pure-Go
+`datatree` reaches full parity
+([ADR 0007](../adr/0007-deprecate-libyangbackend-focus-datatree.md)).
 
 - **`libyangbackend`** — the public data API, guarded by `//go:build cgo`. Build a
   context with `libyangbackend.NewContext()`, load schema, then

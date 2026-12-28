@@ -1,7 +1,15 @@
 # The libyang data tree backend
 
-This guide covers `libyangbackend`, Cambium's **backend/data tier — optional,
-requires cgo**. Where the schema-IR tier (the pure-Go `cambium`, `codegen`, and
+> **Deprecated (frozen).** `libyangbackend` and `internal/libyang` are frozen —
+> no new features or C-engine patches — and scheduled for removal once the
+> pure-Go [`datatree`](data-tree-pure-go.md) package reaches full parity. The
+> package remains in the repository temporarily for existing consumers and as
+> the differential conformance oracle. See
+> [ADR 0007](../adr/0007-deprecate-libyangbackend-focus-datatree.md) and the
+> [roadmap](../contributing/roadmap.md).
+
+This guide covers `libyangbackend`, Cambium's **deprecated (frozen) backend/data
+tier — requires cgo**. Where the schema-IR tier (the pure-Go `cambium`, `codegen`, and
 `compat` packages) works with the *ordered schema*, this package works with
 *instance data*: it parses, validates, serializes, diffs, and merges generic
 `DataTree`s over a vendored, statically linked libyang + PCRE2. It exists because
