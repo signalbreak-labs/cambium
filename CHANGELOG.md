@@ -475,15 +475,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   non-key children modeled across JSON reparses, promoting newly applicable RFC 7952
   `"@name"` metadata on edits, preserving leaf-list metadata array length across moves,
   inserts, and removals, refusing annotated leaf-list inserts that collide with literal
-  `"@name"` siblings, stripping unused implicit defaults from `anyxml`/`anydata` subtrees
-  during `AddDefaults` and `Validate`, replacing or refusing conflicting literal JSON members on `NewPath`
+  `"@name"` siblings and duplicate keyed-list or configuration leaf-list edits inside
+  `anyxml`, stripping unused implicit defaults from `anyxml`/`anydata` subtrees during
+  `AddDefaults` and `Validate` while preserving explicit empty non-presence containers,
+  replacing or refusing conflicting literal JSON members on `NewPath`
   including `Opaque` updates and empty list/leaf-list arrays without overwriting unrelated
   unprefixed members or emitting duplicate member names, keeping empty child list/leaf-list
   arrays and paired empty metadata arrays invisible to XPath/XML and stripping them when
   unlinking subtrees out of `anyxml`, clearing raw value spellings on `SetValue`/`NewPath`
   updates, and restoring canonical child ordering when unlinking subtrees out of `anyxml`),
-  `gnmi.JSONIETFAtomicUpdate` selects qualified YANG members over unqualified JSON
-  literals inside `anyxml`, quoted JSON `int64`/`uint64` strings with leading zeros parse
+  `gnmi.JSONIETFAtomicUpdate` resolves qualified vs bare YANG members below `anyxml`
+  (including nested containers and `anydata`) without emitting spurious path diagnostics,
+  quoted JSON `int64`/`uint64` strings with leading zeros parse
   as decimal integers rather than octal (RFC 7951 section 6.1, RFC 7950 section 9.2.1),
   XML serialization rejects non-XML member names
   and raw JSON arrays cleanly, `anydata` annotations serialize inside `"@"` (RFC 7952

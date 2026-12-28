@@ -122,8 +122,9 @@ static ly_bool cam_path_output(const struct lyd_node *tree, const char *path, ly
 }
 
 // Finds a node of the input first, then of the output. Only the last lookup
-// reports errors, because a failed attempt is no error.
-static LY_ERR cam_find_path(const struct lyd_node *tree, const char *path, struct lyd_node **match) {
+// reports errors, because a failed attempt is no error. When quiet_err is set,
+// error diagnostics are suppressed completely (used by TryGet/Exists).
+static LY_ERR cam_find_path(const struct lyd_node *tree, const char *path, ly_bool quiet_err, struct lyd_node **match) {
     uint32_t quiet = 0, *options = ly_temp_log_options(&quiet);
     LY_ERR input = lyd_find_path(tree, path, 0, match), output = input;
     ly_bool side = 0, done = !input || (input == LY_ENOTFOUND) || ((input == LY_EINCOMPLETE) && !cam_operation(*match));
@@ -131,11 +132,14 @@ static LY_ERR cam_find_path(const struct lyd_node *tree, const char *path, struc
         output = lyd_find_path(tree, path, 1, match);
         done = !output;
     }
-    if (!done) {
+    if (!done && !quiet_err) {
         side = cam_path_output(tree, path, (input != LY_EINCOMPLETE) && ((output == LY_EINCOMPLETE) || (output == LY_ENOTFOUND)));
     }
     ly_temp_log_options(options);
-    return done ? output : lyd_find_path(tree, path, side, match);
+    if (done || quiet_err) {
+        return output;
+    }
+    return lyd_find_path(tree, path, side, match);
 }
 
 // A key with both kinds of quotes has no path, because the quoted strings in a
@@ -288,7 +292,7 @@ func (t *RawDataTree) findNode(path string) (*C.struct_lyd_node, bool, error) {
 	cpath := C.CString(path)
 	defer C.free(unsafe.Pointer(cpath))
 	var node *C.struct_lyd_node
-	rc := C.cam_find_path(t.tree, cpath, &node) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+	rc := C.cam_find_path(t.tree, cpath, 0, &node) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
 	if rc == C.LY_ENOTFOUND || rc == C.LY_EINCOMPLETE {
 		return nil, false, nil
 	}
@@ -299,6 +303,23 @@ func (t *RawDataTree) findNode(path string) (*C.struct_lyd_node, bool, error) {
 		return nil, false, nil
 	}
 	return node, true, nil
+}
+
+func (t *RawDataTree) tryFindNode(path string) (*C.struct_lyd_node, bool) {
+	defer pinToOSThread()()
+	defer runtime.KeepAlive(t)
+	defer runtime.KeepAlive(t.owner)
+	if t.requireContext() != nil || t.tree == nil {
+		return nil, false
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+	var node *C.struct_lyd_node
+	rc := C.cam_find_path(t.tree, cpath, 1, &node) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+	if rc != C.LY_SUCCESS || node == nil {
+		return nil, false
+	}
+	return node, true
 }
 
 // canonicalPath returns the canonical path of a node that path found, or path if

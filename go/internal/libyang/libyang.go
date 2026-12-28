@@ -71,6 +71,17 @@ LY_ERR cam_promote_anyxml_meta(struct lyd_node *target);
 const struct lysc_node *cam_anyxml_opaq_snode(const struct lyd_node *opaq);
 ly_bool cam_opaq_matches_schema(const struct lyd_node *opaq, const struct lysc_node *schema);
 
+static ly_bool cam_anyxml_has_dup_inst(const struct lyd_node *first_sib, const struct lyd_node *candidate) {
+    if (!candidate || !candidate->schema || lysc_is_dup_inst_list(candidate->schema)) return 0;
+    if ((candidate->flags & LYD_DEFAULT) && !cam_node_has_printable_meta(candidate)) return 0;
+    for (const struct lyd_node *sib = lyd_first_sibling(first_sib); sib; sib = sib->next) {
+        if (sib == candidate || sib->schema != candidate->schema) continue;
+        if ((sib->flags & LYD_DEFAULT) && !cam_node_has_printable_meta(sib)) continue;
+        if (!lyd_compare_single(sib, candidate, 0)) return 1;
+    }
+    return 0;
+}
+
 static const struct lysc_node *cam_anyxml_leaf_schema(const struct lyd_node *node) {
     if (!node || !cam_tree_in_anyxml(lyd_parent(node))) return NULL;
     const struct lysc_node *s = node->schema ? node->schema : cam_anyxml_opaq_snode(node);
@@ -1357,6 +1368,15 @@ func (t *RawDataTree) FindNode(path string) (RawNode, bool, error) {
 	return t.rawNode(node, t.canonicalPath(path, node)), true, nil
 }
 
+// TryFindNode probes a data path without logging libyang error diagnostics.
+func (t *RawDataTree) TryFindNode(path string) (RawNode, bool) {
+	node, ok := t.tryFindNode(path)
+	if !ok {
+		return RawNode{}, false
+	}
+	return t.rawNode(node, t.canonicalPath(path, node)), true
+}
+
 // RootNodes returns the top-level sibling chain in declaration order.
 func (t *RawDataTree) RootNodes() ([]RawNode, error) {
 	defer pinToOSThread()()
@@ -1960,6 +1980,9 @@ func (l *RawUserOrderedList) take(entry *RawDataTree) (*C.struct_lyd_node, error
 	if uint16(node.schema.nodetype) == C.LYS_LEAFLIST && C.cam_node_has_printable_meta(node) != 0 &&
 		C.cam_find_opaq_meta_sibling(C.lyd_first_sibling(l.entry), l.entry) != nil {
 		return nil, errors.New("conflicting JSON metadata member on target leaf-list")
+	}
+	if C.cam_tree_in_anyxml(C.cam_lyd_parent(l.entry)) != 0 && C.cam_anyxml_has_dup_inst(l.entry, node) != 0 {
+		return nil, errors.New("duplicate instance in anyxml list")
 	}
 	C.cam_mark_tree(node, 1)
 	entry.intoRaw()

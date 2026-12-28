@@ -488,8 +488,8 @@ func (t *DataTree) Get(path string) (NodeRef, error) {
 
 // TryGet returns the node at path, or ok=false for a missing path.
 func (t *DataTree) TryGet(path string) (NodeRef, bool) {
-	node, ok, err := t.raw.FindNode(path)
-	if err != nil || !ok {
+	node, ok := t.raw.TryFindNode(path)
+	if !ok {
 		return NodeRef{}, false
 	}
 	return NodeRef{tree: t, raw: node}, true
@@ -497,7 +497,7 @@ func (t *DataTree) TryGet(path string) (NodeRef, bool) {
 
 // Exists reports whether a node exists at path.
 func (t *DataTree) Exists(path string) bool {
-	_, ok, _ := t.raw.FindNode(path)
+	_, ok := t.raw.TryFindNode(path)
 	return ok
 }
 

@@ -6225,6 +6225,38 @@ replace_once([=[
 # A leaf-list entry with the value of a default stayed a default, so it was not printed. It is
 # a new entry, so it is the last one if the user orders them. The path has its value.
 replace_once([=[
+    switch (node->schema->nodetype) {
+    case LYS_CONTAINER:
+    case LYS_NOTIF:
+]=] [=[
+    switch (node->schema->nodetype) {
+    case LYS_CONTAINER:
+        for (last = node; last; last = lyd_parent(last)) {
+            if (last->schema && (last->schema->nodetype == LYS_CONTAINER)) {
+                last->flags &= ~CAM_IMPLICIT_CONT;
+            }
+        }
+        if (cam_tree_in_anyxml(lyd_parent(node))) {
+            LY_CHECK_RET(cam_promote_anyxml_meta(node));
+        }
+        *new_parent = NULL;
+        *new_node = NULL;
+        break;
+    case LYS_NOTIF:
+]=])
+replace_once([=[
+    if (!ret) {
+        /* set out params only on success */
+]=] [=[
+    if (!ret) {
+        for (iter = nnode; iter; iter = lyd_parent(iter)) {
+            if (iter->schema && (iter->schema->nodetype == LYS_CONTAINER)) {
+                iter->flags &= ~CAM_IMPLICIT_CONT;
+            }
+        }
+        /* set out params only on success */
+]=])
+replace_once([=[
         if (!lysc_is_dup_inst_list(node->schema)) {
             /* if it exists, there is nothing to update */
 ]=] [=[
@@ -6565,6 +6597,47 @@ replace_once([=[
     if (!LYD_NODE_IS_ALONE(target) && lyds_is_supported(target)) {
 ]=] [=[
     if (!cam_tree_in_anyxml(lyd_parent(target)) && !LYD_NODE_IS_ALONE(target) && lyds_is_supported(target)) {
+]=])
+replace_once([=[
+        /* unlink hash */
+        lyd_unlink_hash(target);
+]=] [=[
+        if (cam_tree_in_anyxml(lyd_parent(target)) && target->schema && !lysc_is_dup_inst_list(target->schema)) {
+            struct lyd_value cam_old_val = term->value;
+            uint32_t cam_old_thash = target->hash, cam_old_khash = term->hash;
+            const struct lyd_node *cam_sib;
+            ly_bool cam_dup = 0;
+
+            term->value = *val;
+            if ((struct lyd_node *)term != target) {
+                lyd_hash((struct lyd_node *)term);
+            }
+            lyd_hash(target);
+            LY_LIST_FOR(lyd_first_sibling(target), cam_sib) {
+                if ((cam_sib == target) || (cam_sib->schema != target->schema)) {
+                    continue;
+                }
+                if ((cam_sib->flags & LYD_DEFAULT) && !cam_node_has_printable_meta(cam_sib)) {
+                    continue;
+                }
+                if (!lyd_compare_single(cam_sib, target, 0)) {
+                    cam_dup = 1;
+                    break;
+                }
+            }
+            term->value = cam_old_val;
+            term->hash = cam_old_khash;
+            target->hash = cam_old_thash;
+            if (cam_dup) {
+                if (use_val) {
+                    schema_type_plg->free(LYD_CTX(term), val);
+                }
+                LOGVAL(LYD_CTX(term), target, LY_VCODE_DUP, target->schema->name);
+                return LY_EVALID;
+            }
+        }
+        /* unlink hash */
+        lyd_unlink_hash(target);
 ]=])
 replace_once([=[
         /* update hash */
@@ -8407,6 +8480,16 @@ replace_once([=[
         /* call callback */
 ]=] [=[
     if (match_trg) {
+        if (match_trg->schema && (match_trg->schema->nodetype == LYS_CONTAINER) &&
+                sibling_src->schema && !(sibling_src->flags & CAM_IMPLICIT_CONT)) {
+            struct lyd_node *cam_p;
+
+            for (cam_p = match_trg; cam_p; cam_p = lyd_parent(cam_p)) {
+                if (cam_p->schema && (cam_p->schema->nodetype == LYS_CONTAINER)) {
+                    cam_p->flags &= ~CAM_IMPLICIT_CONT;
+                }
+            }
+        }
         LY_CHECK_RET(cam_merge_annotations(match_trg, sibling_src));
 
         /* call callback */

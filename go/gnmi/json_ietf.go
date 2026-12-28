@@ -60,14 +60,15 @@ func jsonIETFValueAt(tree *backend.DataTree, path string, flags backend.Serializ
 
 	raw := json.RawMessage(doc)
 	module := "" // YANG module of the parent step
-	parentIsAnyXML := false
+	inAnyXML := false
+	parentQualifiesChildren := false
 	curPath := ""
-	for _, seg := range segments {
+	for i, seg := range segments {
 		obj := map[string]json.RawMessage{}
 		if err := json.Unmarshal(raw, &obj); err != nil {
 			return nil, dataPathError(fmt.Sprintf("path %q descends through non-object segment %q", path, seg.name))
 		}
-		key, ok := findJSONIETFKey(obj, seg, module, parentIsAnyXML)
+		key, ok := findJSONIETFKey(obj, seg, module, parentQualifiesChildren)
 		if !ok {
 			return nil, dataPathError(fmt.Sprintf("path not found: %s", path))
 		}
@@ -76,24 +77,58 @@ func jsonIETFValueAt(tree *backend.DataTree, path string, flags backend.Serializ
 		} else if seg.module != "" {
 			module = seg.module
 		}
-		if seg.module != "" {
-			curPath += "/" + seg.module + ":" + seg.name
-		} else if module != "" {
-			curPath += "/" + module + ":" + seg.name
-		} else {
-			curPath += "/" + seg.name
-		}
-		parentIsAnyXML = false
-		if ref, found := tree.TryGet(curPath); found {
-			if sn, err := ref.Schema(); err == nil && sn.Kind() == backend.SchemaNodeKindAnyXML {
-				parentIsAnyXML = true
+		raw = obj[key]
+		if i+1 < len(segments) {
+			if seg.module != "" {
+				curPath += "/" + seg.module + ":" + seg.name
+			} else if module != "" {
+				curPath += "/" + module + ":" + seg.name
+			} else {
+				curPath += "/" + seg.name
+			}
+			parentQualifiesChildren = false
+			if jsonIsObject(raw) {
+				ref, found := tree.TryGet(curPath)
+				if !found {
+					if inAnyXML {
+						return nil, dataPathError(fmt.Sprintf("path not found: %s", path))
+					}
+					continue
+				}
+				sn, err := ref.Schema()
+				if err != nil {
+					if inAnyXML {
+						return nil, dataPathError(fmt.Sprintf("path not found: %s", path))
+					}
+					continue
+				}
+				switch sn.Kind() {
+				case backend.SchemaNodeKindAnyXML:
+					inAnyXML = true
+					parentQualifiesChildren = true
+				case backend.SchemaNodeKindAnyData:
+					parentQualifiesChildren = inAnyXML
+				}
 			}
 		}
-		raw = obj[key]
 	}
 	out := make(json.RawMessage, len(raw))
 	copy(out, raw)
 	return out, nil
+}
+
+func jsonIsObject(raw json.RawMessage) bool {
+	for _, b := range raw {
+		switch b {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case '{':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 type pathSegment struct {
@@ -177,46 +212,47 @@ func splitPath(path string) ([]string, error) {
 
 // findJSONIETFKey returns the member name of the node of seg in obj. RFC 7951
 // section 4 puts the module into the name at the top level (parent is empty)
-// and when it differs from the parent module; direct children of anyxml also
-// carry their module qualifier so unqualified literal JSON members are distinct.
-func findJSONIETFKey(obj map[string]json.RawMessage, seg pathSegment, parent string, parentIsAnyXML bool) (string, bool) {
-	if seg.module != "" {
-		key := seg.module + ":" + seg.name
-		if _, ok := obj[key]; ok {
-			return key, true
+// and when it differs from the parent module, while same-module modeled
+// children of a container use bare names. Direct children of anyxml (and of
+// anydata nested inside anyxml) always carry their module qualifier so
+// unqualified literal JSON members remain distinct.
+func findJSONIETFKey(obj map[string]json.RawMessage, seg pathSegment, parent string, parentQualifiesChildren bool) (string, bool) {
+	if parent == "" {
+		if seg.module != "" {
+			key := seg.module + ":" + seg.name
+			_, ok := obj[key]
+			return key, ok
 		}
-		if !parentIsAnyXML && seg.module == parent {
-			if _, ok := obj[seg.name]; ok {
-				return seg.name, true
+		if _, ok := obj[seg.name]; ok {
+			return seg.name, true
+		}
+		match := ""
+		for key := range obj {
+			if _, local, ok := strings.Cut(key, ":"); ok && local == seg.name {
+				if match != "" {
+					return "", false
+				}
+				match = key
 			}
 		}
-		return "", false
+		return match, match != ""
 	}
-	if parent != "" {
-		key := parent + ":" + seg.name
-		if _, ok := obj[key]; ok {
-			return key, true
+	if parentQualifiesChildren {
+		mod := seg.module
+		if mod == "" {
+			mod = parent
 		}
-		if !parentIsAnyXML {
-			if _, ok := obj[seg.name]; ok {
-				return seg.name, true
-			}
-		}
-		return "", false
+		key := mod + ":" + seg.name
+		_, ok := obj[key]
+		return key, ok
 	}
-	if _, ok := obj[seg.name]; ok {
-		return seg.name, true
+	if seg.module == "" || seg.module == parent {
+		_, ok := obj[seg.name]
+		return seg.name, ok
 	}
-	match := ""
-	for key := range obj {
-		if _, local, ok := strings.Cut(key, ":"); ok && local == seg.name {
-			if match != "" {
-				return "", false
-			}
-			match = key
-		}
-	}
-	return match, match != ""
+	key := seg.module + ":" + seg.name
+	_, ok := obj[key]
+	return key, ok
 }
 
 func dataPathError(msg string) error {

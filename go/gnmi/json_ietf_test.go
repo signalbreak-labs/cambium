@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -245,6 +246,111 @@ func TestJSONIETFAtomicUpdateInAnyXMLPrefersQualifiedMember(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestJSONIETFAtomicUpdateNestedAnyXMLMembersAndQuietListUpdate(t *testing.T) {
+	dir := t.TempDir()
+	for name, text := range map[string]string{
+		"b": `module b {
+ yang-version 1.1;
+ namespace "urn:b";
+ prefix b;
+ leaf n { type uint8; }
+ list item { key k; leaf k { type int64; } leaf v { type string; } }
+ container box {
+  presence yes;
+  leaf req { type uint8; mandatory true; }
+  leaf-list ns { type uint8; }
+ }
+ anydata data;
+}`,
+		"a": `module a {
+ yang-version 1.1;
+ namespace "urn:a";
+ prefix a;
+ import b { prefix b; }
+ anyxml x;
+ container c {
+  presence on;
+  leaf n { type uint8; }
+  leaf-list u { type uint8; ordered-by user; }
+  list row { key k; ordered-by user; leaf k { type uint8; } }
+  anyxml inner;
+ }
+}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name+".yang"), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, err := backend.LoadModules([]string{dir}, []string{"b", "a"}, backend.LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.Close()
+
+	flags := backend.SerializeFlags{Shrink: true, Siblings: true}
+	for _, tc := range []struct {
+		name, doc, path, want string
+	}{
+		{"box_req_qualified", `{"a:x":{"b:box":{"req":1,"b:req":2}}}`, "/a:x/b:box/b:req", "1"},
+		{"box_req_bare", `{"a:x":{"b:box":{"b:req":"old","req":1}}}`, "/a:x/b:box/req", "1"},
+		{"box_ns_qualified", `{"a:x":{"b:box":{"req":1,"ns":[2,1],"b:ns":["x"]}}}`, "/a:x/b:box/b:ns", "[2,1]"},
+		{"c_n_qualified", `{"a:x":{"a:c":{"a:n":"literal","n":1}}}`, "/a:x/a:c/a:n", "1"},
+		{"c_inner_qualified_sibling", `{"a:x":{"a:c":{"inner":{"n":"x"},"a:inner":{"b:n":2}}}}`, "/a:x/a:c/inner/b:n", ""},
+		{"c_inner_anyxml", `{"a:x":{"a:c":{"inner":{"n":"x","b:n":1}}}}`, "/a:x/a:c/inner/b:n", "1"},
+		{"anydata_in_anyxml_qualified", `{"a:x":{"b:data":{"b:n":1,"n":"literal"}}}`, "/a:x/b:data/b:n", "1"},
+		{"anydata_in_anyxml_bare_only", `{"a:x":{"b:data":{"n":"literal"}}}`, "/a:x/b:data/b:n", ""},
+		{"opaque_object_in_anyxml", `{"a:x":{"b:item":{"k":1}}}`, "/a:x/b:item/k", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree, err := ctx.Parse(backend.FormatJSONIETF, backend.ParseMode{Strict: true, ParseOnly: true}, []byte(tc.doc))
+			if err != nil {
+				t.Fatalf("Parse = %v", err)
+			}
+			defer tree.Close()
+
+			update, err := gnmi.JSONIETFAtomicUpdate(tree, tc.path, flags)
+			if tc.want == "" {
+				var backendErr *backend.Error
+				if !errors.As(err, &backendErr) || backendErr.RuleCode() != backend.RuleCodeDataPath {
+					t.Fatalf("got %s, %v; want RuleCodeDataPath", update.Value, err)
+				}
+				return
+			}
+			if err != nil || string(update.Value) != tc.want {
+				t.Fatalf("got %s, %v; want %s", update.Value, err, tc.want)
+			}
+		})
+	}
+
+	t.Run("quiet_list_and_leaflist", func(t *testing.T) {
+		const childEnv = "CAMBIUM_TEST_GNMI_QUIET"
+		if os.Getenv(childEnv) == "" {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestJSONIETFAtomicUpdateNestedAnyXMLMembersAndQuietListUpdate/quiet_list_and_leaflist$")
+			cmd.Env = append(os.Environ(), childEnv+"=1")
+			out, err := cmd.CombinedOutput()
+			if err != nil || strings.Contains(string(out), "libyang[") {
+				t.Fatalf("quiet subprocess failed: err=%v\n%s", err, out)
+			}
+			return
+		}
+		tree, err := ctx.Parse(backend.FormatJSONIETF, backend.ParseMode{Strict: true, ParseOnly: true},
+			[]byte(`{"a:c":{"row":[{"k":2},{"k":1}],"u":[2,1]}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tree.Close()
+		for _, tc := range []struct{ path, want string }{
+			{"/a:c/row", `[{"k":2},{"k":1}]`},
+			{"/a:c/u", `[2,1]`},
+		} {
+			u, err := gnmi.JSONIETFAtomicUpdate(tree, tc.path, flags)
+			if err != nil || string(u.Value) != tc.want {
+				t.Fatalf("%s: got %s, %v; want %s", tc.path, u.Value, err, tc.want)
+			}
+		}
+	})
 }
 
 func findConformance(t *testing.T) string {
