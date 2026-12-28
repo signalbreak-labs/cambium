@@ -66,7 +66,7 @@ func (n NodeRef) Value() (Value, bool, error) {
 
 // ValueStr returns the canonical string value for a leaf or leaf-list element.
 // Non-term nodes return ("", false, nil).
-func (n NodeRef) ValueStr() (string, bool, error) {
+func (n NodeRef) ValueStr() (value string, ok bool, err error) {
 	v, ok, err := n.Value()
 	if err != nil || !ok {
 		return "", false, err
@@ -303,7 +303,7 @@ func (v UserOrderedView) Iter() ([]NodeRef, error) {
 // FindByKey returns the positional index of the list entry whose key leaves
 // match all supplied {name, value} pairs. Duplicate query key names and
 // non-key leaf names match no entry.
-func (v UserOrderedView) FindByKey(keys [][2]string) (int, bool, error) {
+func (v UserOrderedView) FindByKey(keys [][2]string) (index int, ok bool, err error) {
 	if err := v.entry.assertValid("find by key"); err != nil {
 		return 0, false, err
 	}

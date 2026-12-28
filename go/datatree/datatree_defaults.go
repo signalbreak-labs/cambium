@@ -41,6 +41,16 @@ import (
 //
 // Matcher operational errors are returned with their original typed cause. On
 // error the tree, including nested values and ordering, is unchanged.
+func (t *Tree) ApplyDefaults() error {
+	roots, err := t.filledRoots()
+	if err != nil {
+		return err
+	}
+	t.roots = roots
+	t.bumpGen()
+	return nil
+}
+
 // ImplicitOpts controls which implicit/default nodes AddDefaults materializes.
 type ImplicitOpts struct {
 	// NoState skips config false state data while adding defaults.
@@ -94,16 +104,6 @@ func pruneEmptyAddedContainers(nodes []*node) []*node {
 	}
 	clear(nodes[len(out):])
 	return out
-}
-
-func (t *Tree) ApplyDefaults() error {
-	roots, err := t.filledRoots()
-	if err != nil {
-		return err
-	}
-	t.roots = roots
-	t.bumpGen()
-	return nil
 }
 
 func (t *Tree) filledRoots() ([]*node, error) {

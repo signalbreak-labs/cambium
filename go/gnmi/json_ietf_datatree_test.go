@@ -139,9 +139,9 @@ func TestJSONIETFAtomicUpdateTreeErrorsAndOptions(t *testing.T) {
 	}
 }
 
-func loadGNMIOrderedAtomicTree(t *testing.T) (*datatree.Tree, string) {
+func loadGNMIOrderedAtomicTree(t *testing.T) (tree *datatree.Tree, conf string) {
 	t.Helper()
-	conf := findConformancePure(t)
+	conf = findConformancePure(t)
 	moduleDir := filepath.Join(conf, "fixtures", "gnmi-ordered-atomic", "module")
 	inputPath := filepath.Join(conf, "fixtures", "gnmi-ordered-atomic", "input.xml")
 
@@ -167,7 +167,7 @@ func loadGNMIOrderedAtomicTree(t *testing.T) (*datatree.Tree, string) {
 	if err != nil {
 		t.Fatalf("read input: %v", err)
 	}
-	tree, err := datatree.Parse(mod, datatree.FormatXML, input)
+	tree, err = datatree.Parse(mod, datatree.FormatXML, input)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
