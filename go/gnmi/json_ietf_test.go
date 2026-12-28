@@ -353,6 +353,70 @@ func TestJSONIETFAtomicUpdateNestedAnyXMLMembersAndQuietListUpdate(t *testing.T)
 	})
 }
 
+func TestJSONIETFAtomicUpdateUnqualifiedRootIgnoresMetadata(t *testing.T) {
+	dir := t.TempDir()
+	for name, text := range map[string]string{
+		"b": `module b {
+ yang-version 1.1;
+ namespace "urn:b";
+ prefix b;
+ leaf n { type uint8; }
+}`,
+		"a": `module a {
+ yang-version 1.1;
+ namespace "urn:a";
+ prefix a;
+ import ietf-yang-metadata { prefix md; }
+ md:annotation note { type string; }
+ anyxml x;
+ leaf n { type uint8; }
+ leaf-list u { type uint8; ordered-by user; }
+}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name+".yang"), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, err := backend.LoadModules([]string{dir}, []string{"b", "a"}, backend.LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.Close()
+
+	flags := backend.SerializeFlags{Shrink: true, Siblings: true}
+	for _, tc := range []struct {
+		name, doc, path, want string
+	}{
+		{"leaflist_unqualified_root", `{"a:u":[2,1],"@a:u":[{"a:note":"M"},null]}`, "/u", "[2,1]"},
+		{"leaf_unqualified_root", `{"a:n":1,"@a:n":{"a:note":"M"}}`, "/n", "1"},
+		{"anyxml_unqualified_root", `{"a:x":{"a:n":1},"@a:x":{"a:note":"M"}}`, "/x/a:n", "1"},
+		{"direct_qualified_meta_path", `{"a:n":1,"@a:n":{"a:note":"M"}}`, "/@a:n", ""},
+		{"direct_bare_meta_path", `{"a:n":1,"@a:n":{"a:note":"M"}}`, "/@n", ""},
+		{"nested_meta_path", `{"a:x":{"a:n":1,"@a:n":{"a:note":"M"}}}`, "/a:x/@a:n", ""},
+		{"ambiguous_multi_module_root", `{"a:n":1,"b:n":2,"@a:n":{"a:note":"M"}}`, "/n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree, err := ctx.Parse(backend.FormatJSONIETF, backend.ParseMode{Strict: true, ParseOnly: true}, []byte(tc.doc))
+			if err != nil {
+				t.Fatalf("Parse = %v", err)
+			}
+			defer tree.Close()
+
+			update, err := gnmi.JSONIETFAtomicUpdate(tree, tc.path, flags)
+			if tc.want == "" {
+				var backendErr *backend.Error
+				if !errors.As(err, &backendErr) || backendErr.RuleCode() != backend.RuleCodeDataPath {
+					t.Fatalf("got %s, %v; want RuleCodeDataPath", update.Value, err)
+				}
+				return
+			}
+			if err != nil || string(update.Value) != tc.want {
+				t.Fatalf("got %s, %v; want %s", update.Value, err, tc.want)
+			}
+		})
+	}
+}
+
 func findConformance(t *testing.T) string {
 	t.Helper()
 	dir, err := os.Getwd()

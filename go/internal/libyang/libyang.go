@@ -69,7 +69,9 @@ ly_bool cam_node_has_printable_meta(const struct lyd_node *node);
 const struct lyd_node *cam_find_opaq_meta_sibling(const struct lyd_node *first_sib, const struct lyd_node *node);
 LY_ERR cam_promote_anyxml_meta(struct lyd_node *target);
 const struct lysc_node *cam_anyxml_opaq_snode(const struct lyd_node *opaq);
+const struct lysc_node *cam_opaque_schema(const struct lyd_node *parent_trg, const struct lyd_node *src);
 ly_bool cam_opaq_matches_schema(const struct lyd_node *opaq, const struct lysc_node *schema);
+LY_ERR cam_check_unlink_tree(const struct lyd_node *node);
 
 static ly_bool cam_anyxml_has_dup_inst(const struct lyd_node *first_sib, const struct lyd_node *candidate) {
     if (!candidate || !candidate->schema || lysc_is_dup_inst_list(candidate->schema)) return 0;
@@ -96,6 +98,17 @@ static ly_bool cam_same_name(const struct lyd_node *node, const struct lyd_node 
         const struct lysc_node *s2 = cam_anyxml_opaq_snode(other);
         if (s1 || s2) return s1 == s2;
         return !strcmp(LYD_NAME(node), LYD_NAME(other));
+    }
+    if (!node->schema && !other->schema) {
+        const struct lyd_node_opaq *o1 = (const struct lyd_node_opaq *)node;
+        const struct lyd_node_opaq *o2 = (const struct lyd_node_opaq *)other;
+        if (!o1->name.module_name && o2->name.module_name) {
+            const struct lysc_node *s = cam_opaque_schema(lyd_parent(other), other);
+            if (s) return cam_opaq_matches_schema(node, s);
+        } else if (o1->name.module_name && !o2->name.module_name) {
+            const struct lysc_node *s = cam_opaque_schema(lyd_parent(node), node);
+            if (s) return cam_opaq_matches_schema(other, s);
+        }
     }
     return lyd_node_module(node) == lyd_node_module(other) && !strcmp(LYD_NAME(node), LYD_NAME(other));
 }
@@ -888,8 +901,13 @@ func (t *RawDataTree) UnlinkPath(path string) (*RawDataTree, error) {
 	if !ok {
 		return nil, fmt.Errorf("path not found: %q", path)
 	}
+	if rc := C.cam_check_unlink_tree(node); rc != C.LY_SUCCESS {
+		return nil, lyError(t.ctx, "unlink path", int(rc))
+	}
+	oldTree := t.tree
 	t.reanchorBeforeDetach(node)
 	if rc := C.lyd_unlink_tree(node); rc != C.LY_SUCCESS {
+		t.tree = oldTree
 		return nil, lyError(t.ctx, "unlink path", int(rc))
 	}
 	t.incrementGen()

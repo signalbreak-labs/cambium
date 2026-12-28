@@ -8098,3 +8098,190 @@ func TestAnyxmlExplicitContainerEditAfterDefaultsAndDuplicateRefusal(t *testing.
 		}
 	})
 }
+
+func TestAnyxmlDetachRefusesMemberCollisions(t *testing.T) {
+	const modA = `module a {
+ yang-version 1.1;
+ namespace "urn:a";
+ prefix a;
+ import ietf-yang-metadata { prefix md; }
+ md:annotation note { type string; }
+ anyxml x;
+ anydata y;
+ leaf n { type uint8; }
+ leaf-list u { type uint8; ordered-by user; }
+ container c { presence on; }
+ list row {
+  key k;
+  ordered-by user;
+  leaf k { type uint8; }
+  leaf v { type uint8; }
+  anydata y;
+  anyxml z;
+ }
+}`
+	const modB = `module b {
+ yang-version 1.1;
+ namespace "urn:b";
+ prefix b;
+ import a { prefix a; }
+ leaf n { type uint8; default 5; }
+ augment "/a:c" {
+  leaf d { type uint8; default 5; }
+ }
+}`
+	ctx := constraintContext(t, "a", modA, "b", modB)
+	shrinkJSON := func(t *testing.T, tr *b.DataTree) string {
+		t.Helper()
+		raw, err := tr.Serialize(b.FormatJSONIETF, b.SerializeFlags{Siblings: true, Shrink: true})
+		if err != nil {
+			t.Fatalf("Serialize = %v", err)
+		}
+		return strings.ReplaceAll(string(raw), `,"ietf-yang-schema-mount:schema-mounts":{}`, "")
+	}
+
+	t.Run("refuses_colliding_detach_unchanged", func(t *testing.T) {
+		for _, tc := range []struct{ name, doc, path string }{
+			{"anydata_leaf_string", `{"a:x":{"a:y":{"a:n":1,"n":"L"}}}`, "/a:x/a:y"},
+			{"anydata_leaf_reversed", `{"a:x":{"a:y":{"n":"L","a:n":1}}}`, "/a:x/a:y"},
+			{"anydata_leaf_number", `{"a:x":{"a:y":{"n":2,"a:n":1}}}`, "/a:x/a:y"},
+			{"anydata_leaflist", `{"a:x":{"a:y":{"a:u":[2,1],"u":[3]}}}`, "/a:x/a:y"},
+			{"anydata_meta_dup", `{"a:x":{"a:y":{"a:n":1,"@a:n":{"a:note":"M"},"@n":{"a:note":"L"}}}}`, "/a:x/a:y"},
+			{"anydata_unannotated_leaf_and_literal_meta", `{"a:x":{"a:y":{"a:n":1,"@n":{"a:note":"L"}}}}`, "/a:x/a:y"},
+			{"row_nested_anydata", `{"a:x":{"a:row":[{"k":1,"y":{"a:n":1,"n":"L"}}]}}`, "/a:x/a:row[k='1']"},
+			{"row_double_nested_anydata", `{"a:x":{"a:row":[{"k":1,"y":{"a:y":{"a:n":1,"n":"L"}}}]}}`, "/a:x/a:row[k='1']"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(tc.doc))
+				if err != nil {
+					t.Fatalf("Parse = %v", err)
+				}
+				defer tr.Close()
+				before := shrinkJSON(t, tr)
+				detached, err := tr.UnlinkPath(tc.path)
+				if detached != nil {
+					detached.Close()
+				}
+				var detail *b.Error
+				if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeDataPath {
+					t.Fatalf("UnlinkPath(%s) = (%v, %v), want CAMBIUM_E0006", tc.path, detached, err)
+				}
+				if after := shrinkJSON(t, tr); after != before {
+					t.Errorf("source tree mutated on refused UnlinkPath: got %s, want %s", after, before)
+				}
+			})
+		}
+	})
+
+	t.Run("allows_distinct_detach_and_protects_post_detach_edits", func(t *testing.T) {
+		t.Run("annotated_modeled_leaf", func(t *testing.T) {
+			tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true},
+				[]byte(`{"a:x":{"a:y":{"a:n":1,"@a:n":{"a:note":"M"}}}}`))
+			if err != nil {
+				t.Fatalf("Parse = %v", err)
+			}
+			defer tr.Close()
+			z, err := tr.UnlinkPath("/a:x/a:y")
+			if err != nil {
+				t.Fatalf("UnlinkPath = %v", err)
+			}
+			defer z.Close()
+			if err := z.AddDefaults(b.ImplicitOpts{}); err != nil {
+				t.Fatalf("AddDefaults = %v", err)
+			}
+			if err := z.Validate(b.ValidateMode{}); err != nil {
+				t.Fatalf("Validate = %v", err)
+			}
+			if got, want := shrinkJSON(t, z), `{"a:y":{"n":1,"@n":{"a:note":"M"}}}`; got != want {
+				t.Errorf("got %s, want %s", got, want)
+			}
+		})
+
+		t.Run("foreign_module_distinct", func(t *testing.T) {
+			tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true},
+				[]byte(`{"a:x":{"a:y":{"b:n":1,"n":"L"}}}`))
+			if err != nil {
+				t.Fatalf("Parse = %v", err)
+			}
+			defer tr.Close()
+			z, err := tr.UnlinkPath("/a:x/a:y")
+			if err != nil {
+				t.Fatalf("UnlinkPath = %v", err)
+			}
+			defer z.Close()
+			if got, want := shrinkJSON(t, z), `{"a:y":{"b:n":1,"n":"L"}}`; got != want {
+				t.Errorf("got %s, want %s", got, want)
+			}
+		})
+
+		t.Run("nested_anyxml_preserved", func(t *testing.T) {
+			tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true},
+				[]byte(`{"a:x":{"a:row":[{"k":1,"z":{"a:n":1,"n":"L"}}]}}`))
+			if err != nil {
+				t.Fatalf("Parse = %v", err)
+			}
+			defer tr.Close()
+			z, err := tr.UnlinkPath("/a:x/a:row[k='1']")
+			if err != nil {
+				t.Fatalf("UnlinkPath = %v", err)
+			}
+			defer z.Close()
+			if got, want := shrinkJSON(t, z), `{"a:row":[{"k":1,"z":{"a:n":1,"n":"L"}}]}`; got != want {
+				t.Errorf("got %s, want %s", got, want)
+			}
+		})
+
+		t.Run("post_detach_foreign_opaque_newpath", func(t *testing.T) {
+			tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true},
+				[]byte(`{"a:x":{"a:y":{"b:n":"L"}}}`))
+			if err != nil {
+				t.Fatalf("Parse = %v", err)
+			}
+			defer tr.Close()
+			z, err := tr.UnlinkPath("/a:x/a:y")
+			if err != nil {
+				t.Fatalf("UnlinkPath = %v", err)
+			}
+			defer z.Close()
+			v := "1"
+			_, err = z.NewPath("/a:y/b:n", &v, b.NewPathOpts{})
+			var detail *b.Error
+			if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeDataPath {
+				t.Fatalf("NewPath without Update = %v, want CAMBIUM_E0006", err)
+			}
+			if got := shrinkJSON(t, z); strings.Count(got, `"b:n":`) != 1 {
+				t.Fatalf("unexpected duplicate b:n after refused NewPath: %s", got)
+			}
+			if _, err := z.NewPath("/a:y/b:n", &v, b.NewPathOpts{Update: true}); err != nil {
+				t.Fatalf("NewPath with Update = %v", err)
+			}
+			if got, want := shrinkJSON(t, z), `{"a:y":{"b:n":1}}`; got != want {
+				t.Errorf("got %s, want %s", got, want)
+			}
+		})
+
+		t.Run("post_detach_augmented_opaque_adddefaults", func(t *testing.T) {
+			tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true},
+				[]byte(`{"a:x":{"a:c":{"b:d":"L"}}}`))
+			if err != nil {
+				t.Fatalf("Parse = %v", err)
+			}
+			defer tr.Close()
+			z, err := tr.UnlinkPath("/a:x/a:c")
+			if err != nil {
+				t.Fatalf("UnlinkPath = %v", err)
+			}
+			defer z.Close()
+			if err := z.AddDefaults(b.ImplicitOpts{}); err != nil {
+				t.Fatalf("AddDefaults = %v", err)
+			}
+			rawAll, err := z.Serialize(b.FormatJSONIETF, b.SerializeFlags{Siblings: true, Shrink: true, WithDefaults: b.WithDefaultsAll})
+			if err != nil {
+				t.Fatalf("Serialize(All) = %v", err)
+			}
+			if got := string(rawAll); strings.Count(got, `"b:d":`) != 1 {
+				t.Errorf("AddDefaults duplicated augmented opaque member b:d: %s", got)
+			}
+		})
+	})
+}

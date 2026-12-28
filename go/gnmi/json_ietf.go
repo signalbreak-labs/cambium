@@ -217,6 +217,9 @@ func splitPath(path string) ([]string, error) {
 // anydata nested inside anyxml) always carry their module qualifier so
 // unqualified literal JSON members remain distinct.
 func findJSONIETFKey(obj map[string]json.RawMessage, seg pathSegment, parent string, parentQualifiesChildren bool) (string, bool) {
+	if strings.HasPrefix(seg.name, "@") || strings.HasPrefix(seg.module, "@") {
+		return "", false
+	}
 	if parent == "" {
 		if seg.module != "" {
 			key := seg.module + ":" + seg.name
@@ -228,6 +231,9 @@ func findJSONIETFKey(obj map[string]json.RawMessage, seg pathSegment, parent str
 		}
 		match := ""
 		for key := range obj {
+			if strings.HasPrefix(key, "@") {
+				continue
+			}
 			if _, local, ok := strings.Cut(key, ":"); ok && local == seg.name {
 				if match != "" {
 					return "", false
