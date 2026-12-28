@@ -167,6 +167,33 @@ func (nd Node) Entries() [][]Node {
 	return out
 }
 
+// Annotations returns a defensive copy of the RFC 7952 metadata annotations
+// attached directly to this node (leaf, container, anydata, anyxml, or
+// operation node), or nil if none are present.
+func (nd Node) Annotations() []Annotation {
+	return wrapAnnotations(nd.n.annots)
+}
+
+// LeafListAnnotations returns a defensive copy of per-element RFC 7952 metadata
+// annotations in element order for a leaf-list node, or nil if no element has
+// annotations.
+func (nd Node) LeafListAnnotations() [][]Annotation {
+	if nd.n.kind != kindLeafList {
+		return nil
+	}
+	return wrapAnnotationGroups(nd.n.valueAnnots, len(nd.n.values))
+}
+
+// EntryAnnotations returns a defensive copy of per-entry RFC 7952 metadata
+// annotations in entry order for a list node, or nil if no entry has
+// annotations.
+func (nd Node) EntryAnnotations() [][]Annotation {
+	if nd.n.kind != kindList {
+		return nil
+	}
+	return wrapAnnotationGroups(nd.n.entryAnnots, len(nd.n.entries))
+}
+
 // Find returns the node at a slash-separated path of container/leaf names, e.g.
 // "/c/z" or "c/z" (a leading slash is optional). It descends containers only;
 // lists are not indexed (a list segment yields false). The lookup is by name; a

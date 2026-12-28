@@ -99,6 +99,9 @@ func carriesData(n *node) bool {
 	if !instantiated(n) {
 		return false
 	}
+	if len(n.annots) > 0 {
+		return true
+	}
 	if n.kind != kindContainer || n.schema.IsPresenceContainer() {
 		return true
 	}

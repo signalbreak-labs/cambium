@@ -108,6 +108,7 @@ func TestRunDataTreeDifferentialFlaggedCases(t *testing.T) {
 		"rpc-order",
 		"action-list-keys-context",
 		"notification-nested-list",
+		"metadata-annotation-rfc7952",
 	} {
 		if !slices.Contains(passed, name) {
 			t.Errorf("%s not in passed list: %v", name, passed)
@@ -124,15 +125,15 @@ func TestRunDataTreeDifferentialSkipsUnflaggedSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	passed, skipped, failed, err := RunDataTreeDifferential(dir, []string{"metadata-annotation-rfc7952"})
+	passed, skipped, failed, err := RunDataTreeDifferential(dir, []string{"json-ietf-with-defaults-modes-trim"})
 	if err != nil {
 		t.Fatalf("RunDataTreeDifferential: %v", err)
 	}
 	if len(passed) != 0 || len(failed) != 0 {
 		t.Fatalf("passed = %v, failed = %v, want none", passed, failed)
 	}
-	if !slices.Contains(skipped, "metadata-annotation-rfc7952") {
-		t.Errorf("metadata-annotation-rfc7952 should be skipped as non-datatree case: %v", skipped)
+	if !slices.Contains(skipped, "json-ietf-with-defaults-modes-trim") {
+		t.Errorf("json-ietf-with-defaults-modes-trim should be skipped as non-datatree case: %v", skipped)
 	}
 }
 

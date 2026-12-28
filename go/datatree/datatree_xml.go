@@ -323,9 +323,14 @@ func (s *schemaSet) bindXMLNode(sn cambium.SchemaNodeRef, group []*xmlElem) (*no
 			return nil, err
 		}
 		n.value = value
+		if n.annots, err = s.parseXMLAnnotations(group[0]); err != nil {
+			return nil, err
+		}
 	case sn.IsLeafList():
 		n.kind = kindLeafList
-		for _, e := range group {
+		var valueAnnots [][]annotation
+		hasValueAnnots := false
+		for i, e := range group {
 			if len(e.kids) > 0 {
 				return nil, fmt.Errorf("datatree: XML leaf-list %q contains child elements", sn.Name())
 			}
@@ -334,6 +339,20 @@ func (s *schemaSet) bindXMLNode(sn cambium.SchemaNodeRef, group []*xmlElem) (*no
 				return nil, err
 			}
 			n.values = append(n.values, value)
+			annots, err := s.parseXMLAnnotations(e)
+			if err != nil {
+				return nil, err
+			}
+			if len(annots) > 0 {
+				if valueAnnots == nil {
+					valueAnnots = make([][]annotation, len(group))
+				}
+				valueAnnots[i] = annots
+				hasValueAnnots = true
+			}
+		}
+		if hasValueAnnots {
+			n.valueAnnots = valueAnnots
 		}
 		sortSystemOrdered(sn, n)
 	case sn.IsContainer():
@@ -344,6 +363,11 @@ func (s *schemaSet) bindXMLNode(sn cambium.SchemaNodeRef, group []*xmlElem) (*no
 			return nil, fmt.Errorf("datatree: XML container %q contains non-whitespace text", sn.Name())
 		}
 		n.kind = kindContainer
+		annots, err := s.parseXMLAnnotations(group[0])
+		if err != nil {
+			return nil, err
+		}
+		n.annots = annots
 		kids, err := s.bindXML(childRefs(sn.DataChildren(true)), group[0].kids)
 		if err != nil {
 			return nil, err
@@ -351,15 +375,31 @@ func (s *schemaSet) bindXMLNode(sn cambium.SchemaNodeRef, group []*xmlElem) (*no
 		n.children = kids
 	case sn.IsList():
 		n.kind = kindList
-		for _, e := range group {
+		var entryAnnots [][]annotation
+		hasEntryAnnots := false
+		for i, e := range group {
 			if strings.TrimSpace(e.text) != "" {
 				return nil, fmt.Errorf("datatree: XML list %q entry contains non-whitespace text", sn.Name())
+			}
+			annots, err := s.parseXMLAnnotations(e)
+			if err != nil {
+				return nil, err
 			}
 			kids, err := s.bindXML(childRefs(sn.DataChildren(true)), e.kids)
 			if err != nil {
 				return nil, err
 			}
 			n.entries = append(n.entries, keysFirst(sn, kids))
+			if len(annots) > 0 {
+				if entryAnnots == nil {
+					entryAnnots = make([][]annotation, len(group))
+				}
+				entryAnnots[i] = annots
+				hasEntryAnnots = true
+			}
+		}
+		if hasEntryAnnots {
+			n.entryAnnots = entryAnnots
 		}
 		sortSystemOrdered(sn, n)
 	case sn.IsAnyData(), sn.IsAnyXML():
@@ -371,6 +411,11 @@ func (s *schemaSet) bindXMLNode(sn cambium.SchemaNodeRef, group []*xmlElem) (*no
 		} else {
 			n.kind = kindAnyXML
 		}
+		annots, err := s.parseXMLAnnotations(group[0])
+		if err != nil {
+			return nil, err
+		}
+		n.annots = annots
 		v, err := parseOpaqueXML(group[0], sn.IsAnyData())
 		if err != nil {
 			return nil, err
@@ -405,14 +450,14 @@ func writeXMLNode(b *bytes.Buffer, schema *schemaSet, n *node, parentNS string) 
 	switch n.kind {
 	case kindLeaf:
 		text, decls := xmlLeafText(n.value, n.schema.Module())
-		writeXMLLeaf(b, n, parentNS, text, decls)
+		writeXMLLeaf(b, n, parentNS, text, decls, n.annots)
 	case kindLeafList:
-		for _, v := range n.values {
+		for i, v := range n.values {
 			text, decls := xmlLeafText(v, n.schema.Module())
-			writeXMLLeaf(b, n, parentNS, text, decls)
+			writeXMLLeaf(b, n, parentNS, text, decls, annotsAt(n.valueAnnots, i))
 		}
 	case kindContainer, kindRPC, kindAction, kindNotification:
-		writeXMLOpen(b, n, parentNS)
+		writeXMLOpen(b, n, parentNS, n.annots)
 		for _, c := range n.children {
 			if err := writeXMLNode(b, schema, c, n.namespace); err != nil {
 				return err
@@ -420,8 +465,8 @@ func writeXMLNode(b *bytes.Buffer, schema *schemaSet, n *node, parentNS string) 
 		}
 		writeXMLClose(b, n)
 	case kindList:
-		for _, entry := range n.entries {
-			writeXMLOpen(b, n, parentNS)
+		for i, entry := range n.entries {
+			writeXMLOpen(b, n, parentNS, annotsAt(n.entryAnnots, i))
 			for _, c := range entry {
 				if err := writeXMLNode(b, schema, c, n.namespace); err != nil {
 					return err
@@ -435,17 +480,11 @@ func writeXMLNode(b *bytes.Buffer, schema *schemaSet, n *node, parentNS string) 
 	return nil
 }
 
-func writeXMLLeaf(b *bytes.Buffer, n *node, parentNS, text string, decls []xmlNSDecl) {
+func writeXMLLeaf(b *bytes.Buffer, n *node, parentNS, text string, decls []xmlNSDecl, annots []annotation) {
 	b.WriteByte('<')
 	b.WriteString(n.name)
 	writeXMLNS(b, n, parentNS)
-	for _, d := range decls {
-		b.WriteString(" xmlns:")
-		b.WriteString(d.prefix)
-		b.WriteString(`="`)
-		b.WriteString(escapeXMLAttr(d.uri))
-		b.WriteByte('"')
-	}
+	writeXMLDeclsAndAttrs(b, n.schema.Module(), decls, annots)
 	if text == "" {
 		b.WriteString("/>")
 		return
@@ -455,10 +494,11 @@ func writeXMLLeaf(b *bytes.Buffer, n *node, parentNS, text string, decls []xmlNS
 	writeXMLClose(b, n)
 }
 
-func writeXMLOpen(b *bytes.Buffer, n *node, parentNS string) {
+func writeXMLOpen(b *bytes.Buffer, n *node, parentNS string, annots []annotation) {
 	b.WriteByte('<')
 	b.WriteString(n.name)
 	writeXMLNS(b, n, parentNS)
+	writeXMLDeclsAndAttrs(b, n.schema.Module(), nil, annots)
 	b.WriteByte('>')
 }
 

@@ -52,14 +52,16 @@ lands rather than adding another dated file.
   canonical values; leafref instance existence; `must`/`when` over a growing
   XPath subset; opaque `anydata`/`anyxml` across JSON_IETF and XML (including
   namespaces, attributes, mixed `anyxml`, and representable cross-format
-  conversion); RPC, action, and notification operations (`ParseOp` /
-  `ParseOpModules`, invariant I4); and apply-defaults. It
+  conversion); RFC 7952 metadata annotations (`md:annotation` on all node kinds,
+  including typed values and the XPath `@`/`attribute::` axis); RPC, action, and
+  notification operations (`ParseOp` / `ParseOpModules`, invariant I4); and
+  apply-defaults. It
   preserves ordering invariants I1/I2/I3/I4/I5 over what it supports, including
   libyang's canonical order for `ordered-by system` data and canonical leaf
   values. See the [pure-Go data tree guide](../guides/data-tree-pure-go.md).
 
   It is still **experimental** while moving through six phases to parity and
-  stability (today 215 of the 222 backend/data conformance cases are flagged
+  stability (today 216 of the 222 backend/data conformance cases are flagged
   `datatree = true`, including all 24 must-reject cases):
 
   1. **Neutral value model & codec boundary (done).** Replaced raw
@@ -92,9 +94,16 @@ lands rather than adding another dated file.
      data via `ParseOp`/`ParseOpModules` preserving schema order I4, strict
      input/output separation, YANG 1.1 `<action>` envelope unwrapping, and
      op-scoped defaults/validation (`197 → 215/222` in `datatree-diff`).
-  4. **RFC 7952 metadata & with-defaults modes.** First-class annotation storage
-     and codecs (1 conformance case) plus `explicit`, `trim`, `report-all`, and
-     `report-all-tagged` serialization modes (4 conformance cases).
+  4. **RFC 7952 metadata & with-defaults modes (in progress).**
+     - **4a — RFC 7952 metadata (done).** `cambium.AnnotationDefinition` plus
+       structural annotation storage on nodes, leaf-list elements, and list
+       entries, XML & JSON_IETF codecs, typed validation (including leafref
+       rejection when used and union member handling), public read accessors
+       (`Annotations`, `LeafListAnnotations`, `EntryAnnotations`), and XPath
+       `@`/`attribute::` axis evaluation (`215 → 216/222`).
+     - **4b — With-defaults output modes (next).** `explicit`, `trim`,
+       `report-all`, and `report-all-tagged` serialization modes (4 conformance
+       cases → `220/222`).
   5. **Mutable tree API, ordered handles, diff/merge & pure-Go gNMI.**
      Path-addressed edits, positional `ordered-by user` handles,
      `Select`/`Slice`/`Duplicate`, pure-Go `Diff`/`DiffApply`/`Merge`, and a

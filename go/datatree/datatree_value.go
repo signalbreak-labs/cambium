@@ -495,6 +495,17 @@ func encodeJSONString(s string) string {
 
 // encodeLeafJSON encodes a neutral leafValue to its RFC 7951 JSON_IETF token.
 func encodeLeafJSON(v leafValue, sn cambium.SchemaNodeRef) []byte {
+	var m cambium.Module
+	var ti cambium.TypeInfo
+	var hasType bool
+	if sn != (cambium.SchemaNodeRef{}) {
+		m = sn.Module()
+		ti, hasType = sn.LeafType()
+	}
+	return encodeTypedJSON(v, m, ti, hasType)
+}
+
+func encodeTypedJSON(v leafValue, m cambium.Module, ti cambium.TypeInfo, hasType bool) []byte {
 	if jt := v.details().jsonText; jt != "" {
 		return []byte(encodeJSONString(jt))
 	}
@@ -518,10 +529,6 @@ func encodeLeafJSON(v leafValue, sn cambium.SchemaNodeRef) []byte {
 	case ValueEmpty:
 		return []byte("[null]")
 	case ValueIdentityref:
-		var m cambium.Module
-		if sn != (cambium.SchemaNodeRef{}) {
-			m = sn.Module()
-		}
 		return []byte(encodeJSONString(identityText(val.id, m)))
 	case ValueStr, ValueBinary, ValueBits, ValueEnum, ValueInstanceIdentifier:
 		return []byte(encodeJSONString(val.str))
@@ -533,14 +540,12 @@ func encodeLeafJSON(v leafValue, sn cambium.SchemaNodeRef) []byte {
 		if inv.jsonRaw != "" {
 			return []byte(inv.jsonRaw)
 		}
-		if sn != (cambium.SchemaNodeRef{}) {
-			if ti, ok := sn.LeafType(); ok {
-				ti = realType(ti)
-				if r, ok := ti.Resolved().(cambium.ResolvedInt); ok && !integerJSONQuoted(r.Kind) {
-					s := strings.TrimSpace(inv.text)
-					if jsonIntegerNumberLexical.MatchString(s) {
-						return []byte(s)
-					}
+		if hasType {
+			resolved := realType(ti)
+			if r, ok := resolved.Resolved().(cambium.ResolvedInt); ok && !integerJSONQuoted(r.Kind) {
+				s := strings.TrimSpace(inv.text)
+				if jsonIntegerNumberLexical.MatchString(s) {
+					return []byte(s)
 				}
 			}
 		}

@@ -4,6 +4,7 @@
 package datatree
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -144,7 +145,7 @@ func parseOpTree(mods []cambium.Module, f Format, op OpType, data []byte) (*Tree
 		if err != nil {
 			return nil, err
 		}
-		roots, err := s.parseOpChildren(opTopLevel(mods, op, true), raw, "", &state)
+		roots, _, err := s.parseOpChildren(opTopLevel(mods, op, true), raw, "", &state, false)
 		if err != nil {
 			return nil, err
 		}
@@ -159,7 +160,7 @@ func parseOpTree(mods []cambium.Module, f Format, op OpType, data []byte) (*Tree
 		}
 		allowTopOp := true
 		if op == OpTypeRPC && len(elems) == 1 && elems[0].local == "action" && elems[0].ns == yangActionEnvelopeNS {
-			if strings.TrimSpace(elems[0].text) != "" || len(elems[0].kids) != 1 {
+			if strings.TrimSpace(elems[0].text) != "" || len(elems[0].kids) != 1 || len(elems[0].attrs) > 0 {
 				return nil, fmt.Errorf("datatree: invalid YANG action envelope")
 			}
 			elems = elems[0].kids
@@ -186,8 +187,19 @@ func (s *schemaSet) newOpTree(roots []*node, op OpType) (*Tree, error) {
 	return t, nil
 }
 
-func (s *schemaSet) parseOpChildren(children []cambium.SchemaNodeRef, raw jsonObject, parentModule string, state *opParseState) ([]*node, error) {
+func (s *schemaSet) parseOpChildren(children []cambium.SchemaNodeRef, raw jsonObject, parentModule string, state *opParseState, allowSelfMeta bool) ([]*node, []annotation, error) {
 	consumed := make(map[string]bool, len(raw.members))
+	var selfAnnots []annotation
+	if allowSelfMeta {
+		if metaRaw, ok := raw.members["@"]; ok {
+			consumed["@"] = true
+			var err error
+			selfAnnots, err = s.parseAnnotationObjectJSON("metadata", metaRaw)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+	}
 	var out []*node
 	for _, sn := range children {
 		member, val, ok := lookupMember(sn, raw.members, parentModule)
@@ -195,21 +207,32 @@ func (s *schemaSet) parseOpChildren(children []cambium.SchemaNodeRef, raw jsonOb
 			continue
 		}
 		consumed[member] = true
-		n, err := s.parseOpNode(sn, val, state)
+		var metaRaw json.RawMessage
+		if sn.IsLeaf() || sn.IsLeafList() || sn.IsAnyData() || sn.IsAnyXML() {
+			metaMember, mr, mok, err := lookupAnnotationMember(sn, raw, parentModule)
+			if err != nil {
+				return nil, nil, err
+			}
+			if mok {
+				consumed[metaMember] = true
+				metaRaw = mr
+			}
+		}
+		n, err := s.parseOpNode(sn, val, metaRaw, state)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		out = append(out, n)
 	}
 	for _, key := range raw.names {
 		if !consumed[key] {
-			return nil, fmt.Errorf("datatree: unknown member %q (no matching schema node)", key)
+			return nil, nil, fmt.Errorf("datatree: unknown member %q (no matching schema node)", key)
 		}
 	}
-	return out, nil
+	return out, selfAnnots, nil
 }
 
-func (s *schemaSet) parseOpNode(sn cambium.SchemaNodeRef, raw []byte, state *opParseState) (*node, error) {
+func (s *schemaSet) parseOpNode(sn cambium.SchemaNodeRef, raw, metaRaw json.RawMessage, state *opParseState) (*node, error) {
 	switch {
 	case sn.IsRPC(), sn.IsAction(), sn.IsNotification():
 		payloadSN, ok := opPayloadSchema(sn, state.op)
@@ -224,7 +247,7 @@ func (s *schemaSet) parseOpNode(sn cambium.SchemaNodeRef, raw []byte, state *opP
 		if err != nil {
 			return nil, err
 		}
-		kids, err := s.parseChildren(childRefs(payloadSN.DataChildren(true)), obj, sn.Module().Name())
+		kids, selfAnnots, err := s.parseChildren(childRefs(payloadSN.DataChildren(true)), obj, sn.Module().Name(), true)
 		if err != nil {
 			return nil, err
 		}
@@ -232,19 +255,21 @@ func (s *schemaSet) parseOpNode(sn cambium.SchemaNodeRef, raw []byte, state *opP
 		n.kind = opNodeKind(sn)
 		n.opPayload = payloadSN
 		n.children = kids
+		n.annots = selfAnnots
 		return n, nil
 	case sn.IsContainer():
 		obj, err := decodeJSONObject(fmt.Sprintf("container %q", sn.Name()), raw)
 		if err != nil {
 			return nil, err
 		}
-		kids, err := s.parseOpChildren(opChildren(sn, state.op), obj, sn.Module().Name(), state)
+		kids, selfAnnots, err := s.parseOpChildren(opChildren(sn, state.op), obj, sn.Module().Name(), state, true)
 		if err != nil {
 			return nil, err
 		}
 		n := newNode(sn)
 		n.kind = kindContainer
 		n.children = kids
+		n.annots = selfAnnots
 		return n, nil
 	case sn.IsList():
 		elems, err := splitArray(raw)
@@ -254,16 +279,28 @@ func (s *schemaSet) parseOpNode(sn cambium.SchemaNodeRef, raw []byte, state *opP
 		n := newNode(sn)
 		n.kind = kindList
 		before := state.count
-		for _, e := range elems {
+		var entryAnnots [][]annotation
+		hasEntryAnnots := false
+		for i, e := range elems {
 			obj, err := decodeJSONObject(fmt.Sprintf("list %q entry", sn.Name()), e)
 			if err != nil {
 				return nil, err
 			}
-			kids, err := s.parseOpChildren(opChildren(sn, state.op), obj, sn.Module().Name(), state)
+			kids, selfAnnots, err := s.parseOpChildren(opChildren(sn, state.op), obj, sn.Module().Name(), state, true)
 			if err != nil {
 				return nil, err
 			}
 			n.entries = append(n.entries, keysFirst(sn, kids))
+			if len(selfAnnots) > 0 {
+				if entryAnnots == nil {
+					entryAnnots = make([][]annotation, len(elems))
+				}
+				entryAnnots[i] = selfAnnots
+				hasEntryAnnots = true
+			}
+		}
+		if hasEntryAnnots {
+			n.entryAnnots = entryAnnots
 		}
 		if state.count > before && len(n.entries) != 1 {
 			return nil, fmt.Errorf("datatree: action or notification list ancestor must identify a single list entry")
@@ -271,7 +308,7 @@ func (s *schemaSet) parseOpNode(sn cambium.SchemaNodeRef, raw []byte, state *opP
 		sortSystemOrdered(sn, n)
 		return n, nil
 	default:
-		return s.parseNode(sn, raw)
+		return s.parseNodeWithMeta(sn, raw, metaRaw)
 	}
 }
 
@@ -321,6 +358,10 @@ func (s *schemaSet) bindOpXMLNode(sn cambium.SchemaNodeRef, group []*xmlElem, st
 		if state.count > 1 {
 			return nil, fmt.Errorf("datatree: operation document must contain exactly one operation")
 		}
+		annots, err := s.parseXMLAnnotations(group[0])
+		if err != nil {
+			return nil, err
+		}
 		kids, err := s.bindXML(childRefs(payloadSN.DataChildren(true)), group[0].kids)
 		if err != nil {
 			return nil, err
@@ -329,6 +370,7 @@ func (s *schemaSet) bindOpXMLNode(sn cambium.SchemaNodeRef, group []*xmlElem, st
 		n.kind = opNodeKind(sn)
 		n.opPayload = payloadSN
 		n.children = kids
+		n.annots = annots
 		return n, nil
 	case sn.IsContainer():
 		if err := requireSingleXML(sn, group); err != nil {
@@ -337,6 +379,10 @@ func (s *schemaSet) bindOpXMLNode(sn cambium.SchemaNodeRef, group []*xmlElem, st
 		if strings.TrimSpace(group[0].text) != "" {
 			return nil, fmt.Errorf("datatree: XML container %q contains non-whitespace text", sn.Name())
 		}
+		annots, err := s.parseXMLAnnotations(group[0])
+		if err != nil {
+			return nil, err
+		}
 		kids, err := s.bindOpXML(opChildren(sn, state.op), group[0].kids, state)
 		if err != nil {
 			return nil, err
@@ -344,20 +390,37 @@ func (s *schemaSet) bindOpXMLNode(sn cambium.SchemaNodeRef, group []*xmlElem, st
 		n := newNode(sn)
 		n.kind = kindContainer
 		n.children = kids
+		n.annots = annots
 		return n, nil
 	case sn.IsList():
 		n := newNode(sn)
 		n.kind = kindList
 		before := state.count
-		for _, e := range group {
+		var entryAnnots [][]annotation
+		hasEntryAnnots := false
+		for i, e := range group {
 			if strings.TrimSpace(e.text) != "" {
 				return nil, fmt.Errorf("datatree: XML list %q entry contains non-whitespace text", sn.Name())
+			}
+			annots, err := s.parseXMLAnnotations(e)
+			if err != nil {
+				return nil, err
 			}
 			kids, err := s.bindOpXML(opChildren(sn, state.op), e.kids, state)
 			if err != nil {
 				return nil, err
 			}
 			n.entries = append(n.entries, keysFirst(sn, kids))
+			if len(annots) > 0 {
+				if entryAnnots == nil {
+					entryAnnots = make([][]annotation, len(group))
+				}
+				entryAnnots[i] = annots
+				hasEntryAnnots = true
+			}
+		}
+		if hasEntryAnnots {
+			n.entryAnnots = entryAnnots
 		}
 		if state.count > before && len(n.entries) != 1 {
 			return nil, fmt.Errorf("datatree: action or notification list ancestor must identify a single list entry")
@@ -411,7 +474,11 @@ func (v *validator) opNodes(parent *xnode, nodes []*node, path string) error {
 		childPath := path + "/" + dn.name
 		switch dn.kind {
 		case kindContainer:
-			if err := v.opNodes(firstMatchingChildXNode(parent, dn.schema), dn.children, childPath); err != nil {
+			contNode := firstMatchingChildXNode(parent, dn.schema)
+			if err := v.validateAnnotations(contNode, dn.annots, childPath); err != nil {
+				return err
+			}
+			if err := v.opNodes(contNode, dn.children, childPath); err != nil {
 				return err
 			}
 		case kindList:
@@ -422,7 +489,11 @@ func (v *validator) opNodes(parent *xnode, nodes []*node, path string) error {
 				if i < len(listNodes) {
 					listParent = listNodes[i]
 				}
-				if err := v.opNodes(listParent, entry, fmt.Sprintf("%s[%d]", childPath, i)); err != nil {
+				entryPath := fmt.Sprintf("%s[%d]", childPath, i)
+				if err := v.validateAnnotations(listParent, annotsAt(dn.entryAnnots, i), entryPath); err != nil {
+					return err
+				}
+				if err := v.opNodes(listParent, entry, entryPath); err != nil {
 					return err
 				}
 			}
@@ -435,8 +506,15 @@ func (v *validator) opNodes(parent *xnode, nodes []*node, path string) error {
 			if err := v.leafValues(parent, dn.schema, dn, childPath); err != nil {
 				return err
 			}
+		case kindAnyData, kindAnyXML:
+			if err := v.validateAnnotations(firstMatchingChildXNode(parent, dn.schema), dn.annots, childPath); err != nil {
+				return err
+			}
 		case kindRPC, kindAction, kindNotification:
 			opXNode := firstMatchingChildXNode(parent, dn.schema)
+			if err := v.validateAnnotations(opXNode, dn.annots, childPath); err != nil {
+				return err
+			}
 			if err := v.level(opXNode, levelSchema(dn.opPayload), dn.children, childPath); err != nil {
 				return err
 			}

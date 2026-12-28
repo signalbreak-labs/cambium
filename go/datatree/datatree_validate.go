@@ -150,7 +150,11 @@ func (v *validator) nodes(parent *xnode, schema []cambium.SchemaNodeRef, present
 				if i < len(listNodes) {
 					listParent = listNodes[i]
 				}
-				if err := v.level(listParent, levelSchema(sn), entry, fmt.Sprintf("%s[%d]", childPath, i)); err != nil {
+				entryPath := fmt.Sprintf("%s[%d]", childPath, i)
+				if err := v.validateAnnotations(listParent, annotsAt(dn.entryAnnots, i), entryPath); err != nil {
+					return err
+				}
+				if err := v.level(listParent, levelSchema(sn), entry, entryPath); err != nil {
 					return err
 				}
 			}
@@ -166,7 +170,15 @@ func (v *validator) nodes(parent *xnode, schema []cambium.SchemaNodeRef, present
 				return err
 			}
 		case sn.IsContainer():
-			if err := v.level(firstMatchingChildXNode(parent, sn), levelSchema(sn), dn.children, childPath); err != nil {
+			contNode := firstMatchingChildXNode(parent, sn)
+			if err := v.validateAnnotations(contNode, dn.annots, childPath); err != nil {
+				return err
+			}
+			if err := v.level(contNode, levelSchema(sn), dn.children, childPath); err != nil {
+				return err
+			}
+		case sn.IsAnyData(), sn.IsAnyXML():
+			if err := v.validateAnnotations(firstMatchingChildXNode(parent, sn), dn.annots, childPath); err != nil {
 				return err
 			}
 		}
@@ -190,20 +202,45 @@ func (v *validator) leafValues(parent *xnode, sn cambium.SchemaNodeRef, dn *node
 		return fmt.Errorf("%s: cannot locate referring instances for leafref path %q", path, t.leafRef.text)
 	}
 	for i, value := range values {
+		var elemNode *xnode
 		if len(referring) == len(values) {
-			value = referring[i].leafValue
+			elemNode = referring[i]
+			value = elemNode.leafValue
 		}
 		valuePath := path
+		var annots []annotation
 		if sn.IsLeafList() {
 			valuePath = fmt.Sprintf("%s[%d]", path, i)
+			annots = annotsAt(dn.valueAnnots, i)
+		} else {
+			annots = dn.annots
 		}
 		if err := validateValue(t, value, valuePath, v.opts.StrictValidation, v.out); err != nil {
+			return err
+		}
+		if err := v.validateAnnotations(elemNode, annots, valuePath); err != nil {
 			return err
 		}
 		if t.leafRef != nil {
 			if err := v.checkLeafRef(referring[i], t.leafRef, valuePath); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+func (v *validator) validateAnnotations(xn *xnode, annots []annotation, path string) error {
+	for i, a := range annots {
+		val := a.value
+		if xn != nil && i < len(xn.attrs) {
+			val = xn.attrs[i].leafValue
+		}
+		if a.def == nil || !a.def.hasType || a.def.isLeafRef || a.def.typ == nil {
+			continue
+		}
+		if err := validateValue(a.def.typ, val, path+"/@"+a.def.name, v.opts.StrictValidation, v.out); err != nil {
+			return err
 		}
 	}
 	return nil

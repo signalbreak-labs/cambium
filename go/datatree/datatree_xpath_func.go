@@ -173,8 +173,14 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 			return xval{}, fmt.Errorf("name() requires a node-set")
 		}
 		n, err := args[0].first()
-		if n == nil || err != nil || n.isText || n.parent == nil || !n.hasSchema {
+		if n == nil || err != nil || n.isText || n.parent == nil {
 			return strVal(""), err
+		}
+		if n.isAttr && n.annotDef != nil {
+			return strVal(ev.prefixOf(n.annotDef.module) + ":" + n.name), nil
+		}
+		if !n.hasSchema {
+			return strVal(""), nil
 		}
 		return strVal(ev.prefixOf(n.schema.Module()) + ":" + n.name), nil
 	case "namespace-uri":
@@ -310,7 +316,7 @@ func (ev *evaluator) evalDeref(arg xval) (xval, error) {
 		return xval{}, fmt.Errorf("deref() nesting exceeded %d", maxDerefDepth)
 	}
 	n, err := arg.first()
-	if err != nil || n == nil || n.isText || !n.leaf || !n.hasSchema {
+	if err != nil || n == nil || n.isText || !n.leaf || (!n.hasSchema && !n.isAttr) {
 		return xval{kind: kNodeset}, err
 	}
 	if n.inUse != nil {
@@ -349,6 +355,9 @@ func (ev *evaluator) evalDeref(arg xval) (xval, error) {
 }
 
 func (ev *evaluator) derefLeafRefFor(n *xnode) *leafRef {
+	if n.isAttr {
+		return nil
+	}
 	if m := n.details().member; m != nil {
 		return m.deref
 	}
