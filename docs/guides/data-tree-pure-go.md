@@ -143,6 +143,38 @@ A parsed `*Tree` exposes its data as ordered `Node` values:
   7952 metadata annotations, `Children()` for a container or operation node's
   ordered children, and `Entries()` for a list's entries (each with keys first).
 
+For path-addressed navigation and mutation, `*Tree` also exposes the
+generation-checked handle and mutable tree API:
+
+- Construction & cloning: `New(module)`, `NewModules(modules)`, `Duplicate()`
+  (deep copy including opaque subtrees and isolated schema lookup caches), and
+  `AddDefaults(ImplicitOpts{NoState})` (materializing active defaults and
+  non-presence containers needed to hold them).
+- Handles & queries: `RootRefs()`, `Get(path)`, `TryGet(path)`, `Exists(path)`,
+  `Select(xpath)` (XPath 1.0 over module-name qualifiers in document order, I5),
+  and `Slice(paths)` (copying exact selected subtrees, ancestor chains, keys,
+  annotations, and default flags without mutating the source). `NodeRef` carries
+  a tree generation counter and returns `cambium.RuleCodeStale` (`CAMBIUM_E0007`)
+  after any mutating call; invalid or missing paths return
+  `cambium.RuleCodeDataPath` (`CAMBIUM_E0006`).
+- Path-addressed CRUD: `NewPath(path, value, NewPathOpts{Update})`,
+  `SetValue(path, value)` (returning `false, nil` on a no-op without advancing
+  the generation), `RemovePath(path)`, and `UnlinkPath(path)`. All mutations
+  keep schema declaration order (I2) and keys-first list order (I3), reject
+  list-key edits/removals with `CAMBIUM_E0006`, and validate before mutating.
+- Positional `ordered-by user` handles (I1): `NodeRef.AsUserOrdered()` returns
+  a read-only `UserOrderedView` (`Len`, `IsEmpty`, `Get`, `Iter`, `FindByKey`),
+  while `UserOrderedListAt(path)` and `UserOrderedLeafListAt(path)` expose
+  positional-only mutators (`InsertFirst`, `InsertLast`, `InsertBefore`,
+  `InsertAfter`, `MoveBefore`, `MoveAfter`, `Remove`). System-ordered targets
+  and invalid inserts return `cambium.RuleCodeOrderedList` (`CAMBIUM_E0005`).
+- Diff, apply & merge (I6): `Diff(other, DiffOpts{Defaults})`,
+  `DiffApply(diff)` (transactional), `DataDiff.Serialize(format)`, and
+  `Merge(source, MergeOpts{})` (returning `cambium.RuleCodeValidate` /
+  `CAMBIUM_E0003` before mutating on conflicting explicit values while
+  preserving user-ordered order). Pure-Go atomic gNMI updates live in
+  `go/gnmi.JSONIETFAtomicUpdateTree(tree, path, opts)`.
+
 ## Values and canonical order
 
 Leaf values are held in their canonical form, as libyang stores them, whichever
@@ -412,9 +444,10 @@ typed values and the XPath `@`/`attribute::` axis), RFC 6243 with-defaults
 serialization modes (`SerializeWithOptions`), and RPC, action, and
 notification operations, in documents of one module or several, with the
 validation above,
-and it preserves ordering invariants I1/I2/I3/I4/I5 over what it supports,
-including the canonical order of `ordered-by system` data and libyang's order
-for top-level nodes of several modules. It does **not** yet handle:
+and it preserves ordering invariants I1/I2/I3/I4/I5/I6 over what it supports,
+including the canonical order of `ordered-by system` data, libyang's order
+for top-level nodes of several modules, positional `ordered-by user` handles,
+atomic user-ordered diffs, and pure-Go gNMI JSON_IETF updates. It does **not** yet handle:
 
 - Unrepresentable cross-format opaque `anydata`/`anyxml` conversions (bare or
   nested JSON arrays to XML, unknown module qualifiers to XML, mixed `anyxml`

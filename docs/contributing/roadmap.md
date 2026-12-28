@@ -62,7 +62,7 @@ lands rather than adding another dated file.
   values. See the [pure-Go data tree guide](../guides/data-tree-pure-go.md).
 
   It is still **experimental** while moving through six phases to parity and
-  stability (today 220 of the 222 backend/data conformance cases are flagged
+  stability (today 221 of the 222 backend/data conformance cases are flagged
   `datatree = true`, including all 24 must-reject cases):
 
   1. **Neutral value model & codec boundary (done).** Replaced raw
@@ -107,10 +107,22 @@ lands rather than adding another dated file.
        `WithDefaultsReportAll`, and `WithDefaultsReportAllTagged` (supporting
        both explicit `md:annotation default` and standard RFC 6243
        `ietf-netconf-with-defaults`, `216 → 220/222`).
-  5. **Mutable tree API, ordered handles, diff/merge & pure-Go gNMI.**
-     Path-addressed edits, positional `ordered-by user` handles,
-     `Select`/`Slice`/`Duplicate`, pure-Go `Diff`/`DiffApply`/`Merge`, and a
-     pure-Go gNMI atomic JSON_IETF update helper (1 conformance case → 222/222).
+  5. **Mutable tree API, ordered handles, diff/merge & pure-Go gNMI (done).**
+     - **5a — CRUD, `Select`, `Slice`, `NodeRef` & pure-Go gNMI (done).**
+       `New`/`NewModules`/`Duplicate`, `AddDefaults(ImplicitOpts)`,
+       generation-checked `NodeRef`/`NodeSet`/`DataSiblings`/`UserOrderedView`,
+       `RootRefs`/`Get`/`TryGet`/`Exists`, `Select(xpath)` over module names
+       (I5), `Slice(paths)`, path-addressed `NewPath`/`SetValue`/`RemovePath`/
+       `UnlinkPath`, pure-Go `go/gnmi.JSONIETFAtomicUpdateTree`, and flipped
+       `gnmi-ordered-atomic` (`220 → 221/222` in `datatree-diff`).
+     - **5b — Positional handles, `Diff`/`DiffApply`/`Merge`, race & fuzz (done).**
+       Positional-only `UserOrderedList` and `UserOrderedLeafList` handles
+       (`CAMBIUM_E0005` on system-ordered targets, `CAMBIUM_E0007` when stale),
+       pure-Go transactional `Diff`/`DiffApply` with LIS-based atomic
+       user-ordered edits (I6), pure-Go `Merge` (`CAMBIUM_E0003` on conflicts
+       before mutation), concurrent `-race` suite, and fuzz suites
+       (`FuzzParseRoundTripJSON`, `FuzzParseRoundTripXML`,
+       `FuzzDataPathAndCRUD`).
   6. **Stabilization & `libyangbackend` removal.** Freeze the stable `datatree`
      API, switch `cmd/cambium` to run the conformance corpus in pure Go by
      default, and remove `go/libyangbackend`, `go/internal/libyang`,
