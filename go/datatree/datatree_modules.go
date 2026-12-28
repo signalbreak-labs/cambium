@@ -12,6 +12,43 @@ import (
 	"github.com/signalbreak-labs/cambium/go/cambium"
 )
 
+var errNilTree = errors.New("nil data tree")
+
+// New creates an empty ordered Tree bound to module m.
+func New(m cambium.Module) (*Tree, error) {
+	return NewModules([]cambium.Module{m})
+}
+
+// NewModules creates an empty ordered Tree bound to mods. mods must be
+// non-empty, valid, and name each module once.
+func NewModules(mods []cambium.Module) (*Tree, error) {
+	bound, err := topLevelModules(mods)
+	if err != nil {
+		return nil, newError(cambium.RuleCodeContext, "new data", err)
+	}
+	return &Tree{schema: newSchemaSet(bound), gen: 1}, nil
+}
+
+// Duplicate returns a deep, independent copy of t with its own schema lookup
+// caches and generation counter.
+func (t *Tree) Duplicate() (*Tree, error) {
+	if t == nil || t.schema == nil {
+		return nil, newError(cambium.RuleCodeSerialize, "duplicate", errNilTree)
+	}
+	return &Tree{
+		schema: cloneSchemaSet(t.schema),
+		roots:  cloneNodesKeepAdded(t.roots),
+		opType: t.opType,
+		gen:    1,
+	}, nil
+}
+
+func cloneSchemaSet(s *schemaSet) *schemaSet {
+	cp := newSchemaSet(slices.Clone(s.bound))
+	cp.unsettled = s.unsettled
+	return cp
+}
+
 // ParseModules decodes a document whose top-level nodes may belong to any of
 // mods — a JSON_IETF object with members such as "a:x" and "b:y", or XML
 // siblings in several namespaces — into one ordered Tree. A top-level node of

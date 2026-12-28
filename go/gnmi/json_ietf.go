@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 signalbreak-labs
 
-//go:build cgo
-
 // Package gnmi provides small payload helpers for consumers that already own
 // gNMI transport/client code. It emits values only; it does not open sessions,
 // build clients, or wrap protobuf RPCs.
@@ -14,7 +12,8 @@ import (
 	"fmt"
 	"strings"
 
-	backend "github.com/signalbreak-labs/cambium/go/libyangbackend"
+	"github.com/signalbreak-labs/cambium/go/cambium"
+	"github.com/signalbreak-labs/cambium/go/datatree"
 )
 
 // EncodingJSONIETF is the gNMI JSON_IETF typed-value encoding name.
@@ -28,18 +27,26 @@ type Update struct {
 	Value    json.RawMessage `json:"value"`
 }
 
-// JSONIETFAtomicUpdate serializes tree as JSON_IETF and extracts the value at
-// path as one atomic update payload. The path is Cambium's absolute data path
-// form (for example, "/example:top/list"). Predicates are rejected: pass the
-// list or leaf-list path itself so the ordered value remains one atomic I6
-// update.
-func JSONIETFAtomicUpdate(tree *backend.DataTree, path string, flags backend.SerializeFlags) (Update, error) {
+// JSONIETFAtomicUpdateTree serializes the pure-Go tree as JSON_IETF under opts
+// and extracts the value at path as one atomic update payload. The path is
+// Cambium's absolute data path form (for example, "/example:top/list").
+// Predicates are rejected: pass the list or leaf-list path itself so the
+// ordered value remains one atomic I6 update.
+func JSONIETFAtomicUpdateTree(tree *datatree.Tree, path string, opts datatree.SerializeOptions) (Update, error) {
 	if tree == nil {
-		return Update{}, dataPathError("nil data tree")
+		return Update{}, treeDataPathError("nil data tree")
 	}
-	value, err := jsonIETFValueAt(tree, path, flags)
+	segments, err := parseDataPath(path)
+	if err != nil {
+		return Update{}, treeDataPathError(err.Error())
+	}
+	doc, err := tree.SerializeWithOptions(datatree.FormatJSONIETF, opts)
 	if err != nil {
 		return Update{}, err
+	}
+	value, err := extractJSONIETFValue(doc, path, segments)
+	if err != nil {
+		return Update{}, treeDataPathError(err.Error())
 	}
 	return Update{
 		Path:     path,
@@ -48,25 +55,16 @@ func JSONIETFAtomicUpdate(tree *backend.DataTree, path string, flags backend.Ser
 	}, nil
 }
 
-func jsonIETFValueAt(tree *backend.DataTree, path string, flags backend.SerializeFlags) (json.RawMessage, error) {
-	segments, err := parseDataPath(path)
-	if err != nil {
-		return nil, dataPathError(err.Error())
-	}
-	doc, err := tree.Serialize(backend.FormatJSONIETF, flags)
-	if err != nil {
-		return nil, err
-	}
-
+func extractJSONIETFValue(doc []byte, path string, segments []pathSegment) (json.RawMessage, error) {
 	raw := json.RawMessage(doc)
 	for i, seg := range segments {
 		obj := map[string]json.RawMessage{}
 		if err := json.Unmarshal(raw, &obj); err != nil {
-			return nil, dataPathError(fmt.Sprintf("path %q descends through non-object segment %q", path, seg.name))
+			return nil, fmt.Errorf("path %q descends through non-object segment %q", path, seg.name)
 		}
 		next, ok := lookupJSONIETFKey(obj, seg, i == 0)
 		if !ok {
-			return nil, dataPathError(fmt.Sprintf("path not found: %s", path))
+			return nil, fmt.Errorf("path not found: %s", path)
 		}
 		raw = next
 	}
@@ -189,6 +187,6 @@ func lookupJSONIETFKey(obj map[string]json.RawMessage, seg pathSegment, root boo
 	return nil, false
 }
 
-func dataPathError(msg string) error {
-	return &backend.Error{Code: backend.RuleCodeDataPath, Op: "gnmi json_ietf update", Err: errors.New(msg)}
+func treeDataPathError(msg string) error {
+	return &cambium.Error{Code: cambium.RuleCodeDataPath, Op: "gnmi json_ietf update", Err: errors.New(msg)}
 }

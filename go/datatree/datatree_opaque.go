@@ -55,6 +55,22 @@ func (o *opaqueValue) isEmpty() bool {
 	return o == nil || o.kind == opaqueEmpty || (o.kind == opaqueObject && len(o.children) == 0)
 }
 
+func cloneOpaque(o *opaqueValue) *opaqueValue {
+	if o == nil {
+		return nil
+	}
+	cp := *o
+	cp.attrs = slices.Clone(o.attrs)
+	cp.rawJSON = slices.Clone(o.rawJSON)
+	if len(o.children) > 0 {
+		cp.children = make([]*opaqueValue, len(o.children))
+		for i, ch := range o.children {
+			cp.children[i] = cloneOpaque(ch)
+		}
+	}
+	return &cp
+}
+
 func parseOpaqueJSON(raw json.RawMessage) (*opaqueValue, error) {
 	compact, err := compactJSON(raw)
 	if err != nil {

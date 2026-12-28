@@ -214,7 +214,7 @@ func (ev *evaluator) xpathTextSet(v xval, leafSN cambium.SchemaNodeRef, listLen 
 		ts.texts = append(ts.texts, o.text)
 		if canBeID {
 			if prefix, local, ok := cutQualifier(o.text); ok && (prefix != "" || sv.literal) {
-				if mod, found := ev.prefixes.ResolvePrefix(prefix); found {
+				if mod, found := ev.resolvePrefix(prefix); found {
 					if qname := mod.Name() + ":" + local; qname != o.text {
 						ts.texts = append(ts.texts, qname)
 					}
@@ -269,7 +269,7 @@ func (ev *evaluator) xpathTextSet(v xval, leafSN cambium.SchemaNodeRef, listLen 
 						}
 					} else if !r.isIdentity() && canBeID {
 						if prefix, local, ok := cutQualifier(text); ok && prefix != "" {
-							if mod, found := ev.prefixes.ResolvePrefix(prefix); found {
+							if mod, found := ev.resolvePrefix(prefix); found {
 								if qname := mod.Name() + ":" + local; qname != text {
 									ts.texts = append(ts.texts, qname)
 								}
@@ -297,7 +297,7 @@ func (ev *evaluator) xpathTextSet(v xval, leafSN cambium.SchemaNodeRef, listLen 
 					ts.texts = append(ts.texts, o.text)
 					if canBeID {
 						if prefix, local, ok := cutQualifier(o.text); ok && prefix != "" {
-							if mod, found := ev.prefixes.ResolvePrefix(prefix); found {
+							if mod, found := ev.resolvePrefix(prefix); found {
 								if qname := mod.Name() + ":" + local; qname != o.text {
 									ts.texts = append(ts.texts, qname)
 								}
