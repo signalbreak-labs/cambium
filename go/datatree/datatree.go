@@ -34,6 +34,10 @@
 // where representable) and are never schema-validated. ParseOp and
 // ParseOpModules decode RPC input, RPC/action replies, and top-level or nested
 // notifications preserving effective schema declaration order (invariant I4).
+// RFC 7952 metadata annotations (md:annotation) are stored structurally on each
+// node (and per leaf-list element or list entry), round-trip through XML and
+// JSON_IETF, participate in type and instance-identifier validation, and are
+// queryable through the XPath attribute (@) axis.
 package datatree
 
 import (
@@ -99,6 +103,11 @@ type node struct {
 
 	// anydata/anyxml format-neutral opaque content tree.
 	any *opaqueValue
+
+	// RFC 7952 metadata annotations attached structurally to this node.
+	annots      []annotation   // leaf, container, anydata, anyxml, or operation node
+	valueAnnots [][]annotation // kindLeafList: parallel to values (nil if none)
+	entryAnnots [][]annotation // kindList: parallel to entries (nil if none)
 }
 
 // leafValue is a leaf or leaf-list value: its format-neutral typed Value, and
@@ -176,7 +185,7 @@ func parseTree(mods []cambium.Module, f Format, data []byte) (*Tree, error) {
 		if err != nil {
 			return nil, err
 		}
-		roots, err := s.parseChildren(flattenTopLevel(mods...), raw, "")
+		roots, _, err := s.parseChildren(flattenTopLevel(mods...), raw, "", false)
 		if err != nil {
 			return nil, err
 		}
@@ -200,8 +209,19 @@ func (s *schemaSet) newTree(roots []*node) (*Tree, error) {
 // declaration order. Unknown members (not matching any schema child) are an
 // error, so no data is silently dropped; the first one in document order is
 // reported.
-func (s *schemaSet) parseChildren(children []cambium.SchemaNodeRef, raw jsonObject, parentModule string) ([]*node, error) {
+func (s *schemaSet) parseChildren(children []cambium.SchemaNodeRef, raw jsonObject, parentModule string, allowSelfMeta bool) ([]*node, []annotation, error) {
 	consumed := make(map[string]bool, len(raw.members))
+	var selfAnnots []annotation
+	if allowSelfMeta {
+		if metaRaw, ok := raw.members["@"]; ok {
+			consumed["@"] = true
+			var err error
+			selfAnnots, err = s.parseAnnotationObjectJSON("metadata", metaRaw)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+	}
 	var out []*node
 	for _, sn := range children {
 		member, val, ok := lookupMember(sn, raw.members, parentModule)
@@ -209,18 +229,29 @@ func (s *schemaSet) parseChildren(children []cambium.SchemaNodeRef, raw jsonObje
 			continue
 		}
 		consumed[member] = true
-		n, err := s.parseNode(sn, val)
+		var metaRaw json.RawMessage
+		if sn.IsLeaf() || sn.IsLeafList() || sn.IsAnyData() || sn.IsAnyXML() {
+			metaMember, mr, mok, err := lookupAnnotationMember(sn, raw, parentModule)
+			if err != nil {
+				return nil, nil, err
+			}
+			if mok {
+				consumed[metaMember] = true
+				metaRaw = mr
+			}
+		}
+		n, err := s.parseNodeWithMeta(sn, val, metaRaw)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		out = append(out, n)
 	}
 	for _, key := range raw.names {
 		if !consumed[key] {
-			return nil, fmt.Errorf("datatree: unknown member %q (no matching schema node)", key)
+			return nil, nil, fmt.Errorf("datatree: unknown member %q (no matching schema node)", key)
 		}
 	}
-	return out, nil
+	return out, selfAnnots, nil
 }
 
 // lookupMember returns the raw value for a schema node under its
@@ -277,7 +308,7 @@ func childRefs(children cambium.SchemaChildren) []cambium.SchemaNodeRef {
 	return out
 }
 
-func (s *schemaSet) parseNode(sn cambium.SchemaNodeRef, raw json.RawMessage) (*node, error) {
+func (s *schemaSet) parseNodeWithMeta(sn cambium.SchemaNodeRef, raw, metaRaw json.RawMessage) (*node, error) {
 	n := newNode(sn)
 	switch {
 	case sn.IsLeaf():
@@ -288,6 +319,11 @@ func (s *schemaSet) parseNode(sn cambium.SchemaNodeRef, raw json.RawMessage) (*n
 		}
 		if n.value, err = s.readJSON(sn, in); err != nil {
 			return nil, err
+		}
+		if len(metaRaw) > 0 {
+			if n.annots, err = s.parseAnnotationObjectJSON(fmt.Sprintf("leaf %q metadata", sn.Name()), metaRaw); err != nil {
+				return nil, err
+			}
 		}
 	case sn.IsLeafList():
 		n.kind = kindLeafList
@@ -306,6 +342,11 @@ func (s *schemaSet) parseNode(sn cambium.SchemaNodeRef, raw json.RawMessage) (*n
 			}
 			n.values = append(n.values, value)
 		}
+		if len(metaRaw) > 0 {
+			if n.valueAnnots, err = s.parseLeafListAnnotationsJSON(sn, metaRaw, len(n.values)); err != nil {
+				return nil, err
+			}
+		}
 		sortSystemOrdered(sn, n)
 	case sn.IsContainer():
 		n.kind = kindContainer
@@ -313,27 +354,40 @@ func (s *schemaSet) parseNode(sn cambium.SchemaNodeRef, raw json.RawMessage) (*n
 		if err != nil {
 			return nil, err
 		}
-		kids, err := s.parseChildren(childRefs(sn.DataChildren(true)), obj, sn.Module().Name())
+		kids, selfAnnots, err := s.parseChildren(childRefs(sn.DataChildren(true)), obj, sn.Module().Name(), true)
 		if err != nil {
 			return nil, err
 		}
 		n.children = kids
+		n.annots = selfAnnots
 	case sn.IsList():
 		n.kind = kindList
 		elems, err := splitArray(raw)
 		if err != nil {
 			return nil, fmt.Errorf("datatree: list %q: %w", sn.Name(), err)
 		}
-		for _, e := range elems {
+		var entryAnnots [][]annotation
+		hasEntryAnnots := false
+		for i, e := range elems {
 			obj, err := decodeJSONObject(fmt.Sprintf("list %q entry", sn.Name()), e)
 			if err != nil {
 				return nil, err
 			}
-			kids, err := s.parseChildren(childRefs(sn.DataChildren(true)), obj, sn.Module().Name())
+			kids, selfAnnots, err := s.parseChildren(childRefs(sn.DataChildren(true)), obj, sn.Module().Name(), true)
 			if err != nil {
 				return nil, err
 			}
 			n.entries = append(n.entries, keysFirst(sn, kids))
+			if len(selfAnnots) > 0 {
+				if entryAnnots == nil {
+					entryAnnots = make([][]annotation, len(elems))
+				}
+				entryAnnots[i] = selfAnnots
+				hasEntryAnnots = true
+			}
+		}
+		if hasEntryAnnots {
+			n.entryAnnots = entryAnnots
 		}
 		sortSystemOrdered(sn, n)
 	case sn.IsAnyData():
@@ -343,6 +397,11 @@ func (s *schemaSet) parseNode(sn cambium.SchemaNodeRef, raw json.RawMessage) (*n
 			return nil, fmt.Errorf("datatree: anydata %q: %w", sn.Name(), err)
 		}
 		n.any = v
+		if len(metaRaw) > 0 {
+			if n.annots, err = s.parseAnnotationObjectJSON(fmt.Sprintf("anydata %q metadata", sn.Name()), metaRaw); err != nil {
+				return nil, err
+			}
+		}
 	case sn.IsAnyXML():
 		n.kind = kindAnyXML
 		v, err := parseOpaqueJSON(raw)
@@ -350,6 +409,11 @@ func (s *schemaSet) parseNode(sn cambium.SchemaNodeRef, raw json.RawMessage) (*n
 			return nil, fmt.Errorf("datatree: anyxml %q: %w", sn.Name(), err)
 		}
 		n.any = v
+		if len(metaRaw) > 0 {
+			if n.annots, err = s.parseAnnotationObjectJSON(fmt.Sprintf("anyxml %q metadata", sn.Name()), metaRaw); err != nil {
+				return nil, err
+			}
+		}
 	default:
 		return nil, fmt.Errorf("datatree: unsupported node kind for %q in this slice", sn.Name())
 	}
@@ -396,7 +460,7 @@ func (t *Tree) Serialize(f Format) ([]byte, error) {
 	switch f {
 	case FormatJSONIETF:
 		var b bytes.Buffer
-		if err := writeObject(&b, t.schema, t.roots, ""); err != nil {
+		if err := writeObject(&b, t.schema, t.roots, "", nil); err != nil {
 			return nil, err
 		}
 		return b.Bytes(), nil
@@ -410,28 +474,51 @@ func (t *Tree) Serialize(f Format) ([]byte, error) {
 // writeObject emits an ordered JSON object. parentModule is the module of the
 // enclosing node ("" at the root, which forces every top-level member to be
 // module-qualified per RFC 7951 §4).
-func writeObject(b *bytes.Buffer, schema *schemaSet, nodes []*node, parentModule string) error {
+func writeObject(b *bytes.Buffer, schema *schemaSet, nodes []*node, parentModule string, selfAnnots []annotation) error {
 	b.WriteByte('{')
-	for i, n := range nodes {
-		if i > 0 {
+	first := true
+	if len(selfAnnots) > 0 {
+		b.WriteString(`"@":`)
+		writeAnnotationObjectJSON(b, selfAnnots)
+		first = false
+	}
+	for _, n := range nodes {
+		if !first {
 			b.WriteByte(',')
 		}
-		writeMemberName(b, n, parentModule)
+		first = false
+		name := memberName(n, parentModule)
+		b.WriteString(strconvQuote(name))
 		b.WriteByte(':')
 		if err := writeValue(b, schema, n); err != nil {
 			return err
+		}
+		switch n.kind {
+		case kindLeaf, kindAnyData, kindAnyXML:
+			if len(n.annots) > 0 {
+				b.WriteByte(',')
+				b.WriteString(strconvQuote("@" + name))
+				b.WriteByte(':')
+				writeAnnotationObjectJSON(b, n.annots)
+			}
+		case kindLeafList:
+			if hasAnyAnnotations(n.valueAnnots) {
+				b.WriteByte(',')
+				b.WriteString(strconvQuote("@" + name))
+				b.WriteByte(':')
+				writeLeafListAnnotationsJSON(b, n.valueAnnots, len(n.values))
+			}
 		}
 	}
 	b.WriteByte('}')
 	return nil
 }
 
-func writeMemberName(b *bytes.Buffer, n *node, parentModule string) {
-	name := n.name
+func memberName(n *node, parentModule string) string {
 	if n.module != parentModule {
-		name = n.module + ":" + n.name
+		return n.module + ":" + n.name
 	}
-	b.WriteString(strconvQuote(name))
+	return n.name
 }
 
 func writeValue(b *bytes.Buffer, schema *schemaSet, n *node) error {
@@ -448,14 +535,14 @@ func writeValue(b *bytes.Buffer, schema *schemaSet, n *node) error {
 		}
 		b.WriteByte(']')
 	case kindContainer, kindRPC, kindAction, kindNotification:
-		return writeObject(b, schema, n.children, n.module)
+		return writeObject(b, schema, n.children, n.module, n.annots)
 	case kindList:
 		b.WriteByte('[')
 		for i, entry := range n.entries {
 			if i > 0 {
 				b.WriteByte(',')
 			}
-			if err := writeObject(b, schema, entry, n.module); err != nil {
+			if err := writeObject(b, schema, entry, n.module, annotsAt(n.entryAnnots, i)); err != nil {
 				return err
 			}
 		}

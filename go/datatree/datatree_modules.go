@@ -69,13 +69,16 @@ type opLevelKey struct {
 }
 
 type schemaSet struct {
-	bound    []cambium.Module // modules of the tree
-	allMods  []cambium.Module
-	known    map[cambium.Module][]cambium.Module
-	top      map[cambium.Module][]cambium.SchemaNodeRef
-	types    map[cambium.SchemaNodeRef]*leafType
-	levels   map[cambium.SchemaNodeRef]*schemaLevel // the zero node has the top level
-	opLevels map[opLevelKey]*schemaLevel
+	bound             []cambium.Module // modules of the tree
+	allMods           []cambium.Module
+	known             map[cambium.Module][]cambium.Module
+	top               map[cambium.Module][]cambium.SchemaNodeRef
+	types             map[cambium.SchemaNodeRef]*leafType
+	levels            map[cambium.SchemaNodeRef]*schemaLevel // the zero node has the top level
+	opLevels          map[opLevelKey]*schemaLevel
+	annotationsBuilt  bool
+	annotationsByName map[annotationKey]*annotationDef
+	annotationsByNS   map[xmlQName]*annotationDef
 
 	unsettled bool // some value has readings, or a form to select (see valueDetails)
 }

@@ -154,7 +154,7 @@ func (v *dataView) spell(roots []*node) error {
 		about := *inJSON.stored.details()
 		about.xml = &searches[1][i].selected().xml
 		about.jsonText = inJSON.selected().jsonText
-		if !v.schema.leafType(inJSON.leaf.schema).loose {
+		if lt := inJSON.leaf.leafType(v.schema); lt == nil || !lt.loose {
 			about.written = nil // no change of the tree makes a difference
 		}
 		*inJSON.stored = leafValue{val: inJSON.stored.val, about: &about}
@@ -270,7 +270,11 @@ func (v *dataView) formAt(s *formSearch, i int) (*form, error) {
 // readForm notes what r reads in the place of the leaf n, in the tree as it is.
 func (v *dataView) readForm(n *xnode, f *form, r valueReader) error {
 	f.fit = noFit
-	value, valid, err := r.read(v.schema.leafType(n.schema), true)
+	lt := n.leafType(v.schema)
+	if lt == nil {
+		return nil
+	}
+	value, valid, err := r.read(lt, true)
 	if err != nil || !valid {
 		return ignoreMatcherError(err)
 	}
@@ -299,7 +303,7 @@ func (v *dataView) readForm(n *xnode, f *form, r valueReader) error {
 // hasOrderOf reports whether the leaf n and a value have the same place in a list that is
 // ordered by the system, which depends on the first reading.
 func (n *xnode) hasOrderOf(value leafValue) bool {
-	if !hasOrder(n.schema) {
+	if n.isAttr || !hasOrder(n.schema) {
 		return true
 	}
 	ti, _ := n.schema.LeafType()

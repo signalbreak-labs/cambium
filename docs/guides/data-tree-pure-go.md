@@ -129,9 +129,10 @@ A parsed `*Tree` exposes its data as ordered `Node` values:
   `IsRPC()`, `IsAction()`, `IsNotification()`), `Value()` / `Values()` for
   format-neutral typed values (`ValueKind`, `Decimal64`, `Equal`,
   `CanonicalString`), `LeafValue()` / `LeafListValues()` for canonical JSON_IETF
-  token strings, `AnyValue()` for opaque content, `Children()` for a container
-  or operation node's ordered children, and `Entries()` for a list's entries
-  (each with keys first).
+  token strings, `AnyValue()` for opaque content, `Annotations()` /
+  `LeafListAnnotations()` / `EntryAnnotations()` for defensive copies of RFC
+  7952 metadata annotations, `Children()` for a container or operation node's
+  ordered children, and `Entries()` for a list's entries (each with keys first).
 
 ## Values and canonical order
 
@@ -396,8 +397,11 @@ accepts the text, whether or not the tree has the node, like libyang.
 This is the experimental part. `datatree` currently handles containers, leaves,
 leaf-lists, lists, opaque `anydata`/`anyxml` values across both JSON_IETF and
 XML (including XML namespaces, attributes, mixed `anyxml` content, and
-cross-format conversion where representable), and RPC, action, and notification
-operations, in documents of one module or several, with the validation above,
+cross-format conversion where representable), RFC 7952 metadata annotations (stored
+structurally on nodes, per leaf-list element, and per list entry, including
+typed values and the XPath `@`/`attribute::` axis), and RPC, action, and
+notification operations, in documents of one module or several, with the
+validation above,
 and it preserves ordering invariants I1/I2/I3/I4/I5 over what it supports,
 including the canonical order of `ordered-by system` data and libyang's order
 for top-level nodes of several modules. It does **not** yet handle:
@@ -418,9 +422,8 @@ for top-level nodes of several modules. It does **not** yet handle:
   `derived-from-or-self`. It skips an expression that needs anything outside
   that subset (or wraps `ErrUnsupportedValidation` under `StrictValidation`)
   rather than mis-evaluating it. Specifically, it does not yet support:
-  - XPath variables (`$x`), or populated `@` metadata attributes (pending
-    RFC 7952 metadata support in Phase 4); `id()` and `lang()` always return an
-    empty node-set and `false`, respectively;
+  - XPath variables (`$x`); `id()` and `lang()` always return an empty node-set
+    and `false`, respectively;
   - the string-value and the children of an `anydata` or `anyxml` node that is not
     empty. A test for the node itself works, such as `../m:any`. A path such as
     `//m:x` needs the content only if that has a member `x` of that module, or of

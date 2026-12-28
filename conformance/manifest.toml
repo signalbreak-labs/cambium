@@ -3066,6 +3066,7 @@ module = "fixtures/metadata-annotation-rfc7952/module"
 input = "fixtures/metadata-annotation-rfc7952/input.xml"
 input-format = "xml"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/metadata-annotation-rfc7952/output.xml"
 json = "golden/metadata-annotation-rfc7952/output.json"

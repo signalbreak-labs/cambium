@@ -377,6 +377,7 @@ func writeOpaqueXML(b *bytes.Buffer, schema *schemaSet, n *node, parentNS string
 		b.WriteByte('<')
 		b.WriteString(n.name)
 		writeXMLNS(b, n, parentNS)
+		writeXMLDeclsAndAttrs(b, n.schema.Module(), nil, n.annots)
 		b.WriteString("/>")
 		return nil
 	}
@@ -385,17 +386,18 @@ func writeOpaqueXML(b *bytes.Buffer, schema *schemaSet, n *node, parentNS string
 		return fmt.Errorf("datatree: %q: cross-format opaque serialization unsupported: bare JSON array cannot be represented in XML", n.name)
 	case opaqueString, opaqueNumber, opaqueBool:
 		text := opaqueScalarText(n.any)
-		writeXMLLeaf(b, n, parentNS, text, nil)
+		writeXMLLeaf(b, n, parentNS, text, nil, n.annots)
 		return nil
 	case opaqueObject, opaqueMixed:
 		if len(n.any.children) == 0 {
 			b.WriteByte('<')
 			b.WriteString(n.name)
 			writeXMLNS(b, n, parentNS)
+			writeXMLDeclsAndAttrs(b, n.schema.Module(), nil, n.annots)
 			b.WriteString("/>")
 			return nil
 		}
-		writeXMLOpen(b, n, parentNS)
+		writeXMLOpen(b, n, parentNS, n.annots)
 		if err := writeOpaqueInnerXML(b, schema, n.name, n.any, n.namespace); err != nil {
 			return err
 		}

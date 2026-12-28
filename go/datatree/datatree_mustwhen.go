@@ -60,6 +60,11 @@ func walkMustWhen(view *dataView, n *xnode, out *[]string) error {
 			return fmt.Errorf("%s: %w", xnodePath(n), err)
 		}
 	}
+	for _, a := range n.attrs {
+		if err := view.checkInstanceIdentifier(a, out); err != nil {
+			return fmt.Errorf("%s/@%s: %w", xnodePath(n), a.name, err)
+		}
+	}
 	for _, k := range n.kids {
 		if err := walkMustWhen(view, k, out); err != nil {
 			return err

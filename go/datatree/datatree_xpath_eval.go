@@ -41,9 +41,12 @@ type xnode struct {
 	leaf      bool
 	hasSchema bool
 	isText    bool // the text node of a leaf, which is its parent
+	isAttr    bool // RFC 7952 metadata annotation attribute node
 	isOp      bool // RPC, action, or notification root in an operation tree
 	schema    cambium.SchemaNodeRef
+	annotDef  *annotationDef
 	parent    *xnode
+	attrs     []*xnode
 	kids      []*xnode
 	level     *schemaLevel        // schema of kids
 	at        int                 // place of schema in the level of the parent
@@ -63,7 +66,12 @@ const orderGap = 1 << 16
 // number zero until place finds its place.
 func (n *xnode) setOrder(next int64) int64 {
 	n.order = next
-	next += orderGap
+	attrEnd := next
+	for _, a := range n.attrs {
+		attrEnd++
+		a.order = attrEnd
+	}
+	next = max(next+orderGap, attrEnd+orderGap)
 	for _, k := range n.kids {
 		next = k.setOrder(next)
 	}
@@ -86,7 +94,7 @@ func (n *xnode) place() int64 {
 	for last != n.parent && len(last.kids) > 0 {
 		last = last.kids[len(last.kids)-1]
 	}
-	n.order = last.place() + 2 // after the text node
+	n.order = last.place() + 2 + int64(len(last.attrs)) // after the text node and attrs
 	return n.order
 }
 
@@ -117,11 +125,11 @@ func sortNodes(nodes []*xnode) {
 // ownText returns the text node of a leaf, or nil if n has no characters of
 // its own (XPath 1.0 §5.7).
 func (n *xnode) ownText() *xnode {
-	if !n.leaf || n.isText || n.value == "" {
+	if !n.leaf || n.isText || n.isAttr || n.value == "" {
 		return nil
 	}
 	if n.textNode == nil {
-		n.textNode = &xnode{leaf: true, isText: true, parent: n, order: n.order + 1}
+		n.textNode = &xnode{leaf: true, isText: true, parent: n, order: n.order + 1 + int64(len(n.attrs))}
 	}
 	return n.textNode
 }
@@ -140,14 +148,43 @@ func (n *xnode) mayBeEmpty() bool {
 // of the node that a leafref refers to, and for a union the member that the
 // value belongs to. It returns nil for any other node.
 func (n *xnode) valueType() cambium.ResolvedType {
-	if !n.leaf || !n.hasSchema {
+	if !n.leaf || (!n.hasSchema && !n.isAttr) {
 		return nil
 	}
 	if m := n.details().member; m != nil {
 		return m.Resolved()
 	}
+	if n.isAttr {
+		if n.annotDef == nil || !n.annotDef.hasType || n.annotDef.isLeafRef || n.annotDef.typ == nil {
+			return nil
+		}
+		return n.annotDef.typ.Resolved()
+	}
 	ti, _ := n.schema.LeafType()
 	return realType(ti).Resolved()
+}
+
+func (n *xnode) leafType(s *schemaSet) *leafType {
+	if n.isAttr {
+		if n.annotDef == nil || !n.annotDef.hasType || n.annotDef.isLeafRef {
+			return nil
+		}
+		return n.annotDef.typ
+	}
+	if !n.hasSchema {
+		return nil
+	}
+	return s.leafType(n.schema)
+}
+
+func (n *xnode) valueModule() cambium.Module {
+	if n.isAttr && n.annotDef != nil {
+		return n.annotDef.module
+	}
+	if n.hasSchema {
+		return n.schema.Module()
+	}
+	return cambium.Module{}
 }
 
 // entrySchema returns the children of a list or container in the order that they
@@ -276,16 +313,21 @@ func (v *dataView) buildOp(level *schemaLevel, data []*node, parent *xnode) []*x
 		switch {
 		case sn.IsRPC(), sn.IsAction(), sn.IsNotification():
 			xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: dn.opPayload, hasSchema: true, parent: parent, at: i, isOp: true}
+			xn.attrs = v.buildAttrs(dn.annots, xn)
 			xn.kids = v.build(v.schema.level(dn.opPayload), dn.children, xn)
 			out = append(out, xn)
 		case sn.IsLeaf(), sn.IsLeafList():
 			first := len(out)
 			if sn.IsLeaf() && !v.isDropped(dn.value) {
-				out = append(out, v.newLeaf(sn, &dn.value, parent, i, dn.added))
+				ln := v.newLeaf(sn, &dn.value, parent, i, dn.added)
+				ln.attrs = v.buildAttrs(dn.annots, ln)
+				out = append(out, ln)
 			}
 			for j := range dn.values {
 				if !v.isDropped(dn.values[j]) {
-					out = append(out, v.newLeaf(sn, &dn.values[j], parent, i, dn.added))
+					ln := v.newLeaf(sn, &dn.values[j], parent, i, dn.added)
+					ln.attrs = v.buildAttrs(annotsAt(dn.valueAnnots, j), ln)
+					out = append(out, ln)
 				}
 			}
 			if v.filling && dn.added {
@@ -293,16 +335,20 @@ func (v *dataView) buildOp(level *schemaLevel, data []*node, parent *xnode) []*x
 			}
 		case sn.IsContainer():
 			xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i, added: dn.added}
+			xn.attrs = v.buildAttrs(dn.annots, xn)
 			xn.kids = v.buildOp(v.schema.opLevel(sn, v.opType), dn.children, xn)
 			out = append(out, xn)
 		case sn.IsList():
-			for _, entry := range dn.entries {
+			for entryIdx, entry := range dn.entries {
 				xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i}
+				xn.attrs = v.buildAttrs(annotsAt(dn.entryAnnots, entryIdx), xn)
 				xn.kids = v.buildOp(v.schema.opLevel(sn, v.opType), entry, xn)
 				out = append(out, xn)
 			}
 		case sn.IsAnyData(), sn.IsAnyXML():
-			out = append(out, &xnode{any: dn.any, name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i})
+			xn := &xnode{any: dn.any, name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i}
+			xn.attrs = v.buildAttrs(dn.annots, xn)
+			out = append(out, xn)
 		}
 	}
 	return out
@@ -326,11 +372,15 @@ func (v *dataView) build(level *schemaLevel, data []*node, parent *xnode) []*xno
 		case sn.IsLeaf(), sn.IsLeafList():
 			first := len(out)
 			if sn.IsLeaf() && !v.isDropped(dn.value) {
-				out = append(out, v.newLeaf(sn, &dn.value, parent, i, dn.added))
+				ln := v.newLeaf(sn, &dn.value, parent, i, dn.added)
+				ln.attrs = v.buildAttrs(dn.annots, ln)
+				out = append(out, ln)
 			}
 			for j := range dn.values {
 				if !v.isDropped(dn.values[j]) {
-					out = append(out, v.newLeaf(sn, &dn.values[j], parent, i, dn.added))
+					ln := v.newLeaf(sn, &dn.values[j], parent, i, dn.added)
+					ln.attrs = v.buildAttrs(annotsAt(dn.valueAnnots, j), ln)
+					out = append(out, ln)
 				}
 			}
 			if v.filling && dn.added {
@@ -338,21 +388,25 @@ func (v *dataView) build(level *schemaLevel, data []*node, parent *xnode) []*xno
 			}
 		case sn.IsContainer():
 			xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i, added: dn.added}
+			xn.attrs = v.buildAttrs(dn.annots, xn)
 			xn.kids = v.build(v.schema.level(sn), dn.children, xn)
 			if v.filling && dn.added && len(conditions(sn)) > 0 {
 				v.addDefaultContainer(sn, dn, xn)
 			}
 			out = append(out, xn)
 		case sn.IsList():
-			for _, entry := range dn.entries {
+			for entryIdx, entry := range dn.entries {
 				xn := &xnode{name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i}
+				xn.attrs = v.buildAttrs(annotsAt(dn.entryAnnots, entryIdx), xn)
 				xn.kids = v.build(v.schema.level(sn), entry, xn)
 				out = append(out, xn)
 			}
 		case sn.IsAnyData(), sn.IsAnyXML():
 			// Opaque: visible to XPath for existence and for when/must on the node
 			// itself. An expression that needs the content fails.
-			out = append(out, &xnode{any: dn.any, name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i})
+			xn := &xnode{any: dn.any, name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i}
+			xn.attrs = v.buildAttrs(dn.annots, xn)
+			out = append(out, xn)
 		}
 	}
 	return out
@@ -400,10 +454,37 @@ func (v *dataView) newLeaf(sn cambium.SchemaNodeRef, value *leafValue, parent *x
 	return n
 }
 
+func (v *dataView) buildAttrs(annots []annotation, parent *xnode) []*xnode {
+	if len(annots) == 0 {
+		return nil
+	}
+	out := make([]*xnode, len(annots))
+	for i := range annots {
+		a := &annots[i]
+		n := &xnode{name: a.def.name, ns: a.def.namespace, leaf: true, isAttr: true, annotDef: a.def, parent: parent}
+		value := &a.value
+		if v.forms != nil {
+			value = v.again(n, value)
+		}
+		n.setValue(*value)
+		about := value.details()
+		if about.readings != nil {
+			try := func() error { return v.tryValue(n) }
+			n.open = &openValue{question: question{try: try, leaf: n}, readings: about.readings, stored: value}
+			v.open = append(v.open, n)
+		}
+		if slices.ContainsFunc(value.allReadings(), isWritten) {
+			v.spelt = append(v.spelt, spelling{leaf: n, stored: value})
+		}
+		out[i] = n
+	}
+	return out
+}
+
 func (n *xnode) setValue(v leafValue) {
 	n.leafValue, n.value = v, v.text()
 	if v.isIdentity() {
-		n.value = identityText(v.val.id, n.schema.Module())
+		n.value = identityText(v.val.id, n.valueModule())
 	}
 }
 
@@ -817,23 +898,42 @@ func (ev *evaluator) matchTest(n *xnode, axis, test string) (bool, error) {
 		return n.isText, nil
 	case test == "comment()" || strings.HasPrefix(test, "processing-instruction("):
 		return false, nil
-	case axis == "attribute" || axis == "namespace":
+	case axis == "attribute":
+		if !n.isAttr {
+			return false, ev.validateTestPrefix(test)
+		}
+		if test == "*" {
+			return true, nil
+		}
+		if prefix, local, ok := strings.Cut(test, ":"); ok && local == "*" {
+			mod, found := ev.prefixes.ResolvePrefix(prefix)
+			if !found {
+				return false, fmt.Errorf("unknown prefix %q", prefix)
+			}
+			return n.ns == mod.Namespace(), nil
+		}
+		ns, local, err := ev.resolveName(test)
+		if err != nil {
+			return false, err
+		}
+		return n.name == local && n.ns == ns, nil
+	case axis == "namespace":
 		return false, ev.validateTestPrefix(test)
 	case test == "*":
-		return !n.isText && n.parent != nil, nil
+		return !n.isText && !n.isAttr && n.parent != nil, nil
 	}
 	if prefix, local, ok := strings.Cut(test, ":"); ok && local == "*" {
 		mod, found := ev.prefixes.ResolvePrefix(prefix)
 		if !found {
 			return false, fmt.Errorf("unknown prefix %q", prefix)
 		}
-		return !n.isText && n.parent != nil && n.ns == mod.Namespace(), nil
+		return !n.isText && !n.isAttr && n.parent != nil && n.ns == mod.Namespace(), nil
 	}
 	ns, local, err := ev.resolveName(test)
 	if err != nil {
 		return false, err
 	}
-	return !n.isText && n.parent != nil && n.name == local && n.ns == ns, nil
+	return !n.isText && !n.isAttr && n.parent != nil && n.name == local && n.ns == ns, nil
 }
 
 func (ev *evaluator) eval(e xExpr, c ectx) (xval, error) {
@@ -1175,7 +1275,7 @@ func (ev *evaluator) possible(o *operand) []*operand {
 	}
 	var values []*xnode
 	for value := range o.leaf.possible {
-		n := &xnode{schema: o.leaf.schema, hasSchema: true, leaf: true}
+		n := &xnode{schema: o.leaf.schema, hasSchema: o.leaf.hasSchema, leaf: true, isAttr: o.leaf.isAttr, annotDef: o.leaf.annotDef}
 		n.setValue(value)
 		if o.isText {
 			n = &xnode{leaf: true, isText: true, parent: n}
@@ -1500,7 +1600,7 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 				return xval{}, err
 			}
 		case "following-sibling":
-			if ctxn.parent != nil && !ctxn.isText {
+			if ctxn.parent != nil && !ctxn.isText && !ctxn.isAttr {
 				for k := range ev.kids(ctxn.parent) {
 					if k.place() > ctxn.place() {
 						if err := add(k); err != nil {
@@ -1510,7 +1610,7 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 				}
 			}
 		case "preceding-sibling":
-			if ctxn.parent != nil && !ctxn.isText {
+			if ctxn.parent != nil && !ctxn.isText && !ctxn.isAttr {
 				var sibs []*xnode
 				for k := range ev.kids(ctxn.parent) {
 					if k.place() < ctxn.place() {
@@ -1525,7 +1625,23 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 			}
 		case "following":
 			start := ctxn
-			if start.isText {
+			if start.isAttr && start.parent != nil {
+				parent := start.parent
+				if texts {
+					if parent.hasContent() {
+						more = earlier(more, parent.place())
+					}
+					if err := addText(parent); err != nil {
+						return xval{}, err
+					}
+				}
+				for k := range ev.kids(parent) {
+					if err := walkForward(k); err != nil {
+						return xval{}, err
+					}
+				}
+				start = parent
+			} else if start.isText {
 				start = start.parent
 			}
 			for p := start; p != nil && p.parent != nil; p = p.parent {
@@ -1539,7 +1655,7 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 			}
 		case "preceding":
 			start := ctxn
-			if start.isText {
+			if start.isText || start.isAttr {
 				start = start.parent
 			}
 			for p := start; p != nil && p.parent != nil; p = p.parent {
@@ -1555,7 +1671,18 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 					}
 				}
 			}
-		case "attribute", "namespace":
+		case "attribute":
+			if err := ev.validateTestPrefix(step.test); err != nil {
+				return xval{}, err
+			}
+			if !ctxn.isText && !ctxn.isAttr && ctxn.parent != nil {
+				for _, a := range ctxn.attrs {
+					if err := add(a); err != nil {
+						return xval{}, err
+					}
+				}
+			}
+		case "namespace":
 			if err := ev.validateTestPrefix(step.test); err != nil {
 				return xval{}, err
 			}

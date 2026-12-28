@@ -839,6 +839,74 @@ func (d TypedefDefinition) Status() Status {
 	return statusFromStatement(d.stmt)
 }
 
+// AnnotationDefinition is an RFC 7952 metadata annotation declared at module
+// top level via ietf-yang-metadata's annotation extension.
+type AnnotationDefinition struct {
+	module *moduleData
+	stmt   *yangparse.Statement
+}
+
+// Name returns the annotation name.
+func (d AnnotationDefinition) Name() string {
+	if d.stmt == nil {
+		return ""
+	}
+	return d.stmt.Argument
+}
+
+// Module returns the module that declares the annotation.
+func (d AnnotationDefinition) Module() Module {
+	if d.module == nil {
+		return Module{}
+	}
+	return Module{mod: d.module}
+}
+
+// Type returns the annotation's resolved type info and whether it could be resolved.
+func (d AnnotationDefinition) Type() (TypeInfo, bool) {
+	if d.module == nil || d.stmt == nil {
+		return TypeInfo{}, false
+	}
+	typ := first(d.stmt, "type")
+	if typ == nil {
+		return TypeInfo{}, false
+	}
+	info, err := d.module.parseTypeSeen(typ, make(map[*yangparse.Statement]bool))
+	if err != nil {
+		return TypeInfo{}, false
+	}
+	return info, true
+}
+
+// Units returns the annotation units and whether one was present.
+func (d AnnotationDefinition) Units() (string, bool) { return optional(childArg(d.stmt, "units")) }
+
+// Description returns the description and whether one was present.
+func (d AnnotationDefinition) Description() (string, bool) {
+	return optional(childArg(d.stmt, "description"))
+}
+
+// Reference returns the reference and whether one was present.
+func (d AnnotationDefinition) Reference() (string, bool) {
+	return optional(childArg(d.stmt, "reference"))
+}
+
+// Status returns the annotation status, defaulting to StatusCurrent.
+func (d AnnotationDefinition) Status() Status {
+	if d.stmt == nil {
+		return StatusCurrent
+	}
+	return statusFromStatement(d.stmt)
+}
+
+// IfFeatures returns a copy of the if-feature expressions guarding the annotation.
+func (d AnnotationDefinition) IfFeatures() []string {
+	if d.stmt == nil {
+		return nil
+	}
+	return ifFeatureArgs(d.stmt)
+}
+
 // GroupingDefinition is a declared top-level or included YANG grouping.
 type GroupingDefinition struct {
 	module *moduleData
@@ -4267,6 +4335,48 @@ func (m Module) ExtensionDefinitions() []ExtensionDefinition {
 		out = append(out, ExtensionDefinition{module: m.mod, stmt: st})
 	}
 	return out
+}
+
+// AnnotationDefinitions returns the module's active RFC 7952 md:annotation
+// definitions in declaration/include order.
+func (m Module) AnnotationDefinitions() []AnnotationDefinition {
+	if m.mod == nil {
+		return nil
+	}
+	var out []AnnotationDefinition
+	for _, st := range m.mod.sourceTopStatements() {
+		if st == nil || !st.HasArgument || st.Argument == "" {
+			continue
+		}
+		pfx, local, ok := strings.Cut(st.Keyword, ":")
+		if !ok || local != "annotation" {
+			continue
+		}
+		extMod := m.mod.extensionModuleForPrefixFrom(pfx, st)
+		if extMod == nil || extMod.name != "ietf-yang-metadata" {
+			continue
+		}
+		def := extMod.extDefs[local]
+		if def == nil || (extMod == m.mod && !m.mod.definitionVisibleFrom(def, st)) {
+			continue
+		}
+		if !m.mod.featureIncluded(st) {
+			continue
+		}
+		out = append(out, AnnotationDefinition{module: m.mod, stmt: st})
+	}
+	return out
+}
+
+// AnnotationDefinition returns the named active RFC 7952 annotation definition
+// declared by this module, if present.
+func (m Module) AnnotationDefinition(name string) (AnnotationDefinition, bool) {
+	for _, def := range m.AnnotationDefinitions() {
+		if def.Name() == name {
+			return def, true
+		}
+	}
+	return AnnotationDefinition{}, false
 }
 
 // GroupingDefinitions returns the module's groupings in declaration order.

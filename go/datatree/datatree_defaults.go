@@ -77,6 +77,9 @@ func cloneNodes(nodes []*node) []*node {
 		n := *original
 		n.children = cloneNodes(original.children)
 		n.values = slices.Clone(original.values)
+		n.annots = cloneAnnotations(original.annots)
+		n.valueAnnots = cloneAnnotationGroups(original.valueAnnots)
+		n.entryAnnots = cloneAnnotationGroups(original.entryAnnots)
 		n.entries = make([][]*node, len(original.entries))
 		for j, entry := range original.entries {
 			n.entries[j] = cloneNodes(entry)

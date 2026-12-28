@@ -47,7 +47,8 @@ type leafType struct {
 
 	ambiguous map[cambium.Identity]bool // lookup cache, see valueReader.isAmbiguous
 
-	ordered bool // the first reading of a value has a place in an order (see hasOrder)
+	ordered     bool // the first reading of a value has a place in an order (see hasOrder)
+	unsupported bool // union member unsupported in this context (e.g. leafref inside annotation)
 }
 
 func (t *leafType) needsInstance() bool { return t.leafRef != nil || t.needsNode }
@@ -323,6 +324,9 @@ func firstReading(readings []leafValue) leafValue {
 // readAs parses r.in directly into a format-neutral typed Value for a type that
 // is not a union, though it may be a member of one.
 func (r *valueReader) readAs(t *leafType, check bool) (v leafValue, valid bool, err error) {
+	if t.unsupported {
+		return leafValue{val: invalidFromInput(r.in)}, false, nil
+	}
 	in := r.in
 	if base := t.Base(); base != cambium.BaseTypeIdentityRef && base != cambium.BaseTypeInstanceIdentifier {
 		in = r.withoutMarks().in

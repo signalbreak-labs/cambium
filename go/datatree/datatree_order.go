@@ -57,16 +57,21 @@ func sortSystemOrdered(sn cambium.SchemaNodeRef, n *node) {
 		}
 		ti = realType(ti)
 		type keyed struct {
-			key   orderKey
-			value leafValue
+			key    orderKey
+			value  leafValue
+			annots []annotation
 		}
+		withAnnots := len(n.valueAnnots) == len(n.values)
 		items := make([]keyed, len(n.values))
 		for i, v := range n.values {
-			items[i] = keyed{key: v.orderKey(ti), value: v}
+			items[i] = keyed{key: v.orderKey(ti), value: v, annots: annotsAt(n.valueAnnots, i)}
 		}
 		slices.SortStableFunc(items, func(a, b keyed) int { return compareOrderKeys(a.key, b.key) })
 		for i := range items {
 			n.values[i] = items[i].value
+			if withAnnots {
+				n.valueAnnots[i] = items[i].annots
+			}
 		}
 	case kindList:
 		if len(n.entries) < 2 {
@@ -74,12 +79,14 @@ func sortSystemOrdered(sn cambium.SchemaNodeRef, n *node) {
 		}
 		keys := childRefs(sn.ListKeys())
 		type keyed struct {
-			keys  []orderKey
-			entry []*node
+			keys   []orderKey
+			entry  []*node
+			annots []annotation
 		}
+		withAnnots := len(n.entryAnnots) == len(n.entries)
 		items := make([]keyed, len(n.entries))
 		for i, entry := range n.entries {
-			items[i] = keyed{keys: entryOrderKeys(keys, entry), entry: entry}
+			items[i] = keyed{keys: entryOrderKeys(keys, entry), entry: entry, annots: annotsAt(n.entryAnnots, i)}
 		}
 		slices.SortStableFunc(items, func(a, b keyed) int {
 			for k := range a.keys {
@@ -91,6 +98,9 @@ func sortSystemOrdered(sn cambium.SchemaNodeRef, n *node) {
 		})
 		for i := range items {
 			n.entries[i] = items[i].entry
+			if withAnnots {
+				n.entryAnnots[i] = items[i].annots
+			}
 		}
 	}
 }

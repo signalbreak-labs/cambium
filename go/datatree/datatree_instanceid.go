@@ -19,18 +19,22 @@ import (
 // instance-identifier at all is reported by validateValue.
 func (v *dataView) checkInstanceIdentifier(n *xnode, out *[]string) error {
 	path := n.details().path
-	if !n.hasSchema || !n.leaf || path == nil {
+	if !n.leaf || (!n.hasSchema && !n.isAttr) || path == nil {
 		return nil
 	}
-	if t := v.schema.leafType(n.schema); t.members != nil || !t.needsNode {
+	if t := n.leafType(v.schema); t == nil || t.members != nil || !t.needsNode {
 		return nil
+	}
+	nodePath := xnodePath(n)
+	if n.isAttr {
+		nodePath = xnodePath(n.parent) + "/@" + n.name
 	}
 	if path.open && path.nodes == nil && v.strict {
-		return fmt.Errorf("%w: %s: instance-identifier %q references an unknown module", ErrUnsupportedValidation, xnodePath(n), n.value)
+		return fmt.Errorf("%w: %s: instance-identifier %q references an unknown module", ErrUnsupportedValidation, nodePath, n.value)
 	}
 	found, _, err := v.locate(v.root, path.nodes)
 	if err == nil && found == missing {
-		*out = append(*out, fmt.Sprintf("%s: instance-identifier %q references a non-existent instance", xnodePath(n), n.value))
+		*out = append(*out, fmt.Sprintf("%s: instance-identifier %q references a non-existent instance", nodePath, n.value))
 	}
 	return err
 }
