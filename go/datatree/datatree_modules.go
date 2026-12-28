@@ -64,11 +64,12 @@ func topLevelModules(mods []cambium.Module) ([]cambium.Module, error) {
 // schemaSet has what the values of a tree need from the schema: their types, and
 // the modules and nodes that names in them can mean. Its maps are lookup caches.
 type schemaSet struct {
-	bound  []cambium.Module // modules of the tree
-	known  map[cambium.Module][]cambium.Module
-	top    map[cambium.Module][]cambium.SchemaNodeRef
-	types  map[cambium.SchemaNodeRef]*leafType
-	levels map[cambium.SchemaNodeRef]*schemaLevel // the zero node has the top level
+	bound   []cambium.Module // modules of the tree
+	allMods []cambium.Module
+	known   map[cambium.Module][]cambium.Module
+	top     map[cambium.Module][]cambium.SchemaNodeRef
+	types   map[cambium.SchemaNodeRef]*leafType
+	levels  map[cambium.SchemaNodeRef]*schemaLevel // the zero node has the top level
 
 	unsettled bool // some value has readings, or a form to select (see valueDetails)
 }
@@ -132,6 +133,31 @@ func (s *schemaSet) topLevel(m cambium.Module) []cambium.SchemaNodeRef {
 		s.top[m] = nodes
 	}
 	return nodes
+}
+
+func (s *schemaSet) allModules() []cambium.Module {
+	if s.allMods == nil {
+		s.allMods = moduleClosure(slices.Clone(s.bound))
+	}
+	return s.allMods
+}
+
+func (s *schemaSet) moduleByName(name string) (cambium.Module, bool) {
+	for _, m := range s.allModules() {
+		if m.Name() == name {
+			return m, true
+		}
+	}
+	return cambium.Module{}, false
+}
+
+func (s *schemaSet) moduleByNamespace(ns string) (cambium.Module, bool) {
+	for _, m := range s.allModules() {
+		if m.Namespace() == ns {
+			return m, true
+		}
+	}
+	return cambium.Module{}, false
 }
 
 // moduleClosure returns the given modules and every module they import,

@@ -2546,6 +2546,7 @@ module = "fixtures/anydata-untyped-container/module"
 input = "fixtures/anydata-untyped-container/input.xml"
 input-format = "xml"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/anydata-untyped-container/output.xml"
 json = "golden/anydata-untyped-container/output.json"
@@ -2559,6 +2560,7 @@ module = "fixtures/anyxml-opaque-passthrough/module"
 input = "fixtures/anyxml-opaque-passthrough/input.xml"
 input-format = "xml"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/anyxml-opaque-passthrough/output.xml"
 json = "golden/anyxml-opaque-passthrough/output.json"
@@ -2570,6 +2572,7 @@ module = "fixtures/anyxml-attributes-namespaced/module"
 input = "fixtures/anyxml-attributes-namespaced/input.xml"
 input-format = "xml"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/anyxml-attributes-namespaced/output.xml"
 

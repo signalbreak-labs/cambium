@@ -4,9 +4,7 @@
 package datatree
 
 import (
-	"bytes"
 	"cmp"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -31,7 +29,7 @@ import (
 // parent/ancestor axes.
 type xnode struct {
 	leafValue              // of a leaf or leaf-list instance
-	anyRaw    []byte       // opaque content of an anydata/anyxml node
+	any       *opaqueValue // opaque content of an anydata/anyxml node
 	open      *openValue   // nil once the value has been decided (see dataView.settle)
 	inUse     *openDefault // for a default, nil once it has been decided whether it is in use
 	absent    bool         // a default that is not in use
@@ -300,7 +298,7 @@ func (v *dataView) build(level *schemaLevel, data []*node, parent *xnode) []*xno
 		case sn.IsAnyData(), sn.IsAnyXML():
 			// Opaque: visible to XPath for existence and for when/must on the node
 			// itself. An expression that needs the content fails.
-			out = append(out, &xnode{anyRaw: dn.anyRaw, name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i})
+			out = append(out, &xnode{any: dn.any, name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i})
 		}
 	}
 	return out
@@ -369,7 +367,7 @@ var errUnknown = errors.New("unsupported: a result that depends on content or na
 
 // hasContent reports whether n is an anydata or anyxml node that is not empty.
 func (n *xnode) hasContent() bool {
-	return !n.leaf && len(n.anyRaw) > 0 && string(n.anyRaw) != "{}"
+	return !n.leaf && n.any != nil && !n.any.isEmpty()
 }
 
 // --- values ------------------------------------------------------------------
@@ -664,10 +662,7 @@ func (ev *evaluator) mayHold(n *xnode, test string) bool {
 			return true
 		}
 		if n.members == nil {
-			var err error
-			if n.members, err = contentMembers(n); err != nil {
-				return true
-			}
+			n.members = ev.opaqueMembers(n)
 		}
 		for _, modules := range n.members {
 			if slices.Contains(modules, mod.Name()) || slices.Contains(modules, "") {
@@ -677,10 +672,7 @@ func (ev *evaluator) mayHold(n *xnode, test string) bool {
 		return false
 	}
 	if n.members == nil {
-		var err error
-		if n.members, err = contentMembers(n); err != nil {
-			return true
-		}
+		n.members = ev.opaqueMembers(n)
 	}
 	modules, found := n.members[name]
 	if !found {
@@ -694,51 +686,6 @@ func (ev *evaluator) mayHold(n *xnode, test string) bool {
 		}
 	}
 	return slices.Contains(modules, mod.Name()) || slices.Contains(modules, "")
-}
-
-// contentMembers returns the names of all members in the content of an anydata or
-// anyxml node, at any depth, each with the modules that it belongs to. The name of
-// a module is empty if it is not known.
-func contentMembers(n *xnode) (map[string][]string, error) {
-	parent := ""
-	if n.schema.IsAnyData() {
-		parent = n.schema.Module().Name()
-	}
-	dec := json.NewDecoder(bytes.NewReader(n.anyRaw))
-	dec.UseNumber() // a number can be too large for a float64
-	members := make(map[string][]string)
-	return members, addMembers(members, dec, parent)
-}
-
-// addMembers adds the names of the members in the next JSON value. A member without
-// a module name belongs to the module of the object it is in, parent (RFC 7951
-// section 4).
-func addMembers(members map[string][]string, dec *json.Decoder, parent string) error {
-	open, err := dec.Token()
-	if err != nil || open != json.Delim('{') && open != json.Delim('[') {
-		return err
-	}
-	for dec.More() {
-		module := parent
-		if open == json.Delim('{') {
-			key, err := dec.Token()
-			if err != nil {
-				return err
-			}
-			name, _ := key.(string)
-			if mod, local, qualified := strings.Cut(name, ":"); qualified {
-				module, name = mod, local
-			}
-			if !slices.Contains(members[name], module) {
-				members[name] = append(members[name], module)
-			}
-		}
-		if err := addMembers(members, dec, module); err != nil {
-			return err
-		}
-	}
-	_, err = dec.Token() // the closing delimiter
-	return err
 }
 
 // unknownUntil returns the error for a result that depends on the answer to q.
