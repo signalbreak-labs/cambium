@@ -13,8 +13,9 @@ import (
 	"github.com/signalbreak-labs/cambium/go/yangpattern"
 )
 
-// Core XPath 1.0 function library. Functions outside this set, such as deref(),
-// enum-value() and translate(), return an error so the caller skips the check.
+// Core XPath 1.0 and YANG 1.1 function library. Unknown functions return an
+// error so Validate skips the check by default or returns
+// ErrUnsupportedValidation under StrictValidation.
 func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 	args := make([]xval, len(x.args))
 	for i, a := range x.args {
@@ -26,7 +27,7 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 	}
 	if len(args) == 0 {
 		switch x.name {
-		case "string", "number", "string-length", "local-name":
+		case "string", "number", "string-length", "local-name", "name", "namespace-uri", "normalize-space":
 			args = []xval{{kind: kNodeset, ns: []*xnode{c.node}}}
 		}
 	}
@@ -164,6 +165,84 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 			return strVal(""), err
 		}
 		return strVal(n.name), nil
+	case "name":
+		if err := arity(1); err != nil {
+			return xval{}, err
+		}
+		if args[0].kind != kNodeset {
+			return xval{}, fmt.Errorf("name() requires a node-set")
+		}
+		n, err := args[0].first()
+		if n == nil || err != nil || n.isText || n.parent == nil || !n.hasSchema {
+			return strVal(""), err
+		}
+		return strVal(ev.prefixOf(n.schema.Module()) + ":" + n.name), nil
+	case "namespace-uri":
+		if err := arity(1); err != nil {
+			return xval{}, err
+		}
+		if args[0].kind != kNodeset {
+			return xval{}, fmt.Errorf("namespace-uri() requires a node-set")
+		}
+		n, err := args[0].first()
+		if n == nil || err != nil || n.isText || n.parent == nil {
+			return strVal(""), err
+		}
+		return strVal(n.ns), nil
+	case "normalize-space":
+		if err := arity(1); err != nil {
+			return xval{}, err
+		}
+		return xpathNormalizeSpace(args[0]), nil
+	case "translate":
+		if err := arity(3); err != nil {
+			return xval{}, err
+		}
+		return xpathTranslate(args[0], args[1].toStr(), args[2].toStr()), nil
+	case "substring-before", "substring-after":
+		if err := arity(2); err != nil {
+			return xval{}, err
+		}
+		return xpathSubstringCut(args[0], args[1].toStr(), x.name == "substring-after"), nil
+	case "lang":
+		if err := arity(1); err != nil {
+			return xval{}, err
+		}
+		return boolVal(false), nil
+	case "id":
+		if err := arity(1); err != nil {
+			return xval{}, err
+		}
+		return xval{kind: kNodeset}, nil
+	case "enum-value":
+		if err := arity(1); err != nil {
+			return xval{}, err
+		}
+		if args[0].kind != kNodeset {
+			return xval{}, fmt.Errorf("enum-value() requires a node-set")
+		}
+		n, err := args[0].first()
+		if n == nil || err != nil {
+			return numVal(math.NaN()), err
+		}
+		if n.inUse != nil {
+			return xval{}, ev.unknownUntil(&n.inUse.question)
+		}
+		if n.open != nil {
+			return xval{}, ev.unknownUntil(&n.open.question)
+		}
+		if n.isText || !n.leaf || n.val.kind != ValueEnum {
+			return numVal(math.NaN()), nil
+		}
+		return numVal(float64(n.val.i64)), nil
+	case "deref":
+		if err := arity(1); err != nil {
+			return xval{}, err
+		}
+		if args[0].kind != kNodeset {
+			return xval{}, fmt.Errorf("deref() requires a node-set")
+		}
+		return ev.evalDeref(args[0])
 	case "re-match":
 		if err := arity(2); err != nil {
 			return xval{}, err
@@ -214,12 +293,235 @@ func (ev *evaluator) evalCall(x *xCall, c ectx) (xval, error) {
 // converted to its string-value.
 func takesScalar(function string, i int) bool {
 	switch function {
-	case "string", "number", "contains", "starts-with", "string-length", "concat", "substring", "floor", "ceiling", "round", "re-match":
+	case "string", "number", "contains", "starts-with", "string-length", "concat", "substring",
+		"substring-before", "substring-after", "normalize-space", "translate", "lang",
+		"floor", "ceiling", "round", "re-match":
 		return true
 	case "bit-is-set":
 		return i == 1
 	}
 	return false
+}
+
+const maxDerefDepth = 32
+
+func (ev *evaluator) evalDeref(arg xval) (xval, error) {
+	if ev.derefDepth >= maxDerefDepth {
+		return xval{}, fmt.Errorf("deref() nesting exceeded %d", maxDerefDepth)
+	}
+	n, err := arg.first()
+	if err != nil || n == nil || n.isText || !n.leaf || !n.hasSchema {
+		return xval{kind: kNodeset}, err
+	}
+	if n.inUse != nil {
+		return xval{}, ev.unknownUntil(&n.inUse.question)
+	}
+	if n.open != nil {
+		return xval{}, ev.unknownUntil(&n.open.question)
+	}
+	if n.isZero() {
+		return xval{kind: kNodeset}, nil
+	}
+	if p := n.details().path; p != nil {
+		if p.nodes == nil {
+			if p.open {
+				return xval{}, errUnknown
+			}
+			return xval{kind: kNodeset}, nil
+		}
+		found, at, err := ev.locate(ev.root, p.nodes)
+		switch {
+		case err != nil:
+			return xval{}, err
+		case found == undecided:
+			return xval{}, errUnknown
+		case found == missing || at == nil || ev.hiddenInTree(at):
+			return xval{kind: kNodeset}, nil
+		default:
+			return xval{kind: kNodeset, ns: []*xnode{at}}, nil
+		}
+	}
+	ref := ev.derefLeafRefFor(n)
+	if ref == nil {
+		return xval{kind: kNodeset}, nil
+	}
+	return ev.derefTargets(n, ref)
+}
+
+func (ev *evaluator) derefLeafRefFor(n *xnode) *leafRef {
+	if m := n.details().member; m != nil {
+		return m.deref
+	}
+	return ev.schema.leafType(n.schema).deref
+}
+
+func (ev *evaluator) derefTargets(n *xnode, ref *leafRef) (xval, error) {
+	if ref.err != nil {
+		return xval{}, ref.err
+	}
+	var candidates []*xnode
+	var more int64
+	if ref.xpathAST != nil {
+		sub := &evaluator{
+			dataView:   ev.dataView,
+			prefixes:   ref.prefixes,
+			unprefixed: ref.unprefixed,
+			configOnly: ev.configOnly,
+			current:    n,
+			derefDepth: ev.derefDepth + 1,
+		}
+		res, err := sub.eval(ref.xpathAST, ectx{node: n, pos: 1, size: 1})
+		if err != nil {
+			return xval{}, err
+		}
+		if res.kind != kNodeset {
+			return xval{}, fmt.Errorf("leafref path %q did not evaluate to a node-set", ref.text)
+		}
+		candidates, more = res.ns, res.more
+	} else {
+		targets, err := ev.selected(n, &ref.path)
+		if err != nil {
+			return xval{}, err
+		}
+		allowed := make([]*nodeSet, len(ref.keys))
+		for i := range ref.keys {
+			if allowed[i], err = ev.selected(n, &ref.keys[i].value); err != nil {
+				return xval{}, err
+			}
+		}
+		for _, cand := range targets.nodes {
+			ok := exists
+			for i := 0; i < len(allowed) && ok != missing; i++ {
+				key := ref.places[i].of(cand)
+				if key == nil {
+					ok = missing
+					break
+				}
+				sel, err := ev.hasSameText(allowed[i], key)
+				if err != nil {
+					return xval{}, err
+				}
+				ok = min(ok, sel)
+			}
+			if ok == undecided {
+				return xval{}, errUnknown
+			}
+			if ok > undecided {
+				candidates = append(candidates, cand)
+			}
+		}
+	}
+	var matched []*xnode
+	for _, cand := range candidates {
+		if ev.hiddenInTree(cand) {
+			continue
+		}
+		is, err := ev.matches(cand, n.leafValue, ev.sameText)
+		if err != nil {
+			return xval{}, err
+		}
+		if is == undecided {
+			return xval{}, errUnknown
+		}
+		if is > undecided {
+			matched = append(matched, cand)
+		}
+	}
+	sortNodes(matched)
+	return xval{kind: kNodeset, ns: slices.Compact(matched), more: more}, nil
+}
+
+func isXPathSpace(r rune) bool {
+	return r == ' ' || r == '\t' || r == '\r' || r == '\n'
+}
+
+func xpathNamedLeaf(parts []textPart) *xnode {
+	for _, p := range parts {
+		if p.named() {
+			return p.leaf
+		}
+	}
+	return nil
+}
+
+func xpathNormalizeSpace(v xval) xval {
+	s := v.toStr()
+	norm := strings.Join(strings.FieldsFunc(s, isXPathSpace), " ")
+	if norm == s && v.parts != nil {
+		return v
+	}
+	if leaf := xpathNamedLeaf(v.parts); leaf != nil {
+		return xval{kind: kStr, s: norm, parts: []textPart{{s: norm, leaf: leaf}}}
+	}
+	return strVal(norm)
+}
+
+func xpathTranslate(v xval, from, to string) xval {
+	src := v.toStr()
+	toRunes := []rune(to)
+	table := make(map[rune]rune)
+	omit := make(map[rune]bool)
+	for i, r := range []rune(from) {
+		if _, seen := table[r]; seen || omit[r] {
+			continue
+		}
+		if i < len(toRunes) {
+			table[r] = toRunes[i]
+		} else {
+			omit[r] = true
+		}
+	}
+	var b strings.Builder
+	for _, r := range src {
+		if omit[r] {
+			continue
+		}
+		if rep, ok := table[r]; ok {
+			b.WriteRune(rep)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	out := b.String()
+	if out == src && v.parts != nil {
+		return v
+	}
+	if leaf := xpathNamedLeaf(v.parts); leaf != nil {
+		return xval{kind: kStr, s: out, parts: []textPart{{s: out, leaf: leaf}}}
+	}
+	return strVal(out)
+}
+
+func xpathSubstringCut(v xval, sep string, after bool) xval {
+	if sep == "" {
+		if after {
+			return v
+		}
+		return strVal("")
+	}
+	s := v.toStr()
+	idx := strings.Index(s, sep)
+	if idx < 0 {
+		return strVal("")
+	}
+	from, to := 0, idx
+	if after {
+		from, to = idx+len(sep), len(s)
+	}
+	if !slices.ContainsFunc(v.parts, textPart.named) {
+		return strVal(s[from:to])
+	}
+	var parts []textPart
+	pos := 0
+	for _, p := range v.parts {
+		end := pos + len(p.s)
+		lo, hi := max(pos, from), min(end, to)
+		if lo < hi {
+			parts = append(parts, textPart{s: p.s[lo-pos : hi-pos], leaf: p.leaf})
+		}
+		pos = end
+	}
+	return joinText(parts)
 }
 
 func (ev *evaluator) evalDerivedFrom(value, name xval, orSelf bool) (xval, error) {

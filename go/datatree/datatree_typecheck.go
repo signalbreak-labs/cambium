@@ -32,12 +32,17 @@ var intImplicitBounds = map[cambium.IntKind][2]string{
 // validateValue checks one leaf value against its type and appends any violations.
 // Reading the value has found the identity, instance-identifier, union member, or
 // neutral typed Value (see valueReader).
-func validateValue(t *leafType, v leafValue, path string, out *[]string) error {
+func validateValue(t *leafType, v leafValue, path string, strict bool, out *[]string) error {
 	switch about := v.details(); {
-	case v.isIdentity() || about.path != nil || about.member != nil:
+	case about.member != nil:
+		if strict {
+			return checkUnenforcedPatterns(about.member.TypeInfo, path)
+		}
+		return nil
+	case v.isIdentity() || about.path != nil:
 		return nil
 	case v.val.IsValid():
-		return validateValueConstraints(t.TypeInfo, v.val, path, out)
+		return validateValueConstraints(t.TypeInfo, v.val, path, strict, out)
 	case t.members != nil:
 		*out = append(*out, fmt.Sprintf("%s: %s matches no union member type", path, invalidDisplay(v.val)))
 		return nil
@@ -79,11 +84,21 @@ func invalidDisplay(val Value) string {
 	return val.invalid.jsonRaw
 }
 
+func checkUnenforcedPatterns(ti cambium.TypeInfo, path string) error {
+	if r, ok := ti.Resolved().(cambium.ResolvedString); ok && len(r.Unenforced) > 0 {
+		return fmt.Errorf("%w: %s: string type has %d unenforced pattern(s)", ErrUnsupportedValidation, path, len(r.Unenforced))
+	}
+	return nil
+}
+
 // validateValueConstraints enforces type restrictions (length, pattern, range)
 // on a parsed valid neutral Value. Shared by union member matching and Validate.
-func validateValueConstraints(ti cambium.TypeInfo, val Value, path string, out *[]string) error {
+func validateValueConstraints(ti cambium.TypeInfo, val Value, path string, strict bool, out *[]string) error {
 	switch r := ti.Resolved().(type) {
 	case cambium.ResolvedString:
+		if strict && len(r.Unenforced) > 0 {
+			return fmt.Errorf("%w: %s: string type has %d unenforced pattern(s)", ErrUnsupportedValidation, path, len(r.Unenforced))
+		}
 		checkLengthRanges(int64(utf8.RuneCountInString(val.str)), r.Length, path, out)
 		return checkPatterns(val.str, r.Patterns, path, out)
 	case cambium.ResolvedInt:

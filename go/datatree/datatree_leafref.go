@@ -20,15 +20,18 @@ import (
 // list-key predicates. The value of a union needs the result to find its member (see
 // Tree.settle), so there Parse, ApplyDefaults, and Validate evaluate such a path too.
 
-// leafRef is a leafref that needs an instance. All instances of its effective schema
+// leafRef is a compiled leafref path. All instances of its effective schema
 // node share it. The data context and current() still belong to the individual
 // referring instance.
 type leafRef struct {
-	text   string // of the path
-	path   leafRefPath
-	keys   []leafRefKey // the predicates in the path
-	places []leafPlace  // of the keys, and of the leaf that the path leads to
-	err    error        // why the path cannot be evaluated
+	text       string // of the path
+	path       leafRefPath
+	keys       []leafRefKey // the predicates in the path
+	places     []leafPlace  // of the keys, and of the leaf that the path leads to
+	xpathAST   xExpr        // set for deref(...) leafref paths
+	prefixes   cambium.PrefixScope
+	unprefixed cambium.Module
+	err        error // why the path cannot be evaluated
 }
 
 // leafRefPath leads from a leaf to other ones. It does not have the predicates.
@@ -47,18 +50,52 @@ type leafRefKey struct {
 
 var errLeafRefPath = errors.New("unsupported leafref path")
 
-// newLeafRef returns the leafref of a leaf in module m, or nil if it needs no
-// instance.
+func startsWithDeref(expr xExpr) bool {
+	loc, ok := expr.(*xLocation)
+	if !ok || loc.start == nil {
+		return false
+	}
+	start := loc.start
+	if f, ok := start.(*xFilter); ok {
+		start = f.expr
+	}
+	call, ok := start.(*xCall)
+	return ok && call.name == "deref"
+}
+
+// compileAnyLeafRef compiles the leafref path of a leaf in module m, whether or
+// not require-instance is true (deref() needs the path in both cases).
 //
 // RFC 7950 section 6.4.1: prefixes resolve through the imports of the module or submodule
 // that wrote the path, while an unprefixed name belongs to the module of the current node
 // (where a grouping is used or a typedef referenced).
-func newLeafRef(lr cambium.ResolvedLeafRef, m cambium.Module) *leafRef {
+func compileAnyLeafRef(lr cambium.ResolvedLeafRef, m cambium.Module) *leafRef {
 	text, ok := lr.Path()
-	if !ok || !lr.RequireInstance() {
+	if !ok {
 		return nil
 	}
 	ref := &leafRef{text: text}
+	if strings.Contains(text, "deref(") {
+		if target, ok := lr.Target(); ok {
+			if ti, _ := target.LeafType(); ti.Base() == cambium.BaseTypeLeafRef {
+				if _, err := cambium.ResolveLeafrefChain(target); err != nil {
+					ref.err = err
+					return ref
+				}
+			}
+		}
+		ast, err := parseXPath(text)
+		if err != nil {
+			ref.err = err
+			return ref
+		}
+		if startsWithDeref(ast) {
+			ref.xpathAST = ast
+			ref.prefixes = lr.PrefixScope()
+			ref.unprefixed = m
+			return ref
+		}
+	}
 	if ref.hasPredicates() {
 		ref.path, ref.keys, ref.err = compileLeafRef(lr, text, m)
 	} else if ref.path = splitLeafRef(lr, text, m); ref.path.steps == nil {
@@ -216,6 +253,36 @@ func compileLeafRefSteps(lr cambium.ResolvedLeafRef, steps []*xStep, m cambium.M
 func (v *dataView) refersTo(n *xnode, ref *leafRef, value leafValue, target int) (existence, error) {
 	if ref.err != nil {
 		return missing, ref.err
+	}
+	if ref.xpathAST != nil {
+		ev := &evaluator{
+			dataView:   v,
+			prefixes:   ref.prefixes,
+			unprefixed: ref.unprefixed,
+			configOnly: false,
+			current:    n,
+		}
+		start := len(ev.waits)
+		res, err := ev.eval(ref.xpathAST, ectx{node: n, pos: 1, size: 1})
+		switch {
+		case errors.Is(err, errUnknown):
+			if len(ev.waits) > start {
+				return undecided, nil
+			}
+			return unknown, nil
+		case err != nil:
+			return missing, err
+		case res.kind != kNodeset:
+			return missing, fmt.Errorf("leafref path %q did not evaluate to a node-set", ref.text)
+		}
+		return v.anyOf(res.ns, func(cand *xnode) (existence, error) {
+			return v.matches(cand, value, func(a, b leafValue) (existence, error) {
+				if target != 0 && a.memberPlace() != target {
+					return missing, nil
+				}
+				return v.sameText(a, b)
+			})
+		})
 	}
 	targets, err := v.selected(n, &ref.path)
 	if err != nil {

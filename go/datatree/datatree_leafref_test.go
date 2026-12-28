@@ -51,21 +51,18 @@ func TestLeafRefRelativeInstance(t *testing.T) {
 	}
 }
 
-// TestLeafRefPredicateSkipped guards the safety rule: a path with a predicate is
-// unsupported, so the instance check is SKIPPED — never reported as a violation,
-// even when the value would not match.
-func TestLeafRefPredicateSkipped(t *testing.T) {
+// TestLeafRefPredicateEnforcedByDefault verifies that Validate enforces
+// predicated leafref paths without requiring ValidationOptions.LeafRefPredicates.
+func TestLeafRefPredicateEnforcedByDefault(t *testing.T) {
 	mod := loadModSrc(t, `module lr3 {
         namespace "urn:lr3"; prefix lr3;
         list user { key name; leaf name { type string; } }
         leaf sel { type string; }
         leaf admin { type leafref { path "/lr3:user[lr3:name=current()/../lr3:sel]/lr3:name"; } }
     }`, "lr3")
-	// admin=zzz does not exist, but the predicate path is unsupported -> skipped.
-	if err := validateOne(t, mod, `{"lr3:user":[{"name":"a"}],"lr3:sel":"a","lr3:admin":"zzz"}`); err != nil {
-		if strings.Contains(err.Error(), "leafref") {
-			t.Fatalf("unsupported leafref path must be skipped, not reported: %v", err)
-		}
+	err := validateOne(t, mod, `{"lr3:user":[{"name":"a"}],"lr3:sel":"a","lr3:admin":"zzz"}`)
+	if err == nil || !strings.Contains(err.Error(), "no matching instance") {
+		t.Fatalf("expected missing-target violation for predicated leafref, got %v", err)
 	}
 }
 
@@ -135,19 +132,24 @@ func TestValidateLeafRefPredicates(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			in := `{"refs:account":[{"name":"a","alias":"A"},{"name":"b","alias":"B"}],` + tc.data + `}`
 			tree := parseModules(t, mods, datatree.FormatJSONIETF, in)
-			if err := tree.ValidateWithOptions(datatree.ValidationOptions{}); err != nil {
-				t.Fatalf("default options: %v", err)
-			}
-			err := tree.ValidateWithOptions(datatree.ValidationOptions{LeafRefPredicates: true})
+			err := tree.Validate()
 			if !tc.missing {
 				if err != nil {
+					t.Fatal(err)
+				}
+				if err := tree.ValidateWithOptions(datatree.ValidationOptions{LeafRefPredicates: true}); err != nil {
 					t.Fatal(err)
 				}
 				return
 			}
 			v, ok := errors.AsType[*datatree.ValidationError](err)
 			if !ok || len(v.Violations) != 1 || !strings.Contains(v.Violations[0], "/ref: leafref value") || !strings.Contains(v.Violations[0], "no matching instance") {
-				t.Fatalf("expected one missing target violation for /ref, got %v", err)
+				t.Fatalf("expected one missing target violation for /ref from Validate(), got %v", err)
+			}
+			err = tree.ValidateWithOptions(datatree.ValidationOptions{})
+			v, ok = errors.AsType[*datatree.ValidationError](err)
+			if !ok || len(v.Violations) != 1 || !strings.Contains(v.Violations[0], "/ref: leafref value") || !strings.Contains(v.Violations[0], "no matching instance") {
+				t.Fatalf("expected one missing target violation for /ref from zero ValidationOptions, got %v", err)
 			}
 		})
 	}
@@ -229,15 +231,12 @@ func TestValidateLeafRefPredicatesUnsupported(t *testing.T) {
         }
         leaf login { type leafref { path "/account/name"; } }
         leaf pick { type string; }
-        leaf ref { type leafref { path "deref(../login)/../alias[slot=current()/../pick]/label"; } }
+        leaf ref { type leafref { path "deref(../login)/../alias[unknown-fn()]/label"; } }
     }`
 	mods := loadModules(t, []string{src}, "refs")
-	tree := parseModules(t, mods, datatree.FormatJSONIETF, `{"refs:ref":"a"}`)
-	if err := tree.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	err := tree.ValidateWithOptions(datatree.ValidationOptions{LeafRefPredicates: true})
-	if _, ordinary := errors.AsType[*datatree.ValidationError](err); ordinary || err == nil || !strings.Contains(err.Error(), "cannot evaluate leafref path") || !strings.Contains(err.Error(), "unsupported path start deref(") {
+	tree := parseModules(t, mods, datatree.FormatJSONIETF, `{"refs:account":[{"name":"u","alias":[{"slot":"s","label":"L"}]}],"refs:login":"u","refs:ref":"a"}`)
+	err := tree.Validate()
+	if _, ordinary := errors.AsType[*datatree.ValidationError](err); ordinary || err == nil || !strings.Contains(err.Error(), "cannot evaluate leafref path") || !strings.Contains(err.Error(), `unsupported function "unknown-fn"`) {
 		t.Fatalf("unsupported predicated path should return an evaluation error, got %v", err)
 	}
 
@@ -247,13 +246,10 @@ func TestValidateLeafRefPredicatesUnsupported(t *testing.T) {
         leaf required { type string; mandatory true; }
         leaf pick { type string; must ". = 'allowed'"; }`, 1)
 	mods = loadModules(t, []string{withChecks}, "refs")
-	tree = parseModules(t, mods, datatree.FormatJSONIETF, `{"refs:pick":"denied","refs:ref":"a"}`)
-	if v, ok := errors.AsType[*datatree.ValidationError](tree.Validate()); !ok || len(v.Violations) != 2 {
-		t.Fatalf("expected both mandatory and must violations in the control, got %v", v)
-	}
+	tree = parseModules(t, mods, datatree.FormatJSONIETF, `{"refs:account":[{"name":"u","alias":[{"slot":"s","label":"L"}]}],"refs:login":"u","refs:pick":"denied","refs:ref":"a"}`)
 	err = tree.ValidateWithOptions(datatree.ValidationOptions{LeafRefPredicates: true})
 	v, ok := errors.AsType[*datatree.ValidationError](err)
-	if !ok || len(v.Violations) != 1 || !strings.Contains(v.Violations[0], "required") || !strings.Contains(err.Error(), "unsupported path start deref(") {
+	if !ok || len(v.Violations) != 1 || !strings.Contains(v.Violations[0], "required") || !strings.Contains(err.Error(), `unsupported function "unknown-fn"`) {
 		t.Fatalf("expected the mandatory violation joined to the path error, got %v", err)
 	}
 }

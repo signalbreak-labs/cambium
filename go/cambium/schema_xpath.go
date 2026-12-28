@@ -133,6 +133,17 @@ func xpathFunctionsHaveKnownArity(expr string) bool {
 		if j >= len(expr) || expr[j] != '(' {
 			continue
 		}
+		if axis, after, hasAxis := strings.Cut(name, "::"); hasAxis {
+			if _, ok := xpathKnownAxes[axis]; !ok {
+				return false
+			}
+			switch after {
+			case "node", "text", "comment", "processing-instruction":
+				name = after
+			default:
+				return false
+			}
+		}
 		arity, known := xpathFunctionArities[name]
 		if !known {
 			return false

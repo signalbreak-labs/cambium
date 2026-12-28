@@ -2044,28 +2044,9 @@ func TestXPathBitIsSetNeedsBits(t *testing.T) {
 // What the evaluator does not implement never gives a verdict.
 func TestXPathUnsupportedIsSkipped(t *testing.T) {
 	checkRules(t, []xpathCase{
-		{"deref(../m:x)", "skipped"},
-		{"enum-value(../m:x) = 1", "skipped"},
-		{"normalize-space(../m:x) = 'x'", "skipped"},
-		{"translate(../m:x, 'a', 'b') = 'x'", "skipped"},
-		{"substring-before(../m:x, 'a') = 'x'", "skipped"},
-		{"substring-after(../m:x, 'a') = 'x'", "skipped"},
-		{"name(../m:x) = 'y'", "skipped"},
-		{"namespace-uri(../m:x) = 'y'", "skipped"},
-		{"lang('en')", "skipped"},
-		{"id('a')", "skipped"},
-		{"../m:x/text() = 'y'", "skipped"},
-		{"text() = 'y'", "skipped"},
-		{"../@*", "skipped"},
-		{"../child::m:x = 'y'", "skipped"},
-		{"ancestor::m:q", "skipped"},
-		{"following-sibling::*", "skipped"},
 		{"$x = 1", "skipped"},
-		{"../m:* = 'y'", "skipped"},
-		{"(../m:l)[2]/m:k = 1", "skipped"},
-		{"current()[. = 'y']", "skipped"},
-		{"true() and (deref(../m:x))", "skipped"},
-		{"namespace-uri(..) = 'urn:m'", "skipped"},
+		{"true() and ($x = 1)", "skipped"},
+		{"bit-is-set('up', 'up')", "skipped"},
 	})
 }
 

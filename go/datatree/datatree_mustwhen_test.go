@@ -4,8 +4,11 @@
 package datatree_test
 
 import (
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/signalbreak-labs/cambium/go/datatree"
 )
 
 const mwSchema = `module mw {
@@ -63,19 +66,23 @@ func TestMustCountAbsolutePath(t *testing.T) {
 }
 
 // TestMustUnsupportedFunctionSkipped guards the safety rule: a must using a
-// function the engine does not implement (here deref; enum-value is another
-// YANG function, and TestXPathUnsupportedIsSkipped lists the rest) is SKIPPED,
-// not reported. If deref() gets implemented, this test must be consciously
-// repointed or replaced, exactly as the re-match version of this guard was.
+// construct the engine does not support (here an unbound variable reference) is
+// SKIPPED under default options, and fails with ErrUnsupportedValidation under
+// StrictValidation.
 func TestMustUnsupportedFunctionSkipped(t *testing.T) {
 	mod := loadModSrc(t, `module mws {
         namespace "urn:mws"; prefix mws;
-        leaf x { must "deref(.)"; type string; }
+        leaf x { must "$var = 1"; type string; }
     }`, "mws")
 	if err := validateOne(t, mod, `{"mws:x":"abc"}`); err != nil {
-		if strings.Contains(err.Error(), "must") {
-			t.Fatalf("unsupported must function must be skipped, not reported: %v", err)
-		}
+		t.Fatalf("unsupported must expression must be skipped under default options, got %v", err)
+	}
+	tree, err := datatree.Parse(mod, datatree.FormatJSONIETF, []byte(`{"mws:x":"abc"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tree.ValidateWithOptions(datatree.ValidationOptions{StrictValidation: true}); !errors.Is(err, datatree.ErrUnsupportedValidation) {
+		t.Fatalf("expected ErrUnsupportedValidation under StrictValidation, got %v", err)
 	}
 }
 

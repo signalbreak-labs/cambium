@@ -199,6 +199,7 @@ type dataView struct {
 
 	// The state of settle.
 	filling  bool        // the tree has all defaults, also those that may not be in use
+	strict   bool        // return ErrUnsupportedValidation instead of skipping
 	open     []*xnode    // the leaves with a value that is a question
 	defaults []*xnode    // those that may not be in use
 	queue    []*question // to try
@@ -530,6 +531,7 @@ type evaluator struct {
 	configOnly bool // the expression does not see state data (RFC 7950 §6.4.1)
 	current    *xnode
 	dummy      *xnode // stands for all instances of its schema node (see kids)
+	derefDepth int    // guards against recursive deref() chains
 }
 
 type ectx struct {
@@ -585,6 +587,16 @@ func (ev *evaluator) hides(n *xnode) bool {
 		len(ev.excluded) > 0 && ev.isExcluded(n.schema)
 }
 
+// hiddenInTree reports whether n or any of its ancestors is hidden from ev.
+func (ev *evaluator) hiddenInTree(n *xnode) bool {
+	for p := n; p != nil && p.parent != nil; p = p.parent {
+		if ev.hides(p) {
+			return true
+		}
+	}
+	return false
+}
+
 // isExcluded reports whether sn, or a choice or case that it is in, is one of the
 // excluded nodes.
 func (ev *evaluator) isExcluded(sn cambium.SchemaNodeRef) bool {
@@ -606,12 +618,33 @@ func (ev *evaluator) mayHold(n *xnode, test string) bool {
 	if !n.hasContent() {
 		return false
 	}
-	if test == "*" || test == "node()" {
+	if test == "comment()" || strings.HasPrefix(test, "processing-instruction(") {
+		return false
+	}
+	if test == "*" || test == "node()" || test == "text()" {
 		return true
 	}
 	prefix, name, qualified := strings.Cut(test, ":")
 	if !qualified {
 		name = test
+	}
+	if qualified && name == "*" {
+		mod, ok := ev.prefixes.ResolvePrefix(prefix)
+		if !ok {
+			return true
+		}
+		if n.members == nil {
+			var err error
+			if n.members, err = contentMembers(n); err != nil {
+				return true
+			}
+		}
+		for _, modules := range n.members {
+			if slices.Contains(modules, mod.Name()) || slices.Contains(modules, "") {
+				return true
+			}
+		}
+		return false
 	}
 	if n.members == nil {
 		var err error
@@ -731,15 +764,45 @@ func (ev *evaluator) scalar(v xval) (xval, error) {
 	return ev.stringValue(n)
 }
 
-func (ev *evaluator) matchTest(n *xnode, test string) (bool, error) {
-	if test == "node()" || test == "*" {
-		return true, nil // the steps select text nodes for node() only
+func (ev *evaluator) validateTestPrefix(test string) error {
+	if test == "node()" || test == "text()" || test == "comment()" || strings.HasPrefix(test, "processing-instruction(") || test == "*" {
+		return nil
+	}
+	if prefix, local, ok := strings.Cut(test, ":"); ok && local == "*" {
+		if _, found := ev.prefixes.ResolvePrefix(prefix); !found {
+			return fmt.Errorf("unknown prefix %q", prefix)
+		}
+		return nil
+	}
+	_, _, err := ev.resolveName(test)
+	return err
+}
+
+func (ev *evaluator) matchTest(n *xnode, axis, test string) (bool, error) {
+	switch {
+	case test == "node()":
+		return true, nil
+	case test == "text()":
+		return n.isText, nil
+	case test == "comment()" || strings.HasPrefix(test, "processing-instruction("):
+		return false, nil
+	case axis == "attribute" || axis == "namespace":
+		return false, ev.validateTestPrefix(test)
+	case test == "*":
+		return !n.isText && n.parent != nil, nil
+	}
+	if prefix, local, ok := strings.Cut(test, ":"); ok && local == "*" {
+		mod, found := ev.prefixes.ResolvePrefix(prefix)
+		if !found {
+			return false, fmt.Errorf("unknown prefix %q", prefix)
+		}
+		return !n.isText && n.parent != nil && n.ns == mod.Namespace(), nil
 	}
 	ns, local, err := ev.resolveName(test)
 	if err != nil {
 		return false, err
 	}
-	return n.name == local && n.ns == ns, nil
+	return !n.isText && n.parent != nil && n.name == local && n.ns == ns, nil
 }
 
 func (ev *evaluator) eval(e xExpr, c ectx) (xval, error) {
@@ -756,6 +819,19 @@ func (ev *evaluator) eval(e xExpr, c ectx) (xval, error) {
 		return numVal(-v.toNum()), nil
 	case *xCall:
 		return ev.evalCall(x, c)
+	case *xFilter:
+		v, err := ev.eval(x.expr, c)
+		if err != nil {
+			return xval{}, err
+		}
+		if v.kind != kNodeset {
+			return xval{}, fmt.Errorf("predicate on non-node-set")
+		}
+		kept, more, err := ev.applyPredicates(v.ns, v.more, v.more, x.preds, true, false)
+		if err != nil {
+			return xval{}, err
+		}
+		return xval{kind: kNodeset, ns: kept, more: more}, nil
 	case *xLocation:
 		return ev.evalPath(x, c)
 	case *xBinary:
@@ -1155,6 +1231,14 @@ func (ev *evaluator) evalPath(loc *xLocation, c ectx) (xval, error) {
 	return cur, nil
 }
 
+func isReverseAxis(axis string) bool {
+	switch axis {
+	case "parent", "ancestor", "ancestor-or-self", "preceding-sibling", "preceding":
+		return true
+	}
+	return false
+}
+
 // leavesMatter reports whether the steps can select something from a leaf, or from a text
 // node if there are no others.
 func leavesMatter(steps []*xStep) (leaves, texts bool) {
@@ -1166,7 +1250,7 @@ func leavesMatter(steps []*xStep) (leaves, texts bool) {
 		return leavesMatter(steps[1:])
 	case step.axis != "child":
 		return true, true
-	case step.test != "node()":
+	case step.test != "node()" && step.test != "text()":
 		return false, false // the usual case, as in "//name"
 	}
 	_, texts = leavesMatter(steps[1:])
@@ -1190,13 +1274,14 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 	leaves, texts := leavesMatter(rest)
 	leaves = leaves && !slices.ContainsFunc(step.preds, excludesLeaves)
 	texts = texts || len(step.preds) > 0 // they have a position too
+	reverse := isReverseAxis(step.axis)
 	out := xval{kind: kNodeset, more: cur.more}
-	if cur.more != 0 && step.axis == "parent" {
+	if cur.more != 0 && (step.axis == "parent" || step.axis == "ancestor" || step.axis == "ancestor-or-self" || step.axis == "preceding" || step.axis == "preceding-sibling") {
 		out.more = ev.root.place() // it is not known which nodes these are
 	}
 	var cand []*xnode
-	var seen map[*xnode]bool // only these axes can select a node from two others
-	if len(cur.ns) > 1 && (step.axis == "parent" || step.axis == "descendant-or-self") {
+	var seen map[*xnode]bool
+	if len(cur.ns) > 1 && step.axis != "self" && step.axis != "child" {
 		seen = make(map[*xnode]bool)
 	}
 	// For one node in cur: more is like out.more, and all is the same with the leaves too
@@ -1213,7 +1298,7 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 		if n == nil {
 			return nil
 		}
-		ok, err := ev.matchTest(n, step.test)
+		ok, err := ev.matchTest(n, step.axis, step.test)
 		switch {
 		case ok && n.leaf && !leaves && len(step.preds) == 0:
 		case ok && n.inUse != nil:
@@ -1236,6 +1321,55 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 		mayBe(n, waits)
 		return nil
 	}
+	var walkForward func(n *xnode) error
+	walkForward = func(n *xnode) error {
+		if !n.leaf && n.inUse != nil {
+			mayBe(n, &n.inUse.question)
+			return nil
+		}
+		if err := add(n); err != nil {
+			return err
+		}
+		if texts {
+			if n.hasContent() {
+				more = earlier(more, n.place())
+			}
+			if err := addText(n); err != nil {
+				return err
+			}
+		}
+		for k := range ev.kids(n) {
+			if err := walkForward(k); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var walkReverse func(n *xnode) error
+	walkReverse = func(n *xnode) error {
+		if !n.leaf && n.inUse != nil {
+			mayBe(n, &n.inUse.question)
+			return nil
+		}
+		var kids []*xnode
+		for k := range ev.kids(n) {
+			kids = append(kids, k)
+		}
+		for i := len(kids) - 1; i >= 0; i-- {
+			if err := walkReverse(kids[i]); err != nil {
+				return err
+			}
+		}
+		if texts {
+			if n.hasContent() {
+				more = earlier(more, n.place())
+			}
+			if err := addText(n); err != nil {
+				return err
+			}
+		}
+		return add(n)
+	}
 	for _, ctxn := range cur.ns {
 		cand, more, all = cand[:0], 0, 0
 		switch step.axis {
@@ -1247,6 +1381,18 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 			if err := add(ctxn.parent); err != nil {
 				return xval{}, err
 			}
+		case "ancestor":
+			for p := ctxn.parent; p != nil; p = p.parent {
+				if err := add(p); err != nil {
+					return xval{}, err
+				}
+			}
+		case "ancestor-or-self":
+			for p := ctxn; p != nil; p = p.parent {
+				if err := add(p); err != nil {
+					return xval{}, err
+				}
+			}
 		case "child":
 			if ev.mayHold(ctxn, step.test) {
 				more = ctxn.place() // or later
@@ -1256,8 +1402,22 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 					return xval{}, err
 				}
 			}
-			if step.test == "node()" && texts {
+			if (step.test == "node()" || step.test == "text()") && texts {
 				if err := addText(ctxn); err != nil {
+					return xval{}, err
+				}
+			}
+		case "descendant":
+			if texts {
+				if ctxn.hasContent() {
+					more = earlier(more, ctxn.place())
+				}
+				if err := addText(ctxn); err != nil {
+					return xval{}, err
+				}
+			}
+			for k := range ev.kids(ctxn) {
+				if err := walkForward(k); err != nil {
 					return xval{}, err
 				}
 			}
@@ -1265,38 +1425,74 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 			if seen[ctxn] {
 				continue // selected from an ancestor, with all that is below it
 			}
-			var walk func(n *xnode) error
-			walk = func(n *xnode) error {
-				if !n.leaf && n.inUse != nil {
-					mayBe(n, &n.inUse.question)
-					return nil
-				}
-				if err := add(n); err != nil {
-					return err
-				}
-				if texts {
-					if n.hasContent() {
-						more = earlier(more, n.place())
-					}
-					if err := addText(n); err != nil {
-						return err
-					}
-				}
-				for k := range ev.kids(n) {
-					if err := walk(k); err != nil {
-						return err
-					}
-				}
-				return nil
+			if err := walkForward(ctxn); err != nil {
+				return xval{}, err
 			}
-			if err := walk(ctxn); err != nil {
+		case "following-sibling":
+			if ctxn.parent != nil && !ctxn.isText {
+				for k := range ev.kids(ctxn.parent) {
+					if k.place() > ctxn.place() {
+						if err := add(k); err != nil {
+							return xval{}, err
+						}
+					}
+				}
+			}
+		case "preceding-sibling":
+			if ctxn.parent != nil && !ctxn.isText {
+				var sibs []*xnode
+				for k := range ev.kids(ctxn.parent) {
+					if k.place() < ctxn.place() {
+						sibs = append(sibs, k)
+					}
+				}
+				for i := len(sibs) - 1; i >= 0; i-- {
+					if err := add(sibs[i]); err != nil {
+						return xval{}, err
+					}
+				}
+			}
+		case "following":
+			start := ctxn
+			if start.isText {
+				start = start.parent
+			}
+			for p := start; p != nil && p.parent != nil; p = p.parent {
+				for k := range ev.kids(p.parent) {
+					if k.place() > p.place() {
+						if err := walkForward(k); err != nil {
+							return xval{}, err
+						}
+					}
+				}
+			}
+		case "preceding":
+			start := ctxn
+			if start.isText {
+				start = start.parent
+			}
+			for p := start; p != nil && p.parent != nil; p = p.parent {
+				var sibs []*xnode
+				for k := range ev.kids(p.parent) {
+					if k.place() < p.place() {
+						sibs = append(sibs, k)
+					}
+				}
+				for i := len(sibs) - 1; i >= 0; i-- {
+					if err := walkReverse(sibs[i]); err != nil {
+						return xval{}, err
+					}
+				}
+			}
+		case "attribute", "namespace":
+			if err := ev.validateTestPrefix(step.test); err != nil {
 				return xval{}, err
 			}
 		default:
 			return xval{}, fmt.Errorf("unsupported axis %q", step.axis)
 		}
 		// A position counts the nodes of one context node (XPath 1.0 §2.4).
-		kept, more, err := ev.applyPredicates(cand, more, earlier(more, all), step.preds, leaves)
+		kept, more, err := ev.applyPredicates(cand, more, earlier(more, all), step.preds, leaves, reverse)
 		if err != nil {
 			return xval{}, err
 		}
@@ -1311,8 +1507,8 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 			out.ns = append(out.ns, n)
 		}
 	}
-	if len(cur.ns) > 1 {
-		sortNodes(out.ns) // nodes at different depths can be out of order
+	if len(cur.ns) > 1 || reverse {
+		sortNodes(out.ns) // nodes at different depths or from a reverse axis can be out of order
 	}
 	return out, nil
 }
@@ -1322,7 +1518,7 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 // not known whether a predicate holds. It leaves the positions before it as they are. If
 // leaves are nothing to the caller, more is without them, but they still have a position,
 // for which all is the first place.
-func (ev *evaluator) applyPredicates(nodes []*xnode, more, all int64, preds []xExpr, leaves bool) ([]*xnode, int64, error) {
+func (ev *evaluator) applyPredicates(nodes []*xnode, more, all int64, preds []xExpr, leaves, reverse bool) ([]*xnode, int64, error) {
 	for _, pred := range preds {
 		var kept []*xnode
 		unknown, first := more, all
@@ -1330,7 +1526,7 @@ func (ev *evaluator) applyPredicates(nodes []*xnode, more, all int64, preds []xE
 			c := ectx{node: n, pos: i + 1, size: len(nodes)}
 			if first != 0 {
 				c.size = 0
-				if first < n.place() {
+				if reverse || first < n.place() {
 					c.pos = 0
 				}
 			}

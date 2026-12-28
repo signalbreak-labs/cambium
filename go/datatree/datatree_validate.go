@@ -22,15 +22,23 @@ func (e *ValidationError) Error() string {
 		len(e.Violations), strings.Join(e.Violations, "; "))
 }
 
+// ErrUnsupportedValidation is wrapped by errors returned under
+// ValidationOptions.StrictValidation when a schema or document uses a
+// validation construct that datatree cannot enforce completely.
+var ErrUnsupportedValidation = errors.New("datatree: unsupported validation construct")
+
 // ValidationOptions controls additional data-tree validation. Its zero value
 // performs the same checks as Validate.
 type ValidationOptions struct {
-	// LeafRefPredicates checks required leafref paths with YANG list-key
-	// predicates on leaves and leaf-lists, including typedefs. Leafref members
-	// of unions do not depend on it: their predicates are always evaluated, also
-	// by Parse and ApplyDefaults, to find the member of a value. ApplyDefaults
-	// first to include default selector or target values in the lookup.
+	// LeafRefPredicates is retained for compatibility; predicated leafref paths
+	// are now checked by default in Validate and ValidateWithOptions.
 	LeafRefPredicates bool
+
+	// StrictValidation returns an error wrapping ErrUnsupportedValidation instead
+	// of silently skipping an unsupported XPath expression, leafref path,
+	// unresolved external-module instance-identifier, or unenforced string
+	// pattern.
+	StrictValidation bool
 }
 
 // Validate checks: mandatory leaves and choices present, list / leaf-list
@@ -50,14 +58,13 @@ type ValidationOptions struct {
 // Values are compared in canonical form. The top level of every module the tree
 // is bound to is checked, with or without data in the document (see ParseModules).
 //
-// Validate silently skips any must/when expression, leafref path or
-// instance-identifier check it does not support. Examples include explicit
-// axes and unknown functions, and leafref paths with predicates unless the
-// leafref is in a union (see ValidationOptions.LeafRefPredicates). A missing
-// target can therefore produce a nil result. Patterns recorded in
-// cambium.ResolvedString.Unenforced at schema load time are also left
-// unchecked. Use libyangbackend with the surrounding data for full validation
-// of supported schemas. Verify device-specific patterns separately.
+// Validate silently skips any must/when expression, leafref path,
+// external-module instance-identifier, or unenforced string pattern it cannot
+// evaluate unless ValidationOptions.StrictValidation is set. A missing target
+// can therefore produce a nil result under the zero-value options. Patterns
+// recorded in cambium.ResolvedString.Unenforced at schema load time are also
+// left unchecked unless StrictValidation is enabled. Verify device-specific
+// patterns separately.
 func (t *Tree) Validate() error {
 	return t.ValidateWithOptions(ValidationOptions{})
 }
@@ -66,7 +73,7 @@ func (t *Tree) Validate() error {
 // A leafref path evaluation error stops validation before the must/when pass.
 // Earlier ordinary violations are joined to the evaluation error.
 func (t *Tree) ValidateWithOptions(opts ValidationOptions) error {
-	view, err := t.validationView()
+	view, err := t.validationView(opts.StrictValidation)
 	if err != nil {
 		return err
 	}
@@ -181,7 +188,7 @@ func (v *validator) leafValues(parent *xnode, sn cambium.SchemaNodeRef, dn *node
 		if sn.IsLeafList() {
 			valuePath = fmt.Sprintf("%s[%d]", path, i)
 		}
-		if err := validateValue(t, value, valuePath, v.out); err != nil {
+		if err := validateValue(t, value, valuePath, v.opts.StrictValidation, v.out); err != nil {
 			return err
 		}
 		if t.leafRef != nil {
@@ -193,15 +200,15 @@ func (v *validator) leafValues(parent *xnode, sn cambium.SchemaNodeRef, dn *node
 	return nil
 }
 
-// checkLeafRef checks that the leaf n refers to an existing node. A path outside the
-// supported subset is not checked.
+// checkLeafRef checks that the leaf n refers to an existing node. A path outside
+// the supported subset is skipped unless StrictValidation is set.
 func (v *validator) checkLeafRef(n *xnode, ref *leafRef, path string) error {
-	if ref.hasPredicates() && !v.opts.LeafRefPredicates {
-		return nil
-	}
 	found, err := v.view.refersTo(n, ref, n.leafValue, 0)
 	switch {
 	case errors.Is(err, errLeafRefPath):
+		if v.opts.StrictValidation {
+			return fmt.Errorf("%w: %s: leafref path %q: %w", ErrUnsupportedValidation, path, ref.text, err)
+		}
 		return nil
 	case err != nil:
 		return fmt.Errorf("%s: cannot evaluate leafref path %q: %w", path, ref.text, err)

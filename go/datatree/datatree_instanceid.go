@@ -25,6 +25,9 @@ func (v *dataView) checkInstanceIdentifier(n *xnode, out *[]string) error {
 	if t := v.schema.leafType(n.schema); t.members != nil || !t.needsNode {
 		return nil
 	}
+	if path.open && path.nodes == nil && v.strict {
+		return fmt.Errorf("%w: %s: instance-identifier %q references an unknown module", ErrUnsupportedValidation, xnodePath(n), n.value)
+	}
 	found, _, err := v.locate(v.root, path.nodes)
 	if err == nil && found == missing {
 		*out = append(*out, fmt.Sprintf("%s: instance-identifier %q references a non-existent instance", xnodePath(n), n.value))
