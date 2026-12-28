@@ -120,9 +120,9 @@ lands rather than adding another dated file.
        (`CAMBIUM_E0005` on system-ordered targets, `CAMBIUM_E0007` when stale),
        pure-Go transactional `Diff`/`DiffApply` with LIS-based atomic
        user-ordered edits (I6), pure-Go `Merge` (`CAMBIUM_E0003` on conflicts
-       before mutation), concurrent `-race` suite, and fuzz suites
-       (`FuzzParseRoundTripJSON`, `FuzzParseRoundTripXML`,
-       `FuzzDataPathAndCRUD`).
+       before mutation), concurrent `-race` suite, and expanded
+       `FuzzParseJSONIETF` fuzz coverage (JSON_IETF, XML, `Duplicate`, `Diff`,
+       and path/CRUD).
   6. **Stabilization & `libyangbackend` removal.** Freeze the stable `datatree`
      API, switch `cmd/cambium` to run the conformance corpus in pure Go by
      default, and remove `go/libyangbackend`, `go/internal/libyang`,
