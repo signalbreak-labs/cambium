@@ -50,19 +50,6 @@ type leafRefKey struct {
 
 var errLeafRefPath = errors.New("unsupported leafref path")
 
-// newLeafRef returns the leafref of a leaf in module m, or nil if it needs no
-// instance.
-//
-// RFC 7950 section 6.4.1: prefixes resolve through the imports of the module or submodule
-// that wrote the path, while an unprefixed name belongs to the module of the current node
-// (where a grouping is used or a typedef referenced).
-func newLeafRef(lr cambium.ResolvedLeafRef, m cambium.Module) *leafRef {
-	if !lr.RequireInstance() {
-		return nil
-	}
-	return compileAnyLeafRef(lr, m)
-}
-
 func startsWithDeref(expr xExpr) bool {
 	loc, ok := expr.(*xLocation)
 	if !ok || loc.start == nil {
@@ -76,6 +63,12 @@ func startsWithDeref(expr xExpr) bool {
 	return ok && call.name == "deref"
 }
 
+// compileAnyLeafRef compiles the leafref path of a leaf in module m, whether or
+// not require-instance is true (deref() needs the path in both cases).
+//
+// RFC 7950 section 6.4.1: prefixes resolve through the imports of the module or submodule
+// that wrote the path, while an unprefixed name belongs to the module of the current node
+// (where a grouping is used or a typedef referenced).
 func compileAnyLeafRef(lr cambium.ResolvedLeafRef, m cambium.Module) *leafRef {
 	text, ok := lr.Path()
 	if !ok {
