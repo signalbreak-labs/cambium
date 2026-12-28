@@ -1445,7 +1445,8 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 					}
 				} else if named := ctxn.childrenNamed(stepKey); len(named) > 0 {
 					sn := named[0].schema
-					if !(ev.configOnly && sn.ReadOnly() || ev.dummy != nil && ev.dummy.schema == sn || len(ev.excluded) > 0 && ev.isExcluded(sn)) {
+					hidden := ev.configOnly && sn.ReadOnly() || ev.dummy != nil && ev.dummy.schema == sn || len(ev.excluded) > 0 && ev.isExcluded(sn)
+					if !hidden {
 						pool := named
 						if len(named) > fewNodes && len(step.preds) > 0 && !named[0].added && (sn.IsList() || sn.IsLeafList()) {
 							if indexed, ok := ev.indexedChildCandidates(ctxn, sn, named, step.preds); ok {

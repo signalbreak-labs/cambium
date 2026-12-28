@@ -396,7 +396,7 @@ func (ev *evaluator) derefTargets(n *xnode, ref *leafRef) (xval, error) {
 			for i, leaves := range allowed {
 				texts[i] = leaves.leafTexts()
 			}
-			texts[len(allowed)] = n.leafValue.textSet()
+			texts[len(allowed)] = n.textSet()
 			pool = ev.withTexts(targets, texts)
 		}
 		for _, cand := range pool {

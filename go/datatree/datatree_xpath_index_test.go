@@ -32,7 +32,7 @@ func TestXPathIndexPredicates(t *testing.T) {
 		if i == 10 || i == 14 || i == 20 {
 			grp = "g1"
 		}
-		return fmt.Sprintf(`{"j":"j%d","k":"k%02d","tag":"t%02d","num":%d,"dec":"%d.0","str":"%02d","grp":"%s","v":"v%02d"%s}`,
+		return fmt.Sprintf(`{"j":"j%d","k":"k%02d","tag":"t%02d","num":%d,"dec":"%d.0","str":"%02d","grp":%q,"v":"v%02d"%s}`,
 			i%3, i, i, i, i, i, grp, i, opt)
 	})
 	ll := indexRows(count, func(i int) string {

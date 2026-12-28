@@ -329,7 +329,7 @@ func indexKey(before, text string, mode byte) (string, bool) {
 	case placeLoose:
 		// Two different texts are only one value if both are paths, not if they look like the
 		// name of an identity or a number.
-		if len(text) > 0 && (text[0] == '/' || (text[0] <= ' ' && strings.HasPrefix(strings.TrimSpace(text), "/"))) {
+		if text != "" && (text[0] == '/' || (text[0] <= ' ' && strings.HasPrefix(strings.TrimSpace(text), "/"))) {
 			text = looseKey(text)
 		}
 	case placeNum:
