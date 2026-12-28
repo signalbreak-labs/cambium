@@ -484,7 +484,7 @@ func decodeJSONRawInput(raw json.RawMessage) (rawInput, error) {
 	}
 	s := string(compact)
 	switch {
-	case len(s) == 0:
+	case s == "":
 		return rawInput{wire: rawJSONOther}, nil
 	case s[0] == '"':
 		var decoded string
