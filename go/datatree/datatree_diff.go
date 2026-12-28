@@ -264,7 +264,7 @@ type diffCollector struct {
 	unsettled   bool
 }
 
-func (dc *diffCollector) addEdit(op DiffOp, path string, value string, valueOK, userOrdered bool, act diffAction) {
+func (dc *diffCollector) addEdit(op DiffOp, path, value string, valueOK, userOrdered bool, act diffAction) {
 	if userOrdered {
 		dc.userOrdered = true
 	}
