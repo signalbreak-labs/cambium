@@ -465,9 +465,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   UTF-16 surrogate pairs, literal `"@"` or prefixed keys, unrewritten nested or top-level
   identity/path/bits/numeric strings, literal arrays and nested `anydata`, and modeled
   subtrees including `empty` union members and list keys, arbitrary list member and array
-  order, non-canonical string spellings, and valid RFC 7952 annotations for XPath and XML
-  round-trips) round-trip (including LYB), diff and merge verbatim (including metadata-only
-  changes inside `anyxml`/`anydata`) while XML serialization rejects non-XML member names
+  order, non-canonical value and RFC 7952 annotation string spellings, and valid RFC 7952
+  annotations for XPath and XML round-trips) round-trip (including LYB), diff and merge
+  verbatim (reconciling descendant annotations on merge, clearing raw value spellings on
+  `SetValue`/`NewPath` updates, and restoring canonical child ordering when unlinking
+  subtrees out of `anyxml`), quoted JSON `int64`/`uint64` strings with leading zeros parse
+  as decimal integers rather than octal (RFC 7951 section 6.1, RFC 7950 section 9.2.1),
+  XML serialization rejects non-XML member names
   and raw JSON arrays cleanly, `anydata` annotations serialize inside `"@"` (RFC 7952
   section 5.2.2) while `anyxml` annotations (including arrays) serialize as a single
   sibling `"@name"` object (section 5.2.3), XML-parsed opaque children
