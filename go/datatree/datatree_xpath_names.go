@@ -197,7 +197,7 @@ func (ev *evaluator) readPath(text string, scope valueScope) (*operandText, erro
 	if err != nil || p == nil || p.nodes == nil {
 		return t, err
 	}
-	value, err := ev.readKeys(leafValue{about: &valueDetails{path: p}})
+	value, err := ev.readKeys(leafValue{val: Value{kind: ValueInstanceIdentifier, str: p.text}, about: &valueDetails{path: p}})
 	t.path = value.details().path
 	return t, err
 }
@@ -246,7 +246,7 @@ type writtenIdentity struct {
 
 // prefixedName returns the text that an identity has in the expression.
 func (ev *evaluator) prefixedName(n *xnode) string {
-	key := writtenIdentity{prefixes: ev.prefixes, id: n.details().identity}
+	key := writtenIdentity{prefixes: ev.prefixes, id: n.val.id}
 	text, ok := ev.names[key]
 	if !ok {
 		text = ev.prefixOf(key.id.Module()) + ":" + key.id.Name()

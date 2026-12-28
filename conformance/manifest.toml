@@ -2749,6 +2749,7 @@ module = "fixtures/json-ietf-string-escaping-control-unicode/module"
 input = "fixtures/json-ietf-string-escaping-control-unicode/input.xml"
 input-format = "xml"
 oracle = true
+datatree = true
 [case.expected]
 xml = "golden/json-ietf-string-escaping-control-unicode/output.xml"
 json = "golden/json-ietf-string-escaping-control-unicode/output.json"

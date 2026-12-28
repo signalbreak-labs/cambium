@@ -119,10 +119,25 @@ func TestBitsBinaryLexicalRulesPreserveStringUnionAlternatives(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The string member keeps its lexical value and sorts before the earlier
-	// binary member under the existing union ordering contract.
-	want := `{"lexical:flags-text":"blue\tred","lexical:octets-text":["YQ==\n","AA=="]}`
+	// binary member under the existing union ordering contract. Control
+	// characters serialize with uppercase \uXXXX escapes per libyang/codegen.
+	want := `{"lexical:flags-text":"blue\tred","lexical:octets-text":["YQ==\u000A","AA=="]}`
 	if string(output) != want {
 		t.Errorf("Serialize = %s, want %s", output, want)
+	}
+	nd, ok := tree.Find("/octets-text")
+	if !ok {
+		t.Fatal("Find /octets-text failed")
+	}
+	vals := nd.Values()
+	if len(vals) != 2 {
+		t.Fatalf("octets-text Values len = %d, want 2", len(vals))
+	}
+	if s, ok := vals[0].Str(); !ok || s != "YQ==\n" {
+		t.Errorf("vals[0].Str() = (%q, %v), want (\"YQ==\\n\", true)", s, ok)
+	}
+	if b, ok := vals[1].Binary(); !ok || len(b) != 1 || b[0] != 0 {
+		t.Errorf("vals[1].Binary() = (%v, %v), want ([0], true)", b, ok)
 	}
 }
 

@@ -5,7 +5,6 @@ package datatree
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"math/big"
 	"regexp"
@@ -31,53 +30,115 @@ var intImplicitBounds = map[cambium.IntKind][2]string{
 }
 
 // validateValue checks one leaf value against its type and appends any violations.
-// Reading the value has found the identity, instance-identifier or union member that
-// it is (see valueReader).
+// Reading the value has found the identity, instance-identifier, union member, or
+// neutral typed Value (see valueReader).
 func validateValue(t *leafType, v leafValue, path string, out *[]string) error {
 	switch about := v.details(); {
 	case v.isIdentity() || about.path != nil || about.member != nil:
 		return nil
+	case v.val.IsValid():
+		return validateValueConstraints(t.TypeInfo, v.val, path, out)
 	case t.members != nil:
-		*out = append(*out, fmt.Sprintf("%s: %s matches no union member type", path, rawDisplay(v.token)))
+		*out = append(*out, fmt.Sprintf("%s: %s matches no union member type", path, invalidDisplay(v.val)))
 		return nil
-	case t.Base() == cambium.BaseTypeIdentityRef || t.Base() == cambium.BaseTypeInstanceIdentifier:
-		text, ok := jsonStringValue(v.token)
-		switch {
-		case !ok:
+	}
+	inv := v.val.invalid
+	if inv == nil {
+		return nil
+	}
+	switch t.Base() {
+	case cambium.BaseTypeIdentityRef:
+		if !isStringLikeWire(inv.wire) {
 			*out = append(*out, fmt.Sprintf("%s: expected a JSON string", path))
-		case t.Base() == cambium.BaseTypeIdentityRef:
-			*out = append(*out, fmt.Sprintf("%s: %q is not an identity derived from the required base identity", path, text))
-		default:
-			*out = append(*out, fmt.Sprintf("%s: %q is not a valid instance-identifier", path, text))
+		} else {
+			*out = append(*out, fmt.Sprintf("%s: %q is not an identity derived from the required base identity", path, inv.text))
+		}
+		return nil
+	case cambium.BaseTypeInstanceIdentifier:
+		if !isStringLikeWire(inv.wire) {
+			*out = append(*out, fmt.Sprintf("%s: expected a JSON string", path))
+		} else {
+			*out = append(*out, fmt.Sprintf("%s: %q is not a valid instance-identifier", path, inv.text))
 		}
 		return nil
 	}
-	return validateLeafValue(t.TypeInfo, v.token, path, out)
+	return validateInvalidValue(t.TypeInfo, inv, path, out)
 }
 
-// validateLeafValue checks the raw JSON token of a value whose type is not a
-// union, leafref, identityref or instance-identifier. It covers string length and
-// patterns, integer ranges (including the base-type width), decimal64 fraction-digits
-// and ranges (including the int64 range the fraction-digits scale implies), boolean and
-// empty shapes, enumeration and bits membership, and binary base64 + length.
-func validateLeafValue(ti cambium.TypeInfo, raw json.RawMessage, path string, out *[]string) error {
+func isStringLikeWire(wire rawWireKind) bool {
+	return wire == rawText || wire == rawJSONString
+}
+
+func invalidDisplay(val Value) string {
+	if val.invalid == nil {
+		return ""
+	}
+	if isStringLikeWire(val.invalid.wire) {
+		return strconv.Quote(val.invalid.text)
+	}
+	return val.invalid.jsonRaw
+}
+
+// validateValueConstraints enforces type restrictions (length, pattern, range)
+// on a parsed valid neutral Value. Shared by union member matching and Validate.
+func validateValueConstraints(ti cambium.TypeInfo, val Value, path string, out *[]string) error {
 	switch r := ti.Resolved().(type) {
 	case cambium.ResolvedString:
-		s, ok := jsonStringValue(raw)
-		if !ok {
+		checkLengthRanges(int64(utf8.RuneCountInString(val.str)), r.Length, path, out)
+		return checkPatterns(val.str, r.Patterns, path, out)
+	case cambium.ResolvedInt:
+		if len(r.Range) == 0 {
+			return nil
+		}
+		var n *big.Int
+		if unsignedIntKind(r.Kind) {
+			n = new(big.Int).SetUint64(val.u64)
+		} else {
+			n = big.NewInt(val.i64)
+		}
+		if !intInRanges(n, r.Range) {
+			*out = append(*out, fmt.Sprintf("%s: %s is outside the permitted range", path, n.String()))
+		}
+	case cambium.ResolvedDecimal64:
+		if len(r.Range) == 0 {
+			return nil
+		}
+		if dv, ok := new(big.Rat).SetString(val.dec.String()); ok && !ratInRanges(dv, r.Range) {
+			*out = append(*out, fmt.Sprintf("%s: %s is outside the permitted range", path, val.dec.String()))
+		}
+	case cambium.ResolvedBinary:
+		checkLengthRanges(int64(len(val.b)), r.Length, path, out)
+	}
+	return nil
+}
+
+// validateInvalidValue reports the type/shape violation for a value whose
+// non-union, non-identityref, non-instance-identifier parse produced ValueKindNone.
+func validateInvalidValue(ti cambium.TypeInfo, inv *invalidValue, path string, out *[]string) error {
+	switch r := ti.Resolved().(type) {
+	case cambium.ResolvedString:
+		if !isStringLikeWire(inv.wire) {
 			*out = append(*out, fmt.Sprintf("%s: expected a JSON string", path))
 			return nil
 		}
-		checkLengthRanges(int64(utf8.RuneCountInString(s)), r.Length, path, out)
-		return checkPatterns(s, r.Patterns, path, out)
+		checkLengthRanges(int64(utf8.RuneCountInString(inv.text)), r.Length, path, out)
+		return checkPatterns(inv.text, r.Patterns, path, out)
 	case cambium.ResolvedInt:
-		text, ok := integerText(raw, r.Kind)
-		if !ok {
-			if integerJSONQuoted(r.Kind) {
+		if inv.wire != rawText {
+			if integerJSONQuoted(r.Kind) && inv.wire != rawJSONString {
 				*out = append(*out, fmt.Sprintf("%s: expected an integer JSON string", path))
-			} else {
-				*out = append(*out, fmt.Sprintf("%s: expected an integer JSON number", path))
+				return nil
 			}
+			if !integerJSONQuoted(r.Kind) && inv.wire != rawJSONNumber {
+				*out = append(*out, fmt.Sprintf("%s: expected an integer JSON number", path))
+				return nil
+			}
+		}
+		text := inv.text
+		if inv.wire == rawText {
+			text = strings.TrimSpace(text)
+		} else if !integerJSONQuoted(r.Kind) && !jsonIntegerNumberLexical.MatchString(text) {
+			*out = append(*out, fmt.Sprintf("%s: expected an integer JSON number", path))
 			return nil
 		}
 		if len(text) > maxNumericLexicalLen {
@@ -94,34 +155,29 @@ func validateLeafValue(ti cambium.TypeInfo, raw json.RawMessage, path string, ou
 			*out = append(*out, fmt.Sprintf("%s: %s is outside the permitted range", path, v.String()))
 		}
 	case cambium.ResolvedDecimal64:
-		s, ok := jsonStringValue(raw)
-		if !ok {
+		if !isStringLikeWire(inv.wire) {
 			*out = append(*out, fmt.Sprintf("%s: decimal64 must be a JSON string", path))
 			return nil
 		}
-		checkDecimal(s, r, path, out)
+		checkDecimal(inv.text, r, path, out)
 	case cambium.ResolvedBoolean:
-		if !isJSONBool(raw) {
-			*out = append(*out, fmt.Sprintf("%s: expected true or false", path))
-		}
+		*out = append(*out, fmt.Sprintf("%s: expected true or false", path))
 	case cambium.ResolvedEmpty:
-		if strings.TrimSpace(string(raw)) != "[null]" {
-			*out = append(*out, fmt.Sprintf("%s: empty leaf must be encoded as [null]", path))
-		}
+		*out = append(*out, fmt.Sprintf("%s: empty leaf must be encoded as [null]", path))
 	case cambium.ResolvedEnumeration:
-		s, ok := jsonStringValue(raw)
-		if !ok || !enumHasName(r.Values(), s) {
-			*out = append(*out, fmt.Sprintf("%s: %s is not a defined enum value", path, rawDisplay(raw)))
+		disp := inv.jsonRaw
+		if isStringLikeWire(inv.wire) {
+			disp = strconv.Quote(inv.text)
 		}
+		*out = append(*out, fmt.Sprintf("%s: %s is not a defined enum value", path, disp))
 	case cambium.ResolvedBits:
-		checkBits(raw, r.Values(), path, out)
+		checkBits(inv, r.Values(), path, out)
 	case cambium.ResolvedBinary:
-		s, ok := jsonStringValue(raw)
-		if !ok {
+		if !isStringLikeWire(inv.wire) {
 			*out = append(*out, fmt.Sprintf("%s: binary must be a base64 JSON string", path))
 			return nil
 		}
-		decoded, err := decodeBinaryValue(s)
+		decoded, err := decodeBinaryValue(inv.text)
 		if err != nil {
 			*out = append(*out, fmt.Sprintf("%s: invalid base64: %v", path, err))
 			return nil
@@ -131,14 +187,6 @@ func validateLeafValue(ti cambium.TypeInfo, raw json.RawMessage, path string, ou
 		// ResolvedUnknown or a future type: do not guess, do not false-flag.
 	}
 	return nil
-}
-
-func jsonStringValue(raw json.RawMessage) (string, bool) {
-	var s string
-	if err := json.Unmarshal(raw, &s); err != nil {
-		return "", false
-	}
-	return s, true
 }
 
 // Reject arbitrary CR/LF while preserving the documented data-parser
@@ -162,44 +210,19 @@ func decodeBinaryValue(value string) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(value)
 }
 
-func isJSONBool(raw json.RawMessage) bool {
-	var b bool
-	return json.Unmarshal(raw, &b) == nil
-}
-
-// integerText returns the integer text only if the JSON token shape matches RFC
-// 7951: int64/uint64 are strings; narrower integer widths are JSON numbers.
-func integerText(raw json.RawMessage, kind cambium.IntKind) (string, bool) {
-	if integerJSONQuoted(kind) {
-		return jsonStringValue(raw)
-	}
-	t := strings.TrimSpace(string(raw))
-	if !jsonIntegerNumberLexical.MatchString(t) {
-		return "", false
-	}
-	return t, true
-}
-
 func integerJSONQuoted(kind cambium.IntKind) bool {
 	return kind == cambium.IntKindI64 || kind == cambium.IntKindU64
 }
 
 var jsonIntegerNumberLexical = regexp.MustCompile(`^-?(0|[1-9]\d*)$`)
 
-func rawDisplay(raw json.RawMessage) string {
-	if s, ok := jsonStringValue(raw); ok {
-		return strconv.Quote(s)
-	}
-	return string(raw)
-}
-
-func enumHasName(values []cambium.EnumValue, name string) bool {
+func enumMemberValue(values []cambium.EnumValue, name string) (int64, bool) {
 	for _, v := range values {
 		if v.Name() == name {
-			return true
+			return v.Value(), true
 		}
 	}
-	return false
+	return 0, false
 }
 
 func checkIntImplicit(v *big.Int, kind cambium.IntKind, path string, out *[]string) {
@@ -317,9 +340,8 @@ func checkPatterns(s string, patterns []cambium.Pattern, path string, out *[]str
 	return nil
 }
 
-func checkBits(raw json.RawMessage, values []cambium.EnumValue, path string, out *[]string) {
-	s, ok := jsonStringValue(raw)
-	if !ok {
+func checkBits(inv *invalidValue, values []cambium.EnumValue, path string, out *[]string) {
+	if !isStringLikeWire(inv.wire) {
 		*out = append(*out, fmt.Sprintf("%s: bits must be a space-separated JSON string", path))
 		return
 	}
@@ -328,7 +350,7 @@ func checkBits(raw json.RawMessage, values []cambium.EnumValue, path string, out
 		defined[v.Name()] = true
 	}
 	seen := make(map[string]bool)
-	for bit := range strings.SplitSeq(s, " ") {
+	for bit := range strings.SplitSeq(inv.text, " ") {
 		if bit == "" {
 			continue
 		}

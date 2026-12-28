@@ -236,7 +236,7 @@ func (v leafValue) allReadings() []leafValue {
 func (v leafValue) withReadings(readings []leafValue) leafValue {
 	about := *v.details()
 	about.readings = readings
-	return leafValue{token: v.token, about: &about}
+	return leafValue{val: v.val, about: &about}
 }
 
 // anyOf reports whether one of the nodes passes the check.

@@ -30,7 +30,8 @@ import (
 // xnode is an XML-data-model view of a data node, with parent links for the
 // parent/ancestor axes.
 type xnode struct {
-	leafValue              // of a leaf or leaf-list instance; token is also the content of anydata
+	leafValue              // of a leaf or leaf-list instance
+	anyRaw    []byte       // opaque content of an anydata/anyxml node
 	open      *openValue   // nil once the value has been decided (see dataView.settle)
 	inUse     *openDefault // for a default, nil once it has been decided whether it is in use
 	absent    bool         // a default that is not in use
@@ -270,7 +271,7 @@ func (v *dataView) build(level *schemaLevel, data []*node, parent *xnode) []*xno
 		case sn.IsAnyData(), sn.IsAnyXML():
 			// Opaque: visible to XPath for existence and for when/must on the node
 			// itself. An expression that needs the content fails.
-			out = append(out, &xnode{leafValue: leafValue{token: dn.anyRaw}, name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i})
+			out = append(out, &xnode{anyRaw: dn.anyRaw, name: sn.Name(), ns: sn.Namespace(), schema: sn, hasSchema: true, parent: parent, at: i})
 		}
 	}
 	return out
@@ -278,7 +279,7 @@ func (v *dataView) build(level *schemaLevel, data []*node, parent *xnode) []*xno
 
 // isDropped reports whether a value is a default that ApplyDefaults will drop (see
 // closeDefault).
-func (v *dataView) isDropped(value leafValue) bool { return v.forms != nil && value.token == nil }
+func (v *dataView) isDropped(value leafValue) bool { return v.forms != nil && value.isZero() }
 
 func (v *dataView) newLeaf(sn cambium.SchemaNodeRef, value *leafValue, parent *xnode, at int) *xnode {
 	n := &xnode{name: sn.Name(), ns: sn.Namespace(), leaf: true, schema: sn, hasSchema: true, parent: parent, at: at}
@@ -301,14 +302,14 @@ func (v *dataView) newLeaf(sn cambium.SchemaNodeRef, value *leafValue, parent *x
 func (n *xnode) setValue(v leafValue) {
 	n.leafValue, n.value = v, v.text()
 	if v.isIdentity() {
-		n.value = identityText(v.details().identity, n.schema.Module())
+		n.value = identityText(v.val.id, n.schema.Module())
 	}
 }
 
 // text returns the text of the value of a leaf (see leafValue.text).
 func (n *xnode) text() string {
 	if n.isIdentity() {
-		return identityQName(n.details().identity)
+		return identityQName(n.val.id)
 	}
 	return n.value
 }
@@ -319,7 +320,7 @@ var errUnknown = errors.New("unsupported: a result that depends on content or na
 
 // hasContent reports whether n is an anydata or anyxml node that is not empty.
 func (n *xnode) hasContent() bool {
-	return !n.leaf && len(n.token) > 0 && string(n.token) != "{}"
+	return !n.leaf && len(n.anyRaw) > 0 && string(n.anyRaw) != "{}"
 }
 
 // --- values ------------------------------------------------------------------
@@ -616,7 +617,7 @@ func contentMembers(n *xnode) (map[string][]string, error) {
 	if n.schema.IsAnyData() {
 		parent = n.schema.Module().Name()
 	}
-	dec := json.NewDecoder(bytes.NewReader(n.token))
+	dec := json.NewDecoder(bytes.NewReader(n.anyRaw))
 	dec.UseNumber() // a number can be too large for a float64
 	members := make(map[string][]string)
 	return members, addMembers(members, dec, parent)

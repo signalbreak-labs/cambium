@@ -263,7 +263,7 @@ func (v leafValue) withKeys(read func(step int, key iidValuePred) (leafValue, er
 	}
 	about := *v.details()
 	about.path, about.readings = path, nil
-	return leafValue{token: jsonStringToken(path.text), about: &about}, nil
+	return leafValue{val: Value{kind: ValueInstanceIdentifier, str: path.text}, about: &about}, nil
 }
 
 // Instance-identifier values (RFC 7950 §9.13) are paths to data nodes, and
@@ -608,7 +608,7 @@ func (n valueNames) resolve(steps []iidStep, candidates []cambium.SchemaNodeRef)
 				continue
 			}
 			pred := &resolved.preds[i]
-			r := valueReader{module: pred.leaf.Module(), names: n, text: p.value, isKey: true}
+			r := valueReader{module: pred.leaf.Module(), names: n, in: rawInput{wire: rawText, text: p.value}, isKey: true}
 			value, valid, err := r.read(n.schema.leafType(pred.leaf), true)
 			if err != nil {
 				return resolvedPath{}, fmt.Errorf("%s: predicate: %w", pred.leaf.Path(), err)
@@ -727,7 +727,7 @@ func (v *dataView) startingAt(p *instancePath, first cambium.SchemaNodeRef) (*in
 		}
 		p.from[first] = q
 	}
-	read, err := v.readKeys(leafValue{about: &valueDetails{path: q}})
+	read, err := v.readKeys(leafValue{val: Value{kind: ValueInstanceIdentifier, str: q.text}, about: &valueDetails{path: q}})
 	return read.details().path, err
 }
 
@@ -751,11 +751,11 @@ func (p *instancePath) key() string {
 // and wherever it changes, bare key names, values single-quoted unless they contain
 // a single quote. ok is false if a value has both quotes, which no form can have.
 func jsonPath(nodes []iidNode) (text string, ok bool) {
-	return writeJSONPath(nodes, leafValue.text)
+	return writeJSONPath(nodes, func(p iidValuePred) string { return p.value.text() })
 }
 
 // writeJSONPath does the same with another text for the values of the keys.
-func writeJSONPath(nodes []iidNode, key func(leafValue) string) (text string, ok bool) {
+func writeJSONPath(nodes []iidNode, key func(iidValuePred) string) (text string, ok bool) {
 	var b strings.Builder
 	prev := ""
 	for _, n := range nodes {
@@ -767,7 +767,7 @@ func writeJSONPath(nodes []iidNode, key func(leafValue) string) (text string, ok
 		}
 		b.WriteString(n.node.Name())
 		for _, p := range n.preds {
-			if !writeIIDPred(&b, p, "", key(p.value)) {
+			if !writeIIDPred(&b, p, "", key(p)) {
 				return "", false
 			}
 		}
@@ -782,7 +782,7 @@ func (v leafValue) prefixedText(prefix func(cambium.Module) string) (text string
 	about := v.details()
 	switch {
 	case v.isIdentity():
-		return prefix(about.identity.Module()) + ":" + about.identity.Name(), true
+		return prefix(v.val.id.Module()) + ":" + v.val.id.Name(), true
 	case about.path == nil || about.path.nodes == nil:
 		return v.text(), true
 	}

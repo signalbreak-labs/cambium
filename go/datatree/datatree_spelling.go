@@ -4,9 +4,7 @@
 package datatree
 
 import (
-	"bytes"
 	"cmp"
-	"encoding/json"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,12 +30,12 @@ type spelling struct {
 	stored *leafValue // in the tree
 }
 
-// form is one way to write a value: a JSON_IETF token, or XML text.
+// form is one way to write a value: JSON_IETF text, or XML text.
 type form struct {
-	token json.RawMessage
-	xml   xmlForm
-	value leafValue // that it is read as, or no token if it is not read
-	fit   fit
+	jsonText string
+	xml      xmlForm
+	value    leafValue // that it is read as, or zero if it is not read
+	fit      fit
 }
 
 // fit tells how well a form stands for a value.
@@ -65,12 +63,12 @@ func (r *valueReader) isAmbiguous(value leafValue, m *leafType, earlier []leafTy
 	if len(earlier) == 0 {
 		return false
 	}
-	if id := value.details().identity; value.isIdentity() && !r.isKey {
+	if id := value.val.id; value.isIdentity() && !r.isKey {
 		// Many leaves can have the same identity, and its usual forms are always the same.
 		ambiguous, ok := m.ambiguous[id]
 		if !ok {
 			usual := *r
-			usual.raw = nil
+			usual.in = rawInput{}
 			ambiguous = usual.hasOtherReading(value, earlier)
 			if m.ambiguous == nil {
 				m.ambiguous = make(map[cambium.Identity]bool)
@@ -90,15 +88,15 @@ func (r *valueReader) hasOtherReading(value leafValue, types []leafType) bool {
 	written := *r
 	written.names.scope = nil // the form that is written now is not a usual one
 	first, _ := value.xmlFormAt(&written, 0)
-	tokens, texts := []json.RawMessage{value.jsonForm(r.module, 0)}, []xmlForm{first}
+	jsonTexts, texts := []string{value.jsonForm(r.module, 0)}, []xmlForm{first}
 	if r.isKey { // an identity in a path has a module or prefix, which is not its first form
 		second, _ := value.xmlFormAt(&written, 1)
-		tokens, texts = append(tokens, value.jsonForm(r.module, ^uint(0))), append(texts, second)
+		jsonTexts, texts = append(jsonTexts, value.jsonForm(r.module, ^uint(0))), append(texts, second)
 	}
 	var forms []valueReader
-	for _, token := range tokens {
-		if !bytes.Equal(token, r.raw) { // else the value is of an earlier type if it can be
-			forms = append(forms, r.fromJSON(token))
+	for _, jt := range jsonTexts {
+		if r.in.wire != rawJSONString || jt != r.in.text { // else the value is of an earlier type if it can be
+			forms = append(forms, r.fromJSON(jt))
 		}
 	}
 	for _, form := range texts {
@@ -121,12 +119,12 @@ func isWritten(value leafValue) bool { return value.details().written != nil }
 func (r *valueReader) keep(value leafValue) leafValue {
 	about, written := *value.details(), *r
 	about.written = &written
-	return leafValue{token: value.token, about: &about}
+	return leafValue{val: value.val, about: &about}
 }
 
 // fromJSON returns a reader for another form of the value, as serialization writes it.
-func (r *valueReader) fromJSON(token json.RawMessage) valueReader {
-	return valueReader{module: r.module, names: r.names.schema.names(r.module, nil), raw: token}
+func (r *valueReader) fromJSON(text string) valueReader {
+	return valueReader{module: r.module, names: r.names.schema.names(r.module, nil), in: rawInput{wire: rawJSONString, text: text}}
 }
 
 func (r *valueReader) fromXML(form xmlForm) valueReader {
@@ -134,7 +132,7 @@ func (r *valueReader) fromXML(form xmlForm) valueReader {
 	for _, d := range form.declarations {
 		scope = &xmlNSScope{parent: scope, prefix: d.prefix, uri: d.uri}
 	}
-	return valueReader{module: r.module, names: r.names.schema.names(r.module, scope), text: form.text}
+	return valueReader{module: r.module, names: r.names.schema.names(r.module, scope), in: rawInput{wire: rawText, text: form.text}}
 }
 
 // spell selects the forms in which the values are written that need it, once the whole tree
@@ -155,10 +153,11 @@ func (v *dataView) spell(roots []*node) error {
 	for i, inJSON := range searches[0] {
 		about := *inJSON.stored.details()
 		about.xml = &searches[1][i].selected().xml
+		about.jsonText = inJSON.selected().jsonText
 		if !v.schema.leafType(inJSON.leaf.schema).loose {
 			about.written = nil // no change of the tree makes a difference
 		}
-		*inJSON.stored = leafValue{token: inJSON.selected().token, about: &about}
+		*inJSON.stored = leafValue{val: inJSON.stored.val, about: &about}
 	}
 	return nil
 }
@@ -177,7 +176,7 @@ func (v *dataView) selectForms(roots []*node, searches []*formSearch) error {
 		again.forms, again.leaves = make(map[*leafValue]*form), make(map[*leafValue]*xnode)
 		open := false
 		for _, s := range searches {
-			if f := s.selected(); f.value.token != nil {
+			if f := s.selected(); !f.value.isZero() {
 				again.forms[s.stored] = f
 				open = open || f.value.details().readings != nil
 			}
@@ -258,8 +257,8 @@ func (v *dataView) formAt(s *formSearch, i int) (*form, error) {
 		if f.xml, ok = s.leaf.xmlFormAt(written, i); ok {
 			r = written.fromXML(f.xml)
 		}
-	} else if f.token, ok = s.leaf.jsonFormAt(written, i); ok {
-		r = written.fromJSON(f.token)
+	} else if f.jsonText, ok = s.leaf.jsonFormAt(written, i); ok {
+		r = written.fromJSON(f.jsonText)
 	}
 	if !ok {
 		return nil, nil
@@ -329,15 +328,15 @@ func ignoreMatcherError(err error) error {
 // jsonFormAt returns the form in JSON_IETF with the index i. A name of the own module can be
 // without the name of the module, also in the key of a path. The last one is as it was
 // written.
-func (v leafValue) jsonFormAt(written *valueReader, i int) (json.RawMessage, bool) {
+func (v leafValue) jsonFormAt(written *valueReader, i int) (string, bool) {
 	keys := 1 // that have two forms
 	if !v.isIdentity() {
 		keys = 0
-		v.jsonText(func(leafValue) bool { keys++; return false })
+		v.jsonText(written.module, func(leafValue) bool { keys++; return false })
 		keys = min(keys, maxKeyForms)
 	}
 	if i == 1<<keys {
-		return written.raw, written.raw != nil
+		return written.in.text, written.in.wire == rawJSONString
 	}
 	return v.jsonForm(written.module, uint(i)), i < 1<<keys
 }
@@ -348,23 +347,23 @@ const maxKeyForms = 6
 // jsonForm returns the form in which other tells for each name whether it is in its other
 // form: for an identity, that is with the name of the module, and for those in the keys of
 // a path, without. The value is that of a leaf in module m.
-func (v leafValue) jsonForm(m cambium.Module, other uint) json.RawMessage {
+func (v leafValue) jsonForm(m cambium.Module, other uint) string {
 	if v.isIdentity() {
-		id := v.details().identity
+		id := v.val.id
 		if other != 0 {
-			return jsonStringToken(identityQName(id))
+			return identityQName(id)
 		}
-		return jsonStringToken(identityText(id, m))
+		return identityText(id, m)
 	}
 	first := 0 // the keys that need a certain form come first, as most paths have no others that do
-	v.jsonText(func(key leafValue) bool {
+	v.jsonText(m, func(key leafValue) bool {
 		if isWritten(key) {
 			first++
 		}
 		return false
 	})
 	written, usual := 0, first
-	text, ok := v.jsonText(func(key leafValue) bool {
+	text, ok := v.jsonText(m, func(key leafValue) bool {
 		next := &usual
 		if isWritten(key) {
 			next = &written
@@ -375,23 +374,23 @@ func (v leafValue) jsonForm(m cambium.Module, other uint) json.RawMessage {
 	if !ok {
 		text = v.text()
 	}
-	return jsonStringToken(text)
+	return text
 }
 
 // jsonText returns the text of a key or path in JSON_IETF. bare tells which identities are
 // without the name of their module if they are of the module that the key is in. ok is
 // false if a key has both quotes.
-func (v leafValue) jsonText(bare func(leafValue) bool) (text string, ok bool) {
+func (v leafValue) jsonText(mod cambium.Module, bare func(leafValue) bool) (text string, ok bool) {
 	path := v.details().path
 	switch {
-	case v.isIdentity() && !bytes.ContainsRune(v.token, ':') && bare(v):
-		return xmlTextFromToken(v.token), true
+	case v.isIdentity() && v.val.id.Module() == mod && bare(v):
+		return v.val.id.Name(), true
 	case path == nil || path.nodes == nil:
 		return v.text(), true
 	}
 	valid := true
-	text, ok = writeJSONPath(path.nodes, func(key leafValue) string {
-		text, ok := key.jsonText(bare)
+	text, ok = writeJSONPath(path.nodes, func(pred iidValuePred) string {
+		text, ok := pred.value.jsonText(pred.leaf.Module(), bare)
 		valid = valid && ok
 		return text
 	})
@@ -402,7 +401,7 @@ func (v leafValue) jsonText(bare func(leafValue) bool) (text string, ok bool) {
 // case that another member type accepts the one before. One of the forms is as it was
 // written.
 func (v leafValue) xmlFormAt(written *valueReader, i int) (xmlForm, bool) {
-	if id := v.details().identity; v.isIdentity() && id.Module() == written.module {
+	if id := v.val.id; v.isIdentity() && id.Module() == written.module {
 		if i == 0 {
 			return xmlForm{text: id.Name()}, true
 		}
@@ -411,7 +410,7 @@ func (v leafValue) xmlFormAt(written *valueReader, i int) (xmlForm, bool) {
 	const numbers = 9
 	if scope, ok := written.names.scope.(*xmlNSScope); ok && i >= 2 {
 		if i == 2 {
-			return xmlForm{written.text, scope.declarations(written.text)}, true
+			return xmlForm{written.in.text, scope.declarations(written.in.text)}, true
 		}
 		i--
 	}

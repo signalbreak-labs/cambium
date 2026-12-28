@@ -4,11 +4,8 @@
 package datatree
 
 import (
-	"bytes"
 	"cmp"
-	"encoding/json"
 	"fmt"
-	"math/big"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,8 +24,8 @@ const maxNumericLexicalLen = 256
 // refers to.
 type leafType struct {
 	cambium.TypeInfo
-	members    []leafType     // of a union
-	identities []valueDetails // of the values that an identityref can have
+	members    []leafType         // of a union
+	identities []cambium.Identity // of the values that an identityref can have
 
 	// A value of these types needs an instance in the tree.
 	leafRef   *leafRef
@@ -74,9 +71,7 @@ func newLeafType(ti cambium.TypeInfo, m cambium.Module) leafType {
 	case cambium.ResolvedUnion:
 		t.members = unionMembers(r, m)
 	case cambium.ResolvedIdentityRef:
-		for _, id := range derivedFromAll(r.Bases()) {
-			t.identities = append(t.identities, valueDetails{identity: id})
-		}
+		t.identities = derivedFromAll(r.Bases())
 	case cambium.ResolvedInstanceIdentifier:
 		t.needsNode, t.loose = r.RequireInstance, true
 	}
@@ -152,9 +147,6 @@ func (t *leafType) linkMembers() {
 	for i := range t.members {
 		m := &t.members[i]
 		m.place, m.value.member = i+1, m
-		for j := range m.identities {
-			m.identities[j].member = m
-		}
 	}
 }
 
@@ -177,56 +169,33 @@ type valueReader struct {
 	module cambium.Module // of the leaf
 	names  valueNames
 
-	// The value as it is written: a JSON_IETF token, or else a text.
-	raw       json.RawMessage
-	text      string
+	// The value as it is written: either decoded from JSON_IETF or raw text
+	// (XML, schema default, or instance-identifier key).
+	in        rawInput
 	isDefault bool // the text is a default in a schema
 	isKey     bool // the text is the value of a key in an instance-identifier
 }
 
-// token returns the value as the JSON_IETF token of a type that is not a union or
-// leafref. The names in it stay as written.
-func (r *valueReader) token(ti cambium.TypeInfo) json.RawMessage {
-	if r.raw != nil {
-		return r.raw
-	}
-	if base := ti.Base(); base != cambium.BaseTypeIdentityRef && base != cambium.BaseTypeInstanceIdentifier {
-		r = r.withoutMarks()
-	}
-	if r.isDefault {
-		// Unlike an XML value, it may use hexadecimal or octal notation (RFC 7950 §9.2.1).
-		if i, ok := ti.Resolved().(cambium.ResolvedInt); ok {
-			if canonical, ok := cambium.CanonicalIntegerDefault(r.text, i.Kind); ok {
-				return jsonTokenFromIntegerText(canonical, i.Kind)
-			}
-		}
-	}
-	if base := ti.Base(); r.isKey && (base == cambium.BaseTypeBoolean || base == cambium.BaseTypeEmpty) && strings.TrimSpace(r.text) != r.text {
-		return jsonStringToken(r.text) // not valid, as white space counts between quotes
-	}
-	return tokenFromText(ti, r.text)
-}
-
 // withoutMarks returns the reader for a type that has no names (see mixedScope).
 func (r *valueReader) withoutMarks() *valueReader {
-	if !strings.Contains(r.text, ofNode) {
+	if r.in.wire != rawText || !strings.Contains(r.in.text, ofNode) {
 		return r // the usual case
 	}
 	plain := *r
-	plain.text = strings.ReplaceAll(r.text, ofNode, "")
+	plain.in.text = strings.ReplaceAll(r.in.text, ofNode, "")
 	return &plain
 }
 
-// readToken returns the canonical value of the leaf or leaf-list sn that has the
-// given JSON_IETF token.
-func (s *schemaSet) readToken(sn cambium.SchemaNodeRef, raw json.RawMessage) (leafValue, error) {
-	return s.readLeaf(sn, valueReader{names: s.names(sn.Module(), nil), raw: raw})
+// readJSON returns the canonical value of the leaf or leaf-list sn decoded from
+// a JSON_IETF scalar/value token.
+func (s *schemaSet) readJSON(sn cambium.SchemaNodeRef, in rawInput) (leafValue, error) {
+	return s.readLeaf(sn, valueReader{names: s.names(sn.Module(), nil), in: in})
 }
 
 // readText does the same for the text of an XML element. scope has the prefixes
 // that the names in the text can have.
 func (s *schemaSet) readText(sn cambium.SchemaNodeRef, text string, scope valueScope) (leafValue, error) {
-	return s.readLeaf(sn, valueReader{names: s.names(sn.Module(), scope), text: text})
+	return s.readLeaf(sn, valueReader{names: s.names(sn.Module(), scope), in: rawInput{wire: rawText, text: text}})
 }
 
 func (s *schemaSet) readLeaf(sn cambium.SchemaNodeRef, r valueReader) (leafValue, error) {
@@ -239,12 +208,12 @@ func (s *schemaSet) readLeaf(sn cambium.SchemaNodeRef, r valueReader) (leafValue
 	return v, nil
 }
 
-// read returns a value of type t in canonical form, or as it is written if it is
-// not valid for the type, so Validate still reports it that way. A value in a
-// union belongs to the first member type that it is valid for (RFC 7950 §9.12), or
-// to a later one if that type needs an instance that the tree does not have (see
-// valueDetails.readings). Without check, valid says nothing about types other than
-// identityref, instance-identifier and union.
+// read returns a value of type t in canonical form, or as an invalid Value when
+// it is not valid for the type, so Validate still reports it that way. A value
+// in a union belongs to the first member type that it is valid for (RFC 7950
+// §9.12), or to a later one if that type needs an instance that the tree does
+// not have (see valueDetails.readings). Without check, valid says nothing about
+// types other than identityref, instance-identifier and union.
 func (r *valueReader) read(t *leafType, check bool) (v leafValue, valid bool, err error) {
 	if t.members == nil {
 		v, valid, err := r.readAs(t, check)
@@ -260,10 +229,10 @@ func (r *valueReader) read(t *leafType, check bool) (v leafValue, valid bool, er
 		}
 		return t.ordered && !r.isKey && len(readings) > 0 || r.isAmbiguous(v, m, t.members[:m.place-1])
 	}
-	last := leafValue{token: r.token(t.TypeInfo)} // as it is written
-	var ref *leafRef                              // of the members now, if they are those of the union that it refers to
-	first := 0                                    // index of the first reading with one of them
-	var refText *string                           // that the other leaf has to have, once a member has given it
+	last := leafValue{val: invalidFromInput(r.in)} // as it is written
+	var ref *leafRef                               // of the members now, if they are those of the union that it refers to
+	first := 0                                     // index of the first reading with one of them
+	var refText *string                            // that the other leaf has to have, once a member has given it
 	for i := 0; i < len(t.members); {
 		m := &t.members[i]
 		if m.leafRef != ref || m.target == 0 {
@@ -323,7 +292,7 @@ func withTextOnly(readings []leafValue, first int) []leafValue {
 			}
 			about := *r.details()
 			about.textOnly = true
-			readings = append(readings, leafValue{token: r.token, about: &about})
+			readings = append(readings, leafValue{val: r.val, about: &about})
 		}
 	}
 	return readings
@@ -343,60 +312,175 @@ func firstReading(readings []leafValue) leafValue {
 	return readings[0]
 }
 
-// readAs does the same as read for a type that is not a union, but can be in one.
+// readAs parses r.in directly into a format-neutral typed Value for a type that
+// is not a union, though it may be a member of one.
 func (r *valueReader) readAs(t *leafType, check bool) (v leafValue, valid bool, err error) {
-	v.token = r.token(t.TypeInfo)
+	in := r.in
+	if base := t.Base(); base != cambium.BaseTypeIdentityRef && base != cambium.BaseTypeInstanceIdentifier {
+		in = r.withoutMarks().in
+	}
+	member := t.value.member
+	var memberAbout *valueDetails
+	if member != nil {
+		memberAbout = &t.value
+	}
 	switch t.Base() {
 	case cambium.BaseTypeIdentityRef:
-		if v.about = r.identity(t, v.token); v.about == nil {
-			return v, false, nil
-		}
-		v.token = jsonStringToken(identityText(v.about.identity, r.module))
-		return v, true, nil
-	case cambium.BaseTypeInstanceIdentifier:
-		text, ok := jsonStringValue(v.token)
+		id, ok := r.identity(t, in)
 		if !ok {
-			return v, false, nil
+			return leafValue{val: invalidFromInput(in)}, false, nil
 		}
-		path, valid, err := r.names.path(text)
-		if valid {
-			v = leafValue{token: jsonStringToken(path.text), about: &valueDetails{member: t.value.member, path: path}}
-			if _, isXML := r.names.scope.(*xmlNSScope); path.hasAmbiguousKeys() || isXML && path.open {
-				v = r.keep(v) // only the document tells what the prefixes of an unknown path mean
-			}
+		return leafValue{
+			val:   Value{kind: ValueIdentityref, str: identityQName(id), id: id},
+			about: memberAbout,
+		}, true, nil
+	case cambium.BaseTypeInstanceIdentifier:
+		if !isStringLikeWire(in.wire) {
+			return leafValue{val: invalidFromInput(in)}, false, nil
 		}
-		return v, valid, err
+		path, ok, err := r.names.path(in.text)
+		if !ok {
+			return leafValue{val: invalidFromInput(in)}, false, err
+		}
+		v = leafValue{
+			val:   Value{kind: ValueInstanceIdentifier, str: path.text},
+			about: &valueDetails{member: member, path: path},
+		}
+		if _, isXML := r.names.scope.(*xmlNSScope); path.hasAmbiguousKeys() || isXML && path.open {
+			v = r.keep(v) // only the document tells what the prefixes of an unknown path mean
+		}
+		return v, true, err
 	}
-	if check {
+
+	val, ok := parseNeutralValue(t.TypeInfo, in, r.isDefault, r.isKey)
+	if !ok {
+		return leafValue{val: invalidFromInput(in), about: memberAbout}, false, nil
+	}
+	if check && val.IsValid() {
 		var bad []string
-		if err := validateLeafValue(t.TypeInfo, v.token, "", &bad); err != nil || len(bad) > 0 {
-			return v, false, err
+		if err := validateValueConstraints(t.TypeInfo, val, "", &bad); err != nil || len(bad) > 0 {
+			return leafValue{val: invalidFromInput(in), about: memberAbout}, false, err
 		}
 	}
-	v.token = canonicalToken(t.TypeInfo, v.token)
-	if t.value.member != nil {
-		v.about = &t.value
-	}
-	return v, true, nil
+	return leafValue{val: val, about: memberAbout}, true, nil
 }
 
-// identity finds the identity that a value names, or returns nil.
-func (r *valueReader) identity(t *leafType, token json.RawMessage) *valueDetails {
-	name, ok := jsonStringValue(token)
-	if !ok {
-		return nil
+// parseNeutralValue parses in directly into a format-neutral typed Value for
+// non-union, non-identityref, non-instance-identifier YANG types.
+func parseNeutralValue(ti cambium.TypeInfo, in rawInput, isDefault, isKey bool) (Value, bool) {
+	switch r := ti.Resolved().(type) {
+	case cambium.ResolvedString:
+		if !isStringLikeWire(in.wire) {
+			return Value{}, false
+		}
+		return Value{kind: ValueStr, str: in.text}, true
+	case cambium.ResolvedBoolean:
+		if in.wire == rawJSONBool {
+			return Value{kind: ValueBool, boolean: in.text == "true"}, true
+		}
+		if in.wire == rawText {
+			s := in.text
+			if !isKey {
+				s = strings.TrimSpace(s)
+			}
+			if s == "true" || s == "false" {
+				return Value{kind: ValueBool, boolean: s == "true"}, true
+			}
+		}
+		return Value{}, false
+	case cambium.ResolvedEmpty:
+		if in.wire == rawJSONEmpty {
+			return Value{kind: ValueEmpty}, true
+		}
+		if in.wire == rawText {
+			if isKey && in.text != "" {
+				return Value{}, false
+			}
+			if strings.TrimSpace(in.text) == "" {
+				return Value{kind: ValueEmpty}, true
+			}
+		}
+		return Value{}, false
+	case cambium.ResolvedInt:
+		if in.wire == rawText {
+			s := in.text
+			if isDefault {
+				if canonical, ok := cambium.CanonicalIntegerDefault(s, r.Kind); ok {
+					s = canonical
+				}
+			}
+			s = strings.TrimSpace(s)
+			return parseYANGInt(s, r.Kind, false)
+		}
+		if integerJSONQuoted(r.Kind) {
+			if in.wire != rawJSONString {
+				return Value{}, false
+			}
+			return parseYANGInt(in.text, r.Kind, false)
+		}
+		if in.wire != rawJSONNumber {
+			return Value{}, false
+		}
+		return parseYANGInt(in.text, r.Kind, true)
+	case cambium.ResolvedDecimal64:
+		if !isStringLikeWire(in.wire) {
+			return Value{}, false
+		}
+		fd := int(r.FractionDigits().Value())
+		num, ok := parseDecimal64(in.text, fd)
+		if !ok {
+			return Value{}, false
+		}
+		return Value{kind: ValueDecimal64, dec: NewDecimal64(num, uint8(fd))}, true // #nosec G115 -- YANG fraction-digits is 1..18
+	case cambium.ResolvedEnumeration:
+		if !isStringLikeWire(in.wire) {
+			return Value{}, false
+		}
+		ev, ok := enumMemberValue(r.Values(), in.text)
+		if !ok {
+			return Value{}, false
+		}
+		return Value{kind: ValueEnum, str: in.text, i64: ev}, true
+	case cambium.ResolvedBits:
+		if !isStringLikeWire(in.wire) {
+			return Value{}, false
+		}
+		s, ok := canonicalBitsString(in.text, r.Values())
+		if !ok {
+			return Value{}, false
+		}
+		return Value{kind: ValueBits, str: s}, true
+	case cambium.ResolvedBinary:
+		if !isStringLikeWire(in.wire) {
+			return Value{}, false
+		}
+		decoded, err := decodeBinaryValue(in.text)
+		if err != nil {
+			return Value{}, false
+		}
+		return Value{kind: ValueBinary, str: in.text, b: decoded}, true
+	default:
+		// ResolvedUnknown or an unresolved/cyclic leafref: accept as opaque
+		// invalid-marked ValueKindNone so union matching and Validate do not false-flag.
+		return invalidFromInput(in), true
 	}
-	qualifier, local, ok := cutQualifier(name)
-	if !ok {
-		return nil
+}
+
+// identity finds the identity that a value names, or returns false.
+func (r *valueReader) identity(t *leafType, in rawInput) (cambium.Identity, bool) {
+	if !isStringLikeWire(in.wire) {
+		return cambium.Identity{}, false
 	}
-	for i := range t.identities {
-		id := t.identities[i].identity
+	qualifier, local, ok := cutQualifier(in.text)
+	if !ok {
+		return cambium.Identity{}, false
+	}
+	for _, id := range t.identities {
 		if id.Name() == local && r.names.mean(id.Module(), qualifier, r.module) {
-			return &t.identities[i]
+			return id, true
 		}
 	}
-	return nil
+	return cambium.Identity{}, false
 }
 
 // cutQualifier splits the name of an identity. ok is false if it has an empty
@@ -409,48 +493,6 @@ func cutQualifier(name string) (qualifier, local string, ok bool) {
 	return qualifier, local, qualifier != ""
 }
 
-// canonicalToken returns the canonical form of a leaf value token of type ti —
-// the RFC 7950 §9 canonical lexical form in its RFC 7951 encoding, which is
-// what libyang stores and prints — or raw unchanged when the value is not
-// valid for the type. The other types are canonical as they are parsed, or have
-// names that valueReader resolves.
-func canonicalToken(ti cambium.TypeInfo, raw json.RawMessage) json.RawMessage {
-	switch ti.Base() {
-	case cambium.BaseTypeString, cambium.BaseTypeBoolean, cambium.BaseTypeEmpty,
-		cambium.BaseTypeEnumeration, cambium.BaseTypeBinary:
-		return raw // skip resolving the type
-	}
-	switch r := ti.Resolved().(type) {
-	case cambium.ResolvedInt:
-		text, ok := integerText(raw, r.Kind)
-		if !ok || len(text) > maxNumericLexicalLen {
-			return raw
-		}
-		v, ok := new(big.Int).SetString(text, 10)
-		if !ok {
-			return raw
-		}
-		if integerJSONQuoted(r.Kind) {
-			return jsonStringToken(v.String())
-		}
-		return json.RawMessage(v.String())
-	case cambium.ResolvedDecimal64:
-		s, ok := jsonStringValue(raw)
-		if !ok {
-			return raw
-		}
-		fd := int(r.FractionDigits().Value())
-		if num, ok := parseDecimal64(s, fd); ok {
-			return jsonStringToken(formatDecimal64(num, fd))
-		}
-	case cambium.ResolvedBits:
-		if s, ok := canonicalBits(raw, r.Values()); ok {
-			return jsonStringToken(s)
-		}
-	}
-	return raw
-}
-
 // identityText returns the name of an identity in the value of a leaf in module m, which
 // needs the name of the module only if it is another one (RFC 7951 §6.8).
 func identityText(id cambium.Identity, m cambium.Module) string {
@@ -460,32 +502,53 @@ func identityText(id cambium.Identity, m cambium.Module) string {
 	return identityQName(id)
 }
 
-func (v leafValue) isIdentity() bool { return v.details().identity != cambium.Identity{} }
+func (v leafValue) isZero() bool { return v.val.kind == ValueKindNone && v.val.invalid == nil }
+
+func (v leafValue) isIdentity() bool { return v.val.kind == ValueIdentityref }
 
 // text returns the canonical form of a value, with the module name also for an identity
-// of the module that the leaf is in, as libyang keeps it. The token can have another
-// form (see spell).
+// of the module that the leaf is in, as libyang keeps it.
 func (v leafValue) text() string {
-	switch about := v.details(); {
-	case v.isIdentity():
-		return identityQName(about.identity)
-	case about.path != nil:
-		return about.path.text
+	if path := v.details().path; path != nil {
+		return path.text
 	}
-	return xmlTextFromToken(v.token)
+	return v.val.CanonicalString()
 }
 
 // key returns a text that is only the same for two values of one leaf or leaf-list
 // that are surely the same value.
 func (v leafValue) key() string {
 	place := strconv.Itoa(v.memberPlace()) + ":"
-	switch path := v.details().path; {
-	case path != nil:
+	if path := v.details().path; path != nil {
 		return place + path.text + path.key()
-	case bytes.HasPrefix(v.token, []byte(`"`)):
-		return place + `"` + v.text() // one text can have several tokens
 	}
-	return place + string(v.token)
+	val := v.val
+	switch val.kind {
+	case ValueInt8, ValueInt16, ValueInt32, ValueInt64:
+		return place + strconv.FormatInt(val.i64, 10)
+	case ValueUint8, ValueUint16, ValueUint32, ValueUint64:
+		return place + strconv.FormatUint(val.u64, 10)
+	case ValueDecimal64:
+		return place + `"` + val.dec.String()
+	case ValueBool:
+		return place + strconv.FormatBool(val.boolean)
+	case ValueEmpty:
+		return place + "[null]"
+	case ValueIdentityref:
+		return place + `"` + identityQName(val.id)
+	case ValueStr, ValueBinary, ValueBits, ValueEnum, ValueInstanceIdentifier:
+		return place + `"` + val.str
+	case ValueKindNone:
+		if val.invalid == nil {
+			return place
+		}
+		if isStringLikeWire(val.invalid.wire) {
+			return place + `"` + val.invalid.text
+		}
+		return place + val.invalid.jsonRaw
+	default:
+		return place
+	}
 }
 
 // memberPlace returns the place of the member type among those of the union, from 1,
@@ -550,14 +613,10 @@ func formatDecimal64(num int64, fractionDigits int) string {
 	return sign + digits[:cut] + "." + frac
 }
 
-// canonicalBits returns a bits value with its bit names in ascending position
-// order separated by single spaces (RFC 7950 §9.7.3), or false when it names
-// an undefined or duplicate bit.
-func canonicalBits(raw json.RawMessage, values []cambium.EnumValue) (string, bool) {
-	s, ok := jsonStringValue(raw)
-	if !ok {
-		return "", false
-	}
+// canonicalBitsString returns a bits value with its bit names in ascending
+// position order separated by single spaces (RFC 7950 §9.7.3), or false when
+// it names an undefined or duplicate bit.
+func canonicalBitsString(s string, values []cambium.EnumValue) (string, bool) {
 	type bit struct {
 		name string
 		pos  uint64

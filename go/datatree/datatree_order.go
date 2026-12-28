@@ -6,9 +6,7 @@ package datatree
 import (
 	"bytes"
 	"cmp"
-	"encoding/json"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/signalbreak-labs/cambium/go/cambium"
@@ -199,103 +197,70 @@ func compareSparseBitmaps(a, b []uint64) int {
 // leafref (see realType).
 func (v leafValue) orderKey(ti cambium.TypeInfo) orderKey {
 	if m := v.details().member; m != nil {
-		k := valueOrderKey(m.TypeInfo, v.token)
+		k := neutralOrderKey(v.val, m.TypeInfo)
 		k.member = m.place
 		return k
 	}
 	if ti.Base() == cambium.BaseTypeUnion {
-		return orderKey{b: v.token}
+		return orderKey{b: invalidOrderBytes(v.val)}
 	}
-	return valueOrderKey(ti, v.token)
+	return neutralOrderKey(v.val, ti)
 }
 
-// valueOrderKey does the same for a type that is not a union either.
-func valueOrderKey(ti cambium.TypeInfo, raw json.RawMessage) orderKey {
-	invalid := orderKey{b: raw}
-	switch r := ti.Resolved().(type) {
-	case cambium.ResolvedInt:
-		text, ok := integerText(raw, r.Kind)
-		if !ok || len(text) > maxNumericLexicalLen {
-			return invalid
-		}
-		if unsignedIntKind(r.Kind) {
-			u, err := strconv.ParseUint(text, 10, 64)
-			if err != nil {
-				return invalid
-			}
-			return orderKey{valid: true, kind: orderUnsigned, u: u}
-		}
-		i, err := strconv.ParseInt(text, 10, 64)
-		if err != nil {
-			return invalid
-		}
-		return orderKey{valid: true, kind: orderSigned, i: i}
-	case cambium.ResolvedDecimal64:
-		s, ok := jsonStringValue(raw)
-		if !ok {
-			return invalid
-		}
-		num, ok := parseDecimal64(s, int(r.FractionDigits().Value()))
-		if !ok {
-			return invalid
-		}
-		return orderKey{valid: true, kind: orderSigned, i: num}
-	case cambium.ResolvedBoolean:
-		var v bool
-		if json.Unmarshal(raw, &v) != nil {
-			return invalid
-		}
-		if v {
-			return orderKey{valid: true, kind: orderSigned, i: 1}
-		}
-		return orderKey{valid: true, kind: orderSigned}
-	case cambium.ResolvedEnumeration:
-		s, ok := jsonStringValue(raw)
-		if !ok {
-			return invalid
-		}
-		for _, v := range r.Values() {
-			if v.Name() == s {
-				return orderKey{valid: true, kind: orderSigned, i: v.Value()}
-			}
-		}
-		return invalid
-	case cambium.ResolvedBits:
-		bits, ok := bitsOrderBitmap(raw, r.Values())
-		if !ok {
-			return invalid
-		}
-		return orderKey{valid: true, kind: orderBits, bits: bits}
-	case cambium.ResolvedBinary:
-		s, ok := jsonStringValue(raw)
-		if !ok {
-			return invalid
-		}
-		data, err := decodeBinaryValue(s)
-		if err != nil {
-			return invalid
-		}
-		return orderKey{valid: true, kind: orderSizedBytes, b: data}
-	case cambium.ResolvedIdentityRef:
-		// libyang compares the identity names only, not their modules.
-		s, ok := jsonStringValue(raw)
-		if !ok {
-			return invalid
-		}
-		if _, local, qualified := strings.CutLast(s, ":"); qualified {
-			s = local
-		}
-		return orderKey{valid: true, kind: orderBytes, b: []byte(s)}
-	case cambium.ResolvedString, cambium.ResolvedInstanceIdentifier:
-		s, ok := jsonStringValue(raw)
-		if !ok {
-			return invalid
-		}
-		return orderKey{valid: true, kind: orderBytes, b: []byte(s)}
-	case cambium.ResolvedEmpty:
-		return orderKey{valid: true, kind: orderBytes}
+func invalidOrderBytes(val Value) []byte {
+	if val.invalid == nil {
+		return nil
 	}
-	return orderKey{valid: true, kind: orderBytes, b: raw}
+	if val.invalid.jsonRaw != "" {
+		return []byte(val.invalid.jsonRaw)
+	}
+	return []byte(val.invalid.text)
+}
+
+// neutralOrderKey computes the canonical-order key directly from a typed Value
+// without re-parsing JSON tokens.
+func neutralOrderKey(val Value, ti cambium.TypeInfo) orderKey {
+	switch val.kind {
+	case ValueInt8, ValueInt16, ValueInt32, ValueInt64:
+		return orderKey{valid: true, kind: orderSigned, i: val.i64}
+	case ValueUint8, ValueUint16, ValueUint32, ValueUint64:
+		return orderKey{valid: true, kind: orderUnsigned, u: val.u64}
+	case ValueDecimal64:
+		return orderKey{valid: true, kind: orderSigned, i: val.dec.raw}
+	case ValueBool:
+		var b int64
+		if val.boolean {
+			b = 1
+		}
+		return orderKey{valid: true, kind: orderSigned, i: b}
+	case ValueEnum:
+		return orderKey{valid: true, kind: orderSigned, i: val.i64}
+	case ValueBits:
+		if r, ok := ti.Resolved().(cambium.ResolvedBits); ok {
+			bits, ok := bitsOrderBitmap(val.str, r.Values())
+			if !ok {
+				return orderKey{b: []byte(val.str)}
+			}
+			return orderKey{valid: true, kind: orderBits, bits: bits}
+		}
+		return orderKey{b: []byte(val.str)}
+	case ValueBinary:
+		return orderKey{valid: true, kind: orderSizedBytes, b: val.b}
+	case ValueIdentityref:
+		// libyang compares the identity names only, not their modules.
+		return orderKey{valid: true, kind: orderBytes, b: []byte(val.id.Name())}
+	case ValueStr, ValueInstanceIdentifier:
+		return orderKey{valid: true, kind: orderBytes, b: []byte(val.str)}
+	case ValueEmpty:
+		return orderKey{valid: true, kind: orderBytes}
+	case ValueKindNone:
+		if _, isUnknown := ti.Resolved().(cambium.ResolvedUnknown); isUnknown {
+			return orderKey{valid: true, kind: orderBytes, b: invalidOrderBytes(val)}
+		}
+		return orderKey{b: invalidOrderBytes(val)}
+	default:
+		return orderKey{valid: true, kind: orderBytes, b: invalidOrderBytes(val)}
+	}
 }
 
 func unsignedIntKind(kind cambium.IntKind) bool {
@@ -310,11 +275,7 @@ func unsignedIntKind(kind cambium.IntKind) bool {
 // bitsOrderBitmap returns the set bits of a bits value as a sparse
 // little-endian bitmap (nonzero bytes as index<<8|byte, ascending), the layout
 // libyang compares with memcmp.
-func bitsOrderBitmap(raw json.RawMessage, values []cambium.EnumValue) ([]uint64, bool) {
-	s, ok := jsonStringValue(raw)
-	if !ok {
-		return nil, false
-	}
+func bitsOrderBitmap(s string, values []cambium.EnumValue) ([]uint64, bool) {
 	byteOf := make(map[uint64]uint64)
 	seen := make(map[string]bool)
 	for name := range strings.SplitSeq(s, " ") {
