@@ -139,11 +139,12 @@ func (n NodeRef) Siblings() (DataSiblings, error) {
 	}
 	var raw []*node
 	parent := n.target.parent
-	if parent == nil {
+	switch {
+	case parent == nil:
 		raw = n.tree.roots
-	} else if parent.node.kind == kindList {
+	case parent.node.kind == kindList:
 		raw = parent.node.entries[parent.elemIdx]
-	} else {
+	default:
 		raw = parent.node.children
 	}
 	return DataSiblings{tree: n.tree, gen: n.gen, targets: expandTargets(parent, raw)}, nil

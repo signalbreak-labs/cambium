@@ -72,6 +72,11 @@ func (t *Tree) NewPath(path string, value *string, opts NewPathOpts) (NodeAddr, 
 			if !ok {
 				entry := buildNewListEntry(t.schema, step.schema, step.keys, t.opType)
 				dn.entries = append(dn.entries, entry)
+				if len(dn.entryAnnots) > 0 {
+					for len(dn.entryAnnots) < len(dn.entries) {
+						dn.entryAnnots = append(dn.entryAnnots, nil)
+					}
+				}
 				sortSystemOrdered(step.schema, dn)
 				idx, _ = findListEntryIndex(dn, step)
 			}
@@ -84,8 +89,13 @@ func (t *Tree) NewPath(path string, value *string, opts NewPathOpts) (NodeAddr, 
 			}
 		case kindLeafList:
 			idx := findLeafListValueIndex(dn, leafVal)
-			if idx < 0 || !step.schema.RepresentsConfigurationData() && !step.hasLeafListPred {
+			if idx < 0 || (!step.schema.RepresentsConfigurationData() && !step.hasLeafListPred) {
 				dn.values = append(dn.values, leafVal)
+				if len(dn.valueAnnots) > 0 {
+					for len(dn.valueAnnots) < len(dn.values) {
+						dn.valueAnnots = append(dn.valueAnnots, nil)
+					}
+				}
 				dn.added = false
 				sortSystemOrdered(step.schema, dn)
 				idx = findLastLeafListValueIndex(dn, leafVal)

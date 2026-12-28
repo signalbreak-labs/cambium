@@ -515,6 +515,67 @@ func TestDuplicateDeepClonesOpaqueAndIsolatesSchemaCaches(t *testing.T) {
 	}
 }
 
+func TestNewPathPreservesAnnotationsOnSystemOrderedSort(t *testing.T) {
+	mods := buildModuleSet(t, "ietf-yang-metadata", ietfYangMetadataYANG, "annsort", `module annsort {
+		yang-version 1.1;
+		namespace "urn:annsort";
+		prefix as;
+		import ietf-yang-metadata { prefix md; }
+		md:annotation note { type string; }
+		container top {
+			list item {
+				key "id";
+				leaf id { type string; }
+			}
+			leaf-list tag {
+				type string;
+			}
+		}
+	}`)
+	tree, err := datatree.ParseModules(mods, datatree.FormatJSONIETF, []byte(
+		`{"annsort:top":{"item":[{"@":{"annsort:note":"z-entry"},"id":"z"}],"tag":["z"],"@tag":[{"annsort:note":"z-tag"}]}}`,
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tree.NewPath("/annsort:top/item[id='a']", nil, datatree.NewPathOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tree.NewPath("/annsort:top/tag", strPtr("a"), datatree.NewPathOpts{}); err != nil {
+		t.Fatal(err)
+	}
+
+	itemA, err := tree.Get("/annsort:top/item[id='a']")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if anns, err := itemA.Annotations(); err != nil || len(anns) != 0 {
+		t.Fatalf("item[a] annotations = (%v, %v), want empty", anns, err)
+	}
+	itemZ, err := tree.Get("/annsort:top/item[id='z']")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if anns, err := itemZ.Annotations(); err != nil || len(anns) != 1 || anns[0].Value().CanonicalString() != "z-entry" {
+		t.Fatalf("item[z] annotations = (%v, %v), want [z-entry]", anns, err)
+	}
+
+	tagA, err := tree.Get("/annsort:top/tag[.='a']")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if anns, err := tagA.Annotations(); err != nil || len(anns) != 0 {
+		t.Fatalf("tag[a] annotations = (%v, %v), want empty", anns, err)
+	}
+	tagZ, err := tree.Get("/annsort:top/tag[.='z']")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if anns, err := tagZ.Annotations(); err != nil || len(anns) != 1 || anns[0].Value().CanonicalString() != "z-tag" {
+		t.Fatalf("tag[z] annotations = (%v, %v), want [z-tag]", anns, err)
+	}
+}
+
 func hasRuleCode(err error, want cambium.RuleCode) bool {
 	var ce *cambium.Error
 	return errors.As(err, &ce) && ce.RuleCode() == want
