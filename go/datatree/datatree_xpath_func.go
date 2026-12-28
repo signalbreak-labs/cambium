@@ -240,7 +240,7 @@ func (ev *evaluator) evalDerivedFrom(value, name xval, orSelf bool) (xval, error
 	for _, n := range value.ns {
 		if n.open != nil {
 			unknown = ev.unknownUntil(&n.open.question)
-		} else if id := n.details().identity; n.isIdentity() && (orSelf && id == target || derivedFrom(id, target)) {
+		} else if id := n.val.id; n.isIdentity() && (orSelf && id == target || derivedFrom(id, target)) {
 			return boolVal(true), nil
 		}
 	}
@@ -257,7 +257,7 @@ func (ev *evaluator) identityOf(name xval) (cambium.Identity, bool, error) {
 			n = n.parent
 		}
 		if n != nil && n.inUse == nil && n.open == nil && n.isIdentity() {
-			return n.details().identity, true, nil
+			return n.val.id, true, nil
 		}
 		if err == nil {
 			name, err = ev.scalar(name)

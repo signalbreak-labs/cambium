@@ -203,7 +203,7 @@ func (v *validator) checkLeafRef(n *xnode, ref *leafRef, path string) error {
 	case err != nil:
 		return fmt.Errorf("%s: cannot evaluate leafref path %q: %w", path, ref.text, err)
 	case found == missing:
-		v.report("%s: leafref value %s has no matching instance at path %q", path, n.token, ref.text)
+		v.report("%s: leafref value %s has no matching instance at path %q", path, encodeLeafJSON(n.leafValue, n.schema), ref.text)
 	}
 	return nil
 }
@@ -375,7 +375,7 @@ func checkListKeys(sn cambium.SchemaNodeRef, dn *node, path string, out *[]strin
 				complete = false
 				continue
 			}
-			tuple = append(tuple, string(kn.value.token))
+			tuple = append(tuple, string(encodeLeafJSON(kn.value, k)))
 			joined.WriteString(kn.value.key() + "\x00")
 		}
 		if !complete {

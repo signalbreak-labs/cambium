@@ -4,11 +4,11 @@
 > development targets `datatree` while the cgo
 > [libyang backend](data-tree-libyang.md) is **deprecated (frozen)** pending
 > removal at parity ([ADR 0007](../adr/0007-deprecate-libyangbackend-focus-datatree.md)).
-> `datatree` is still under active development: its public API and its internal
-> value representation **will change** — a raw-JSON-token representation is being
-> reworked into a neutral value model — and its feature scope is still narrower
-> than the frozen backend. **Do not depend on its API in production yet.** Status
-> and milestones are tracked in the [roadmap](../contributing/roadmap.md).
+> `datatree` is still under active development: its public API is still evolving
+> as it moves through the roadmap toward full parity, and its feature scope is
+> still narrower than the frozen backend. **Do not depend on its API in
+> production yet.** Status and milestones are tracked in the
+> [roadmap](../contributing/roadmap.md).
 
 The `datatree` package is a generic data tree for YANG instance data that needs
 **no libyang and no cgo**. It parses a document against a Cambium schema into an
@@ -116,10 +116,11 @@ A parsed `*Tree` exposes its data as ordered `Node` values:
   module in name order when they come from several modules).
 - `Find(path) (Node, bool)` — a slash-path lookup.
 - On a `Node`: `Name()`, `Module()`, the kind predicates (`IsLeaf()`,
-  `IsLeafList()`, `IsContainer()`, `IsList()`), `LeafValue()` for a leaf's value,
-  `LeafListValues()` for a leaf-list's ordered values, `Children()` for a
-  container's ordered children, and `Entries()` for a list's entries (each with
-  keys first).
+  `IsLeafList()`, `IsContainer()`, `IsList()`), `Value()` / `Values()` for
+  format-neutral typed values (`ValueKind`, `Decimal64`, `Equal`,
+  `CanonicalString`), `LeafValue()` / `LeafListValues()` for canonical JSON_IETF
+  token strings, `Children()` for a container's ordered children, and
+  `Entries()` for a list's entries (each with keys first).
 
 ## Values and canonical order
 
@@ -127,12 +128,19 @@ Leaf values are held in their canonical form, as libyang stores them, whichever
 format and lexical form they arrive in: decimal64 `45.50` becomes `45.5` (and `0`
 becomes `0.0`), integers lose signs and leading zeros (`"+007"` is `"7"`), bits are
 listed in position order, and an identityref naming one of the leaf's own
-module's identities drops its module qualifier (RFC 7951 §6.8). In a union, an identityref
-or instance-identifier can have another form, so that it is read as the same member type
-again (see [unions](#unions)). `LeafValue` and `LeafListValues`
-return these JSON_IETF tokens. A value that is invalid for its type is
-kept exactly as written, so `Validate` reports it. Integer and decimal64 text
-longer than 256 characters is rejected as invalid before any numeric parsing.
+module's identities drops its module qualifier (RFC 7951 §6.8). In a union, an identityref or instance-identifier can have another form, so
+that it is read as the same member type again (see [unions](#unions)).
+`Value()` and `Values()` return format-neutral typed `Value` structs
+(`ValueKind`, `Decimal64`, `Int8`..`Int64`, `Uint8`..`Uint64`, `Bool`, `Empty`,
+`Str`, `Binary`, `Enum`, `Bits`, `Identityref`, `Identity`,
+`InstanceIdentifier`, `CanonicalString`, `Equal`). `LeafValue()` and
+`LeafListValues()` encode those values as canonical JSON_IETF tokens (matching
+libyang's JSON control-character escaping: `\"`, `\\`, `\r`, `\t`, uppercase
+`\u00XX` for other ASCII controls and DEL, and literal UTF-8). A value that is
+invalid for its type is returned with `Kind() == ValueKindNone` and
+`IsValid() == false`, keeping its original input so `Validate` reports it.
+Integer and decimal64 text longer than 256 characters is rejected as invalid
+before any numeric parsing.
 
 Values that name other modules convert at the format boundary:
 
@@ -420,10 +428,9 @@ several modules. It does **not** yet handle:
   the main module, so a prefix that both use for two different modules can give the identity
   of the wrong one. An expression has the prefixes of the submodule.
 
-In addition, leaf values are currently held as raw JSON tokens with XML conversion
-layered on top; the planned neutral value-representation refactor will change the
-internal model and the public surface that exposes leaf values. Treat any code
-against `datatree` as needing revision when that lands.
+Leaf values are now stored as format-neutral typed `Value` structs, with JSON_IETF
+and XML encoding/decoding isolated at the format codecs. Opaque
+`anydata`/`anyxml` content still remains raw compact JSON pending Phase 3.
 
 ## See also
 

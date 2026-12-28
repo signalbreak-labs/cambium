@@ -21,9 +21,9 @@
 // modules in name order, as libyang orders them.
 //
 // JSON_IETF (RFC 7951) and XML round-trip containers, leaves, leaf-lists, and
-// lists. Leaf values are held as canonical JSON_IETF tokens (RFC 7950 canonical
-// forms, as libyang stores them), with type-aware validation and XML text
-// conversion layered on that representation; identityref and
+// lists. Leaf values are held as format-neutral typed Values (canonical RFC 7950
+// forms, as libyang stores them), with JSON_IETF and XML encoding/decoding kept
+// strictly at the format codecs; identityref and
 // instance-identifier prefixes are converted between XML namespace prefixes
 // and JSON_IETF module names at the format boundary. choice and case nodes
 // have no data node of their own, so a case's data sits flattened among its
@@ -96,11 +96,11 @@ type node struct {
 	anyFormat Format
 }
 
-// leafValue is a leaf or leaf-list value: its canonical token, and what that
-// token does not tell about the value as it was written (see valueReader).
+// leafValue is a leaf or leaf-list value: its format-neutral typed Value, and
+// what that Value does not tell about the value as it was written (see valueReader).
 type leafValue struct {
-	token json.RawMessage // normalized to compact JSON (see canonicalToken)
-	about *valueDetails   // nil for most values, which keeps them small
+	val   Value
+	about *valueDetails // nil for most values, which keeps them small
 }
 
 type valueDetails struct {
@@ -112,8 +112,7 @@ type valueDetails struct {
 	// member type there is (see withTextOnly).
 	textOnly bool
 
-	identity cambium.Identity // that the value names, or the zero Identity
-	path     *instancePath    // of an instance-identifier, or nil
+	path *instancePath // of an instance-identifier, or nil
 
 	// readings has the values that the text can mean if the tree decides which one
 	// counts (see dataView.settle), in the order of the members of the union. The last one
@@ -122,11 +121,12 @@ type valueDetails struct {
 	readings []leafValue
 
 	// written is the value as it was written, or nil if the usual form of the value is
-	// surely read as the same value. Else xml is the form in XML that is, and the token
-	// has the one in JSON_IETF (see spell). It is also nil once no change of the tree can
-	// make a difference to these forms.
-	written *valueReader
-	xml     *xmlForm
+	// surely read as the same value. Else xml is the form in XML that is, and jsonText
+	// holds the JSON_IETF string override (see spell). It is also nil once no change of
+	// the tree can make a difference to these forms.
+	written  *valueReader
+	xml      *xmlForm
+	jsonText string
 }
 
 var noDetails valueDetails
@@ -277,11 +277,11 @@ func (s *schemaSet) parseNode(sn cambium.SchemaNodeRef, raw json.RawMessage) (*n
 	switch {
 	case sn.IsLeaf():
 		n.kind = kindLeaf
-		v, err := compactJSON(raw)
+		in, err := decodeJSONRawInput(raw)
 		if err != nil {
 			return nil, fmt.Errorf("datatree: leaf %q: %w", sn.Name(), err)
 		}
-		if n.value, err = s.readToken(sn, v); err != nil {
+		if n.value, err = s.readJSON(sn, in); err != nil {
 			return nil, err
 		}
 	case sn.IsLeafList():
@@ -291,11 +291,11 @@ func (s *schemaSet) parseNode(sn cambium.SchemaNodeRef, raw json.RawMessage) (*n
 			return nil, fmt.Errorf("datatree: leaf-list %q: %w", sn.Name(), err)
 		}
 		for _, e := range elems {
-			v, err := compactJSON(e)
+			in, err := decodeJSONRawInput(e)
 			if err != nil {
 				return nil, fmt.Errorf("datatree: leaf-list %q element: %w", sn.Name(), err)
 			}
-			value, err := s.readToken(sn, v)
+			value, err := s.readJSON(sn, in)
 			if err != nil {
 				return nil, err
 			}
@@ -434,14 +434,14 @@ func writeMemberName(b *bytes.Buffer, n *node, parentModule string) {
 func writeValue(b *bytes.Buffer, n *node) error {
 	switch n.kind {
 	case kindLeaf:
-		b.Write(n.value.token)
+		b.Write(encodeLeafJSON(n.value, n.schema))
 	case kindLeafList:
 		b.WriteByte('[')
 		for i, v := range n.values {
 			if i > 0 {
 				b.WriteByte(',')
 			}
-			b.Write(v.token)
+			b.Write(encodeLeafJSON(v, n.schema))
 		}
 		b.WriteByte(']')
 	case kindContainer:
@@ -472,6 +472,37 @@ func compactJSON(raw json.RawMessage) (json.RawMessage, error) {
 		return nil, err
 	}
 	return json.RawMessage(b.Bytes()), nil
+}
+
+// decodeJSONRawInput decodes one compact JSON scalar/value token into a neutral
+// rawInput at the JSON codec boundary so downstream value logic never imports
+// encoding/json.
+func decodeJSONRawInput(raw json.RawMessage) (rawInput, error) {
+	compact, err := compactJSON(raw)
+	if err != nil {
+		return rawInput{}, err
+	}
+	s := string(compact)
+	switch {
+	case len(s) == 0:
+		return rawInput{wire: rawJSONOther}, nil
+	case s[0] == '"':
+		var decoded string
+		if err := json.Unmarshal(compact, &decoded); err != nil {
+			return rawInput{}, err
+		}
+		return rawInput{wire: rawJSONString, text: decoded, jsonRaw: s}, nil
+	case s == "true" || s == "false":
+		return rawInput{wire: rawJSONBool, text: s, jsonRaw: s}, nil
+	case s == "[null]":
+		return rawInput{wire: rawJSONEmpty, text: "", jsonRaw: s}, nil
+	case s == "null":
+		return rawInput{wire: rawJSONNull, text: "null", jsonRaw: s}, nil
+	case s[0] == '-' || (s[0] >= '0' && s[0] <= '9'):
+		return rawInput{wire: rawJSONNumber, text: s, jsonRaw: s}, nil
+	default:
+		return rawInput{wire: rawJSONOther, text: s, jsonRaw: s}, nil
+	}
 }
 
 func splitArray(raw json.RawMessage) ([]json.RawMessage, error) {

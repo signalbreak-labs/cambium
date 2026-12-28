@@ -60,30 +60,55 @@ func (nd Node) AnyValue() (string, bool) {
 	return string(nd.n.anyRaw), true
 }
 
+// Value returns a leaf's format-neutral typed value, and false if the node is
+// not a leaf. Invalid values parsed for deferred Validate reporting return
+// (v, true) with v.Kind() == ValueKindNone and v.IsValid() == false.
+func (nd Node) Value() (Value, bool) {
+	if nd.n.kind != kindLeaf {
+		return Value{}, false
+	}
+	return nd.n.value.val, true
+}
+
+// Values returns a leaf-list's format-neutral typed values in order (canonical
+// value order for an ordered-by system configuration leaf-list, input order
+// otherwise), or nil if the node is not a leaf-list.
+func (nd Node) Values() []Value {
+	if nd.n.kind != kindLeafList {
+		return nil
+	}
+	out := make([]Value, len(nd.n.values))
+	for i, v := range nd.n.values {
+		out[i] = v.val
+	}
+	return out
+}
+
 // LeafValue returns a leaf's value as its JSON_IETF token, in canonical form
 // whatever format it was parsed from (e.g. `"hi"`, `7`, `true`, or `"45.5"` for
-// a decimal64 written 45.50), and false if the node is not a leaf. A value
-// that is invalid for its type is kept as written. If a union has a leafref or
-// instance-identifier that needs an instance, the form is that of the member which
-// accepts the value in the tree as it was last parsed, validated or given defaults.
+// a decimal64 written 45.50), and false if the node is not a leaf. Prefer
+// Value() for format-neutral typed access. A value that is invalid for its type
+// is kept as written. If a union has a leafref or instance-identifier that needs
+// an instance, the form is that of the member which accepts the value in the
+// tree as it was last parsed, validated or given defaults.
 func (nd Node) LeafValue() (string, bool) {
 	if nd.n.kind != kindLeaf {
 		return "", false
 	}
-	return string(nd.n.value.token), true
+	return string(encodeLeafJSON(nd.n.value, nd.n.schema)), true
 }
 
 // LeafListValues returns a leaf-list's values in order (canonical value order
 // for an ordered-by system configuration leaf-list, input order otherwise),
 // each as its JSON_IETF token like LeafValue; nil if the node is not a
-// leaf-list.
+// leaf-list. Prefer Values() for format-neutral typed access.
 func (nd Node) LeafListValues() []string {
 	if nd.n.kind != kindLeafList {
 		return nil
 	}
 	out := make([]string, len(nd.n.values))
 	for i, v := range nd.n.values {
-		out[i] = string(v.token)
+		out[i] = string(encodeLeafJSON(v, nd.n.schema))
 	}
 	return out
 }

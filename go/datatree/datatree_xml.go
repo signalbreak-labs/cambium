@@ -5,25 +5,19 @@ package datatree
 
 import (
 	"bytes"
-	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/signalbreak-labs/cambium/go/cambium"
 )
 
-// XML (de)serialization. The tree's internal leaf representation is the JSON_IETF
-// token (see datatree.go), so XML parsing converts element text into that token
-// using the leaf's resolved type, and XML serialization converts the token back
-// to element text by inspecting the token. This keeps one canonical internal
-// form, so a tree parsed from either format serializes to both and validates the
-// same way. Element order, list keys-first, and leaf-list/list order follow the
-// same ordered rules as JSON.
+// XML (de)serialization. Parsing decodes element text directly into neutral
+// typed Values (see datatree_value.go), and serialization renders those Values
+// back to element text and in-scope xmlns declarations. Element order, list
+// keys-first, and leaf-list/list order follow the same ordered rules as JSON.
 
 // --- parse -------------------------------------------------------------------
 
@@ -299,59 +293,6 @@ func requireSingleXML(sn cambium.SchemaNodeRef, group []*xmlElem) error {
 	return fmt.Errorf("datatree: duplicate XML element %q in namespace %q", sn.Name(), sn.Namespace())
 }
 
-// tokenFromText converts a lexical value — XML element text, a schema default, or
-// the value of a key in an instance-identifier — to the JSON_IETF token of type ti.
-// The names in it stay as written.
-func tokenFromText(ti cambium.TypeInfo, text string) json.RawMessage {
-	switch ti.Base() {
-	case cambium.BaseTypeBoolean:
-		if s := strings.TrimSpace(text); s == "true" || s == "false" {
-			return json.RawMessage(s)
-		}
-	case cambium.BaseTypeEmpty:
-		if strings.TrimSpace(text) == "" {
-			return json.RawMessage("[null]")
-		}
-	default:
-		if r, ok := ti.Resolved().(cambium.ResolvedInt); ok {
-			return jsonTokenFromIntegerText(text, r.Kind)
-		}
-	}
-	return jsonStringToken(text)
-}
-
-func jsonTokenFromIntegerText(text string, kind cambium.IntKind) json.RawMessage {
-	s := strings.TrimSpace(text)
-	if len(s) > maxNumericLexicalLen {
-		// Too long to be any YANG integer: keep it unparsed (no math/big work)
-		// in the shape Validate expects, so it is reported by length.
-		if integerJSONQuoted(kind) || !jsonIntegerNumberLexical.MatchString(s) {
-			return jsonStringToken(s)
-		}
-		return json.RawMessage(s)
-	}
-	v, ok := new(big.Int).SetString(s, 10)
-	if !ok {
-		return jsonStringToken(text)
-	}
-	if integerJSONQuoted(kind) {
-		return jsonStringToken(v.String())
-	}
-	return json.RawMessage(v.String())
-}
-
-// jsonStringToken encodes s as a JSON string token. <, > and & stay literal
-// (no HTML escaping), as in libyang's JSON output and in JSON_IETF input.
-func jsonStringToken(s string) json.RawMessage {
-	var b bytes.Buffer
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(s); err != nil {
-		return json.RawMessage(`""`)
-	}
-	return json.RawMessage(bytes.TrimSuffix(b.Bytes(), []byte("\n")))
-}
-
 // --- serialize ---------------------------------------------------------------
 
 func (t *Tree) serializeXML() ([]byte, error) {
@@ -367,11 +308,11 @@ func (t *Tree) serializeXML() ([]byte, error) {
 func writeXMLNode(b *bytes.Buffer, n *node, parentNS string) error {
 	switch n.kind {
 	case kindLeaf:
-		text, decls := xmlLeafText(n.value)
+		text, decls := xmlLeafText(n.value, n.schema.Module())
 		writeXMLLeaf(b, n, parentNS, text, decls)
 	case kindLeafList:
 		for _, v := range n.values {
-			text, decls := xmlLeafText(v)
+			text, decls := xmlLeafText(v, n.schema.Module())
 			writeXMLLeaf(b, n, parentNS, text, decls)
 		}
 	case kindContainer:
@@ -457,37 +398,25 @@ type xmlNSDecl struct{ prefix, uri string }
 // identities or data nodes of another module are written with each such module's own
 // prefix, declared on the value's element, as libyang prints them. An identity of the
 // leaf's own module needs none.
-func xmlLeafText(v leafValue) (string, []xmlNSDecl) {
+func xmlLeafText(v leafValue, leafModule cambium.Module) (string, []xmlNSDecl) {
 	about := v.details()
 	if about.xml != nil {
 		return about.xml.text, about.xml.declarations
 	}
-	if v.isIdentity() && bytes.ContainsRune(v.token, ':') || about.path != nil {
+	if v.val.kind == ValueIdentityref {
+		if v.val.id.Module() == leafModule {
+			return v.val.id.Name(), nil
+		}
 		if form, ok := v.xmlForm(""); ok {
 			return form.text, form.declarations
 		}
 	}
-	return xmlTextFromToken(v.token), nil
-}
-
-// xmlTextFromToken converts an internal JSON token back to XML element text by
-// inspecting the token (type-free): [null] and empty become an empty element,
-// JSON strings are unquoted, and bare number/boolean literals pass through.
-func xmlTextFromToken(raw json.RawMessage) string {
-	s := strings.TrimSpace(string(raw))
-	if s == "" || s == "[null]" {
-		return ""
-	}
-	if s[0] == '"' {
-		if !strings.Contains(s, `\`) && utf8.ValidString(s) {
-			return s[1 : len(s)-1] // the usual case
-		}
-		var str string
-		if err := json.Unmarshal(raw, &str); err == nil {
-			return str
+	if about.path != nil {
+		if form, ok := v.xmlForm(""); ok {
+			return form.text, form.declarations
 		}
 	}
-	return s
+	return v.val.CanonicalString(), nil
 }
 
 // Escaping matches libyang's printer (lyxml_dump_text): element text escapes

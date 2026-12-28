@@ -272,7 +272,7 @@ func (v *dataView) closeDefault(n *xnode, inUse bool) {
 // prune returns the nodes without the defaults that are not in use.
 func (d *defaulter) prune(nodes []*node) []*node {
 	out := nodes[:0]
-	notInUse := func(value leafValue) bool { return value.token == nil }
+	notInUse := func(value leafValue) bool { return value.isZero() }
 	for _, n := range nodes {
 		n.children = d.prune(n.children)
 		for i, entry := range n.entries {
@@ -298,5 +298,5 @@ func (s *schemaSet) defaultValue(sn cambium.SchemaNodeRef, def cambium.DefaultVa
 	if source.Name() == "" {
 		source = sn.Module()
 	}
-	return s.readLeaf(sn, valueReader{names: s.names(sn.Module(), defaultScope{module: source}), text: def.Value(), isDefault: true})
+	return s.readLeaf(sn, valueReader{names: s.names(sn.Module(), defaultScope{module: source}), in: rawInput{wire: rawText, text: def.Value()}, isDefault: true})
 }
