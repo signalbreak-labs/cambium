@@ -26,12 +26,13 @@ This API contract is tiered:
 - **Pure-Go data tier (experimental, primary active focus, `CGO_ENABLED=0`):** package `datatree`. A cgo-free generic data
   tree (parse/serialize JSON_IETF + XML, validation over a partial RFC-7950 scope, defaults). All new
   data-tier work targets this package. Its API and value representation are **unstable**, and it does
-  not yet provide the complete data-tier guarantees below. Default validation skips predicated
-  leafref paths. The opt-in
-  `ValidateWithOptions(ValidationOptions{LeafRefPredicates: true})` checks required
-  leafref leaves and leaf-lists with list-key predicates against the selected rows.
-  Unsupported predicated paths return an evaluation error. Apply defaults first
-  when the lookup depends on them. Union members are outside this option's scope.
+  not yet provide the complete data-tier guarantees below. `Validate()` and
+  `ValidateWithOptions(ValidationOptions{})` check required leafref leaves and
+  leaf-lists with list-key predicates and `deref()` paths against the selected
+  rows by default (`LeafRefPredicates` is retained as a compatibility field).
+  Unsupported predicated paths return an evaluation error.
+  `ValidationOptions{StrictValidation: true}` returns an error wrapping
+  `ErrUnsupportedValidation` instead of silently skipping unsupported checks.
 - **Backend/data tier (deprecated, frozen, cgo):** package `libyangbackend`. Guarantees data parsing, full
   RFC-7950 validation, serialization, diff/merge, and byte-level conformance fixtures. Frozen with no
   new features or C-engine patches as a temporary reference and differential oracle until `datatree`

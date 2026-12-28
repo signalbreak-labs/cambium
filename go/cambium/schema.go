@@ -580,6 +580,15 @@ func (r ResolvedLeafRef) ResolvePathPrefix(prefix string) (Module, bool) {
 	return Module{mod: m}, m != nil
 }
 
+// PrefixScope returns the lexical prefix scope of the module or submodule
+// where the leafref path statement was written.
+func (r ResolvedLeafRef) PrefixScope() PrefixScope {
+	if r.sourceModule == nil {
+		return PrefixScope{}
+	}
+	return r.sourceModule.prefixScope(r.sourceStmt)
+}
+
 func (ResolvedLeafRef) resolvedType() {}
 
 // ResolvedUnion is a union type; Members lists its member type infos in order.
@@ -7172,42 +7181,44 @@ var xpathKnownAxes = map[string]struct{}{
 const xpathVariadic = -1
 
 var xpathFunctionArities = map[string]xpathFunctionArity{
-	"last":                 {min: 0, max: 0},
-	"position":             {min: 0, max: 0},
-	"count":                {min: 1, max: 1},
-	"id":                   {min: 1, max: 1},
-	"local-name":           {min: 0, max: 1},
-	"namespace-uri":        {min: 0, max: 1},
-	"name":                 {min: 0, max: 1},
-	"string":               {min: 0, max: 1},
-	"concat":               {min: 2, max: xpathVariadic},
-	"starts-with":          {min: 2, max: 2},
-	"contains":             {min: 2, max: 2},
-	"substring-before":     {min: 2, max: 2},
-	"substring-after":      {min: 2, max: 2},
-	"substring":            {min: 2, max: 3},
-	"string-length":        {min: 0, max: 1},
-	"normalize-space":      {min: 0, max: 1},
-	"translate":            {min: 3, max: 3},
-	"boolean":              {min: 1, max: 1},
-	"not":                  {min: 1, max: 1},
-	"true":                 {min: 0, max: 0},
-	"false":                {min: 0, max: 0},
-	"lang":                 {min: 1, max: 1},
-	"number":               {min: 0, max: 1},
-	"sum":                  {min: 1, max: 1},
-	"floor":                {min: 1, max: 1},
-	"ceiling":              {min: 1, max: 1},
-	"round":                {min: 1, max: 1},
-	"node":                 {min: 0, max: 0},
-	"text":                 {min: 0, max: 0},
-	"current":              {min: 0, max: 0},
-	"deref":                {min: 1, max: 1},
-	"derived-from":         {min: 2, max: 2},
-	"derived-from-or-self": {min: 2, max: 2},
-	"enum-value":           {min: 1, max: 1},
-	"bit-is-set":           {min: 2, max: 2},
-	"re-match":             {min: 2, max: 2},
+	"last":                   {min: 0, max: 0},
+	"position":               {min: 0, max: 0},
+	"count":                  {min: 1, max: 1},
+	"id":                     {min: 1, max: 1},
+	"local-name":             {min: 0, max: 1},
+	"namespace-uri":          {min: 0, max: 1},
+	"name":                   {min: 0, max: 1},
+	"string":                 {min: 0, max: 1},
+	"concat":                 {min: 2, max: xpathVariadic},
+	"starts-with":            {min: 2, max: 2},
+	"contains":               {min: 2, max: 2},
+	"substring-before":       {min: 2, max: 2},
+	"substring-after":        {min: 2, max: 2},
+	"substring":              {min: 2, max: 3},
+	"string-length":          {min: 0, max: 1},
+	"normalize-space":        {min: 0, max: 1},
+	"translate":              {min: 3, max: 3},
+	"boolean":                {min: 1, max: 1},
+	"not":                    {min: 1, max: 1},
+	"true":                   {min: 0, max: 0},
+	"false":                  {min: 0, max: 0},
+	"lang":                   {min: 1, max: 1},
+	"number":                 {min: 0, max: 1},
+	"sum":                    {min: 1, max: 1},
+	"floor":                  {min: 1, max: 1},
+	"ceiling":                {min: 1, max: 1},
+	"round":                  {min: 1, max: 1},
+	"node":                   {min: 0, max: 0},
+	"text":                   {min: 0, max: 0},
+	"comment":                {min: 0, max: 0},
+	"processing-instruction": {min: 0, max: 1},
+	"current":                {min: 0, max: 0},
+	"deref":                  {min: 1, max: 1},
+	"derived-from":           {min: 2, max: 2},
+	"derived-from-or-self":   {min: 2, max: 2},
+	"enum-value":             {min: 1, max: 1},
+	"bit-is-set":             {min: 2, max: 2},
+	"re-match":               {min: 2, max: 2},
 }
 
 const (

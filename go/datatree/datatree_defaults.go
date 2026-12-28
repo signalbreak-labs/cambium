@@ -200,7 +200,7 @@ func (d *defaulter) defaultContainer(sn cambium.SchemaNodeRef) (*node, error) {
 
 // validationView returns a settled view containing active defaults and active
 // absent non-presence containers without mutating t.
-func (t *Tree) validationView() (*dataView, error) {
+func (t *Tree) validationView(strict bool) (*dataView, error) {
 	filled := *t
 	d := defaulter{schema: t.schema, materializeNP: true}
 	var err error
@@ -211,6 +211,7 @@ func (t *Tree) validationView() (*dataView, error) {
 	if err != nil {
 		return nil, err
 	}
+	view.strict = strict
 	if pruneAbsentXNodes(view.root) {
 		view.root.setOrder(orderGap)
 		clear(view.sets)

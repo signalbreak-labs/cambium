@@ -218,8 +218,8 @@ const (
 )
 
 // constraintDisposition is the sole compatibility boundary for predicates.
-// Only matcher-origin errors escape; unrelated unsupported XPath keeps its
-// historical present-node skip / absent-node inactive disposition.
+// Only matcher-origin errors escape under default options; under
+// StrictValidation, unsupported XPath wraps ErrUnsupportedValidation.
 func constraintDisposition(ev *evaluator, expr string, c ectx) (predicateResult, error) {
 	start := len(ev.waits)
 	ok, err := evalConstraint(ev, expr, c)
@@ -229,6 +229,8 @@ func constraintDisposition(ev *evaluator, expr string, c ectx) (predicateResult,
 			return predicateUndecided, nil // the error may not come back
 		case isMatcherError(err):
 			return predicateFalse, err
+		case ev.strict:
+			return predicateFalse, fmt.Errorf("%w: %w", ErrUnsupportedValidation, err)
 		}
 		return legacyUnsupported, nil
 	}

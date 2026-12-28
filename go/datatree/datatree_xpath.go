@@ -50,21 +50,48 @@ func (c *xCall) String() string {
 	return fmt.Sprintf("%s(%s)", c.name, strings.Join(parts, ","))
 }
 
-// xStep is one location-path step: an axis, a node test (a name, "*", or
-// "node()"), and zero or more predicate expressions.
+type xFilter struct {
+	expr  xExpr
+	preds []xExpr
+}
+
+func (f *xFilter) String() string {
+	out := "(" + f.expr.String() + ")"
+	for _, p := range f.preds {
+		out += "[" + p.String() + "]"
+	}
+	return out
+}
+
+// xStep is one location-path step: an axis, a node test (a name, "*",
+// "prefix:*", "node()", "text()", "comment()", or "processing-instruction()"),
+// and zero or more predicate expressions.
 type xStep struct {
-	axis  string // "child", "parent", "self", "descendant-or-self"
-	test  string // local name, "*", or "node()"
+	axis  string
+	test  string
 	preds []xExpr
 }
 
 func (s *xStep) String() string {
 	out := s.test
 	switch s.axis {
+	case "child":
 	case "parent":
-		out = ".."
+		if s.test == "node()" {
+			out = ".."
+		} else {
+			out = s.axis + "::" + s.test
+		}
 	case "self":
-		out = "."
+		if s.test == "node()" {
+			out = "."
+		} else {
+			out = s.axis + "::" + s.test
+		}
+	case "attribute":
+		out = "@" + s.test
+	default:
+		out = s.axis + "::" + s.test
 	}
 	for _, p := range s.preds {
 		out += "[" + p.String() + "]"
@@ -254,14 +281,20 @@ func lexXPath(input string) ([]token, error) {
 			}
 			name := string(rs[i:j])
 			i = j
-			// QName: NCName ':' NCName (but not '::').
-			if i+1 < len(rs) && rs[i] == ':' && rs[i+1] != ':' && isNameStart(rs[i+1]) {
-				k := i + 1
-				for k < len(rs) && isNameChar(rs[k]) {
-					k++
+			// QName: NCName ':' NCName or NCName ':' '*' (but not '::').
+			if i+1 < len(rs) && rs[i] == ':' && rs[i+1] != ':' {
+				switch {
+				case rs[i+1] == '*':
+					name += ":*"
+					i += 2
+				case isNameStart(rs[i+1]):
+					k := i + 1
+					for k < len(rs) && isNameChar(rs[k]) {
+						k++
+					}
+					name = name + ":" + string(rs[i+1:k])
+					i = k
 				}
-				name = name + ":" + string(rs[i+1:k])
-				i = k
 			}
 			toks = append(toks, classifyName(name, rs, i, prevAllowsOperand()))
 		default:
@@ -455,8 +488,29 @@ func (p *xparser) parseUnion() (xExpr, error) {
 	return lhs, nil
 }
 
+func isNodeTypeTest(tok token) bool {
+	if tok.kind != tkFunc {
+		return false
+	}
+	switch tok.text {
+	case "node", "text", "comment", "processing-instruction":
+		return true
+	}
+	return false
+}
+
+func isValidAxis(axis string) bool {
+	switch axis {
+	case "ancestor", "ancestor-or-self", "attribute", "child",
+		"descendant", "descendant-or-self", "following", "following-sibling",
+		"namespace", "parent", "preceding", "preceding-sibling", "self":
+		return true
+	}
+	return false
+}
+
 func (p *xparser) parsePath() (xExpr, error) {
-	if p.cur() == (token{tkFunc, "node"}) {
+	if isNodeTypeTest(p.cur()) {
 		return p.parseLocationPath() // a node test, not a function
 	}
 	switch p.cur().kind {
@@ -465,7 +519,14 @@ func (p *xparser) parsePath() (xExpr, error) {
 		if err != nil {
 			return nil, err
 		}
-		// optional trailing location steps (e.g. deref(.)/x)
+		if p.cur().kind == tkLBracket {
+			preds, err := p.parsePredicates()
+			if err != nil {
+				return nil, err
+			}
+			primary = &xFilter{expr: primary, preds: preds}
+		}
+		// optional trailing location steps (e.g. deref(.)/x or (//m:l)[2]/m:k)
 		if p.cur().kind == tkSlash || p.cur().kind == tkDSlash {
 			steps, err := p.parseSteps()
 			if err != nil {
@@ -555,7 +616,7 @@ func (p *xparser) parseRelativeSteps() ([]*xStep, error) {
 
 func isStepStart(k tokKind) bool {
 	switch k {
-	case tkName, tkStarTest, tkDot, tkDotDot, tkFunc:
+	case tkName, tkStarTest, tkDot, tkDotDot, tkFunc, tkAxis, tkAt:
 		return true
 	}
 	return false
@@ -569,34 +630,79 @@ func (p *xparser) parseStep() (*xStep, error) {
 	case tkDotDot:
 		p.next()
 		return &xStep{axis: "parent", test: "node()"}, nil
-	case tkName:
-		name := p.next().text
-		return p.finishStep("child", name)
-	case tkStarTest:
+	case tkAt:
 		p.next()
-		return p.finishStep("child", "*")
-	case tkFunc:
-		// node() / text() node-type test
-		fn := p.next().text
-		if p.cur().kind != tkLParen {
-			return nil, fmt.Errorf("expected '(' after %q", fn)
+		test, err := p.parseNodeTest()
+		if err != nil {
+			return nil, err
+		}
+		return p.finishStep("attribute", test)
+	case tkAxis:
+		axis := p.next().text
+		if !isValidAxis(axis) {
+			return nil, fmt.Errorf("unknown axis %q", axis)
+		}
+		if p.cur().kind != tkColonColon {
+			return nil, fmt.Errorf("expected '::' after axis %q", axis)
 		}
 		p.next()
-		if p.cur().kind != tkRParen {
-			return nil, fmt.Errorf("node-type test %q with arguments unsupported", fn)
+		test, err := p.parseNodeTest()
+		if err != nil {
+			return nil, err
 		}
-		p.next()
-		if fn != "node" {
-			return nil, fmt.Errorf("node-type test %q unsupported", fn)
-		}
-		return p.finishStep("child", "node()")
+		return p.finishStep(axis, test)
 	default:
-		return nil, fmt.Errorf("unexpected token %q in step", p.cur().text)
+		test, err := p.parseNodeTest()
+		if err != nil {
+			return nil, err
+		}
+		return p.finishStep("child", test)
 	}
 }
 
-func (p *xparser) finishStep(axis, test string) (*xStep, error) {
-	s := &xStep{axis: axis, test: test}
+func (p *xparser) parseNodeTest() (string, error) {
+	switch p.cur().kind {
+	case tkName:
+		return p.next().text, nil
+	case tkStarTest:
+		p.next()
+		return "*", nil
+	case tkFunc:
+		fn := p.next().text
+		if p.cur().kind != tkLParen {
+			return "", fmt.Errorf("expected '(' after %q", fn)
+		}
+		p.next()
+		switch fn {
+		case "node", "text", "comment":
+			if p.cur().kind != tkRParen {
+				return "", fmt.Errorf("node-type test %q with arguments unsupported", fn)
+			}
+			p.next()
+			return fn + "()", nil
+		case "processing-instruction":
+			target := ""
+			if p.cur().kind == tkLiteral {
+				target = p.next().text
+			}
+			if p.cur().kind != tkRParen {
+				return "", fmt.Errorf("expected ')' after %q", fn)
+			}
+			p.next()
+			if target != "" {
+				return fmt.Sprintf("processing-instruction(%q)", target), nil
+			}
+			return "processing-instruction()", nil
+		default:
+			return "", fmt.Errorf("node-type test %q unsupported", fn)
+		}
+	default:
+		return "", fmt.Errorf("unexpected token %q in step", p.cur().text)
+	}
+}
+
+func (p *xparser) parsePredicates() ([]xExpr, error) {
+	var preds []xExpr
 	for p.cur().kind == tkLBracket {
 		p.next()
 		pred, err := p.parseOr()
@@ -607,9 +713,17 @@ func (p *xparser) finishStep(axis, test string) (*xStep, error) {
 			return nil, fmt.Errorf("expected ']'")
 		}
 		p.next()
-		s.preds = append(s.preds, pred)
+		preds = append(preds, pred)
 	}
-	return s, nil
+	return preds, nil
+}
+
+func (p *xparser) finishStep(axis, test string) (*xStep, error) {
+	preds, err := p.parsePredicates()
+	if err != nil {
+		return nil, err
+	}
+	return &xStep{axis: axis, test: test, preds: preds}, nil
 }
 
 func (p *xparser) parsePrimary() (xExpr, error) {

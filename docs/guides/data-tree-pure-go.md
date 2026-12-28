@@ -187,20 +187,19 @@ on the device. Verify those patterns separately.
   growing XPath subset. Ordinary violations return a `*ValidationError`. Matcher
   operational failures return their wrapped typed cause, optionally joined with
   violations already found.
-- `tree.ValidateWithOptions(datatree.ValidationOptions{LeafRefPredicates: true})`
-  also checks list-key predicates such as `/m:user[m:name=current()/../m:sel]/m:alias`.
-  The alias must occur in a row selected by that referring instance's `sel`.
-  A missing match is an ordinary `*ValidationError`. If the path cannot be
-  evaluated, the method returns an evaluation error with the path. This includes
-  cyclic target chains retained by vendor-compatible schema loading. An evaluation
-  error stops validation before the `must`/`when` pass and carries any ordinary
-  violations already found. The option checks leaves and leaf-lists whose resolved
-  type is a required leafref, including typedefs. Leafref members of unions do not
-  depend on it (see [unions](#unions)). A leafref with `require-instance false` needs
-  no target.
-  The zero-value options run the same checks as `Validate()`.
-  When a selector or target depends on a schema default, call `ApplyDefaults()`,
-  check its error, then call `ValidateWithOptions` on the same tree.
+- `Validate()` and `ValidateWithOptions(ValidationOptions{})` now check
+  list-key predicates such as `/m:user[m:name=current()/../m:sel]/m:alias` and
+  `deref()` leafref paths by default (`LeafRefPredicates` is retained as a
+  compatibility field). A missing match is an ordinary `*ValidationError`. If
+  the path cannot be evaluated, the method returns an evaluation error with the
+  path, including cyclic target chains retained by vendor-compatible schema
+  loading. An evaluation error stops validation before the `must`/`when` pass
+  and carries any ordinary violations already found. A leafref with
+  `require-instance false` needs no target.
+  `ValidationOptions{StrictValidation: true}` returns an error wrapping
+  `ErrUnsupportedValidation` instead of silently skipping an unsupported XPath
+  expression, leafref path, unresolved external-module `instance-identifier`, or
+  unenforced string pattern.
   The rows of a list are looked up by their keys, so the time grows with the number of
   references and rows, not with the product of both.
 - `(*Tree).ApplyDefaults() error` fills absent leaves and leaf-lists with their schema
@@ -415,9 +414,10 @@ several modules. It does **not** yet handle:
     be the same or not. The same holds for two such paths in XML that have different
     prefixes, or that use one prefix for two modules.
 
-  With `LeafRefPredicates` enabled, unsupported predicated leafref paths return an
-  error. Operational errors from supported `re-match` expressions are returned;
-  unreachable operands of `and`/`or` stay unevaluated.
+  Unsupported leafref paths return an evaluation error (or wrap
+  `ErrUnsupportedValidation` under `StrictValidation`). Operational errors from
+  supported `re-match` expressions are returned; unreachable operands of
+  `and`/`or` stay unevaluated.
 - The string-value of an instance-identifier in XPath functions. `starts-with()`,
   `string-length()`, and the like read it in its JSON_IETF form, not with prefixes as in
   XML. Compare the node itself.
@@ -425,9 +425,6 @@ several modules. It does **not** yet handle:
   `/m:l[m:k=current()/../m:next]` looks at each entry of the list. If each entry has such
   a condition, the time of `Validate` and `ApplyDefaults` grows with the square of the
   number of entries. References by `leafref` and `instance-identifier` do have an index.
-- The prefixes of a submodule in a `default` value of an identityref. They are looked up in
-  the main module, so a prefix that both use for two different modules can give the identity
-  of the wrong one. An expression has the prefixes of the submodule.
 
 Leaf values are now stored as format-neutral typed `Value` structs, with JSON_IETF
 and XML encoding/decoding isolated at the format codecs. Opaque

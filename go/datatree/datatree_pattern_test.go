@@ -195,8 +195,8 @@ func TestDatatreePatternPredicateControls(t *testing.T) {
 		{"trueShortCircuit", `true() or re-match('a', '[')`, true},
 		{"falseShortCircuit", `false() and re-match('a', '[')`, false},
 		{"false", `false()`, false},
-		{"function", `deref(.)`, false},
-		{"axis", `child::missing`, false},
+		{"variable", `$missing`, false},
+		{"typeError", `bit-is-set('up', 'up')`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mod := patternModule(t, `leaf present {type string;must "`+tc.expr+`";} leaf value {type string;default x;when "`+tc.expr+`";}`)

@@ -256,3 +256,46 @@ func TestDefaultValuePrefixScope(t *testing.T) {
 		})
 	}
 }
+
+func TestXPathAxisNodeTypeTests(t *testing.T) {
+	accepted := []string{
+		"count(ancestor::node()) = 2",
+		"count(/self::node()) = 1",
+		"count(following::text()) = 0",
+		"count(//comment()) = 0",
+		"count(//processing-instruction()) = 0",
+		"count(//processing-instruction('pi')) = 0",
+	}
+	for _, expr := range accepted {
+		t.Run("accept/"+expr, func(t *testing.T) {
+			b, err := cambium.NewContextBuilder(cambium.ContextFlags{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			src := `module m { yang-version 1.1; namespace "urn:m"; prefix m; container c { leaf x { type string; must "` + expr + `"; } } }`
+			if err := b.LoadModuleStr(src); err != nil {
+				t.Fatalf("LoadModuleStr: %v", err)
+			}
+			ctx, err := b.Build()
+			if err != nil {
+				t.Fatalf("Build(%q) failed: %v", expr, err)
+			}
+			ctx.Close()
+		})
+	}
+	t.Run("reject/ancestor::count(.)", func(t *testing.T) {
+		b, err := cambium.NewContextBuilder(cambium.ContextFlags{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := `module m { yang-version 1.1; namespace "urn:m"; prefix m; container c { leaf x { type string; must "ancestor::count(.)"; } } }`
+		if err := b.LoadModuleStr(src); err != nil {
+			t.Fatalf("LoadModuleStr: %v", err)
+		}
+		ctx, err := b.Build()
+		if err == nil {
+			ctx.Close()
+			t.Fatal("expected Build to reject ancestor::count(.)")
+		}
+	})
+}

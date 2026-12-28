@@ -64,15 +64,18 @@ lands rather than adding another dated file.
      (`Node.Value()` / `Node.Values()`, `ValueKind`, `Decimal64`), keeping
      JSON/XML encoding strictly at the codecs, and closed the JSON
      control-unicode escaping case (`190 → 191/222`).
-  2. **Validation & XPath completeness (in progress).** Done in Phase 2a:
-     defaults and absent non-presence containers are now visible to `must`,
-     `when`, `leafref`, and `instance-identifier` checks inside `Validate`
-     without mutating the tree; submodule prefix scoping is fixed for default
-     values; and the 3 deviation/refine linkage conformance cases pass
-     (`191 → 194/222`). Remaining: eliminate silent skips by implementing
-     remaining XPath functions/axes/predicates (`deref()`, `enum-value()`,
-     `translate()`, explicit axes, etc.) and add list indexing for
-     non-quadratic `must`/`when`.
+  2. **Validation & XPath completeness (in progress).** Done in Phase 2a–2b:
+     defaults and absent non-presence containers are visible to `must`, `when`,
+     `leafref`, and `instance-identifier` checks inside `Validate` without
+     mutating the tree; submodule prefix scoping is fixed for default values;
+     the 3 deviation/refine linkage conformance cases pass (`191 → 194/222`);
+     all 13 XPath 1.0 axes, node tests (`text()`, `comment()`,
+     `processing-instruction()`, `prefix:*`), filter expressions,
+     `deref()` / `enum-value()` / `normalize-space()` / `translate()` /
+     `substring-before()` / `substring-after()` / `name()` / `namespace-uri()` /
+     `lang()` / `id()`, default predicated leafref checking, and opt-in
+     `StrictValidation` (`ErrUnsupportedValidation`) are implemented.
+     Remaining: list-key indexing for non-quadratic XPath `must`/`when`.
   3. **Operations & opaque `anydata`/`anyxml`.** Support RPC, action, and
      notification data preserving schema order I4 (18 conformance cases) and a
      structured opaque tree for `anydata`/`anyxml` across XML, XML attributes,

@@ -29,7 +29,8 @@ type leafType struct {
 
 	// A value of these types needs an instance in the tree.
 	leafRef   *leafRef
-	needsNode bool // an instance-identifier
+	deref     *leafRef // compiled even when require-instance is false, for XPath deref()
+	needsNode bool     // an instance-identifier
 
 	// For a member of a union that a leafref refers to: its place there, and whether it needs
 	// an instance there too, so that a value only belongs to it if it does so there.
@@ -90,7 +91,11 @@ func leafRefType(ti cambium.TypeInfo, lr cambium.ResolvedLeafRef, m cambium.Modu
 			t = newLeafType(*rt, target.Module())
 		}
 	}
-	t.leafRef, t.needsNode = newLeafRef(lr, m), false
+	t.deref = compileAnyLeafRef(lr, m)
+	if lr.RequireInstance() {
+		t.leafRef = t.deref
+	}
+	t.needsNode = false
 	next := len(t.members)
 	for i := len(t.members) - 1; i >= 0; i-- {
 		member := &t.members[i]
@@ -103,7 +108,7 @@ func leafRefType(ti cambium.TypeInfo, lr cambium.ResolvedLeafRef, m cambium.Modu
 			next = i
 		}
 		member.target, member.targetNeeded = i+1, member.needsInstance()
-		member.leafRef, member.needsNode = t.leafRef, false
+		member.leafRef, member.deref, member.needsNode = t.leafRef, t.deref, false
 	}
 	return t
 }
@@ -358,7 +363,7 @@ func (r *valueReader) readAs(t *leafType, check bool) (v leafValue, valid bool, 
 	}
 	if check && val.IsValid() {
 		var bad []string
-		if err := validateValueConstraints(t.TypeInfo, val, "", &bad); err != nil || len(bad) > 0 {
+		if err := validateValueConstraints(t.TypeInfo, val, "", false, &bad); err != nil || len(bad) > 0 {
 			return leafValue{val: invalidFromInput(in), about: memberAbout}, false, err
 		}
 	}
