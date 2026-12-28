@@ -8638,3 +8638,431 @@ func TestDetachedAnyxmlMetadataContainersChoicesAndAnydataShape(t *testing.T) {
 		}
 	})
 }
+
+func TestAnydataReinsertUniquenessEmptyArrayAndMergeMeta(t *testing.T) {
+	shrinkJSON := func(t *testing.T, tr *b.DataTree) string {
+		t.Helper()
+		raw, err := tr.Serialize(b.FormatJSONIETF, b.SerializeFlags{Siblings: true, Shrink: true})
+		if err != nil {
+			t.Fatalf("Serialize = %v", err)
+		}
+		return strings.ReplaceAll(string(raw), `,"ietf-yang-schema-mount:schema-mounts":{}`, "")
+	}
+	allJSON := func(t *testing.T, tr *b.DataTree) string {
+		t.Helper()
+		raw, err := tr.Serialize(b.FormatJSONIETF, b.SerializeFlags{Siblings: true, Shrink: true, WithDefaults: b.WithDefaultsAll})
+		if err != nil {
+			t.Fatalf("Serialize(All) = %v", err)
+		}
+		return strings.ReplaceAll(string(raw), `,"ietf-yang-schema-mount:schema-mounts":{}`, "")
+	}
+
+	t.Run("reinsert_anyxml_anydata_opaque_meta_roundtrip", func(t *testing.T) {
+		ctx := constraintContext(t, "a", `module a {
+ yang-version 1.1;
+ namespace "urn:a";
+ prefix a;
+ import ietf-yang-metadata { prefix md; }
+ md:annotation note { type string; }
+ anyxml x;
+ leaf n { type uint8; }
+ list r { key k; ordered-by user; leaf k { type uint8; } anydata y; }
+ leaf extra {
+  type string;
+  when "not(../x/a:r[a:k=2]/a:y/a:n[.='4']) or ../x/a:r[a:k=2]/a:y/a:n/@a:note='M'";
+ }
+ leaf yes {
+  type string;
+  default Y;
+  when "not(../x/a:r[a:k=2]/a:y/a:n[.='4']) or ../x/a:r[a:k=2]/a:y/a:n/@a:note='M'";
+ }
+}`)
+		for _, tc := range []struct{ name, frag string }{
+			{"scalar_opaque", `"a:n":"L","@a:n":{"a:note":"M"}`},
+			{"array_opaque", `"a:n":[1,2],"@a:n":{"a:note":"M"}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				doc := `{"a:x":{"a:r":[{"k":1},{"k":2,"y":{` + tc.frag + `}},{"k":3}]},"a:extra":"V","@a:extra":{"a:note":"X"}}`
+				tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
+				if err != nil {
+					t.Fatalf("Parse = %v", err)
+				}
+				defer tr.Close()
+				row, err := tr.UnlinkPath("/a:x/a:r[k='2']")
+				if err != nil {
+					t.Fatalf("UnlinkPath = %v", err)
+				}
+				defer row.Close()
+				list, err := tr.UserOrderedListAt("/a:x/a:r[k='1']")
+				if err != nil {
+					t.Fatalf("UserOrderedListAt = %v", err)
+				}
+				if err := list.InsertBefore(1, row); err != nil {
+					t.Fatalf("InsertBefore = %v", err)
+				}
+				v := "4"
+				if _, err := tr.NewPath("/a:x/a:r[k='2']/y/a:n", &v, b.NewPathOpts{Update: true}); err != nil {
+					t.Fatalf("NewPath = %v", err)
+				}
+				sel, err := tr.Select("/a:x/a:r[k='2']/y/a:n[@a:note='M']")
+				if err != nil || sel.Len() != 1 {
+					t.Fatalf("Select(@a:note='M') = (%d, %v), want (1, nil); json=%s", sel.Len(), err, shrinkJSON(t, tr))
+				}
+				if err := tr.AddDefaults(b.ImplicitOpts{}); err != nil {
+					t.Fatalf("AddDefaults = %v", err)
+				}
+				if err := tr.Validate(b.ValidateMode{}); err != nil {
+					t.Fatalf("Validate = %v", err)
+				}
+				end := allJSON(t, tr)
+				if !strings.Contains(end, `"a:extra":"V"`) || !strings.Contains(end, `"a:note":"X"`) || !strings.Contains(end, `"a:yes":"Y"`) {
+					t.Errorf("lost annotated dependent data: %s", end)
+				}
+			})
+		}
+	})
+
+	t.Run("anydata_modeled_leaflist_and_list_duplicates", func(t *testing.T) {
+		ctx := constraintContext(t,
+			"b", `module b {
+ yang-version 1.1;
+ namespace "urn:b";
+ prefix b;
+ leaf-list u { type uint8; ordered-by user; }
+ list row { key k; ordered-by user; leaf k { type uint8; } leaf v { type string; } }
+}`,
+			"a", `module a {
+ yang-version 1.1;
+ namespace "urn:a";
+ prefix a;
+ import b { prefix b; }
+ anydata y;
+}`)
+		t.Run("leaflist_insert", func(t *testing.T) {
+			dst, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{"a:y":{"b:u":[1,2]}}`))
+			if err != nil {
+				t.Fatalf("Parse dst = %v", err)
+			}
+			defer dst.Close()
+			src, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(`{"b:u":[1]}`))
+			if err != nil {
+				t.Fatalf("Parse src = %v", err)
+			}
+			defer src.Close()
+			list, err := dst.UserOrderedListAt("/a:y/b:u[.='2']")
+			if err != nil {
+				t.Fatalf("UserOrderedListAt = %v", err)
+			}
+			if err := list.InsertLast(src); err == nil {
+				err = dst.Validate(b.ValidateMode{})
+				var detail *b.Error
+				if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeValidate {
+					t.Fatalf("Validate after duplicate b:u insert = %v, want CAMBIUM_E0003; json=%s", err, shrinkJSON(t, dst))
+				}
+			}
+		})
+		t.Run("leaflist_setvalue", func(t *testing.T) {
+			dst, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{"a:y":{"b:u":[1,2]}}`))
+			if err != nil {
+				t.Fatalf("Parse = %v", err)
+			}
+			defer dst.Close()
+			if _, err := dst.SetValue("/a:y/b:u[.='2']", "1"); err != nil {
+				t.Fatalf("SetValue = %v", err)
+			}
+			err = dst.Validate(b.ValidateMode{})
+			var detail *b.Error
+			if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeValidate {
+				t.Fatalf("Validate after duplicate b:u SetValue = %v, want CAMBIUM_E0003; json=%s", err, shrinkJSON(t, dst))
+			}
+		})
+		t.Run("list_insert", func(t *testing.T) {
+			dst, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{"a:y":{"b:row":[{"k":1,"v":"A"},{"k":2,"v":"B"}]}}`))
+			if err != nil {
+				t.Fatalf("Parse dst = %v", err)
+			}
+			defer dst.Close()
+			src, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(`{"b:row":[{"k":1,"v":"C"}]}`))
+			if err != nil {
+				t.Fatalf("Parse src = %v", err)
+			}
+			defer src.Close()
+			list, err := dst.UserOrderedListAt("/a:y/b:row[k='2']")
+			if err != nil {
+				t.Fatalf("UserOrderedListAt = %v", err)
+			}
+			if err := list.InsertLast(src); err == nil {
+				err = dst.Validate(b.ValidateMode{})
+				var detail *b.Error
+				if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeValidate {
+					t.Fatalf("Validate after duplicate b:row insert = %v, want CAMBIUM_E0003; json=%s", err, shrinkJSON(t, dst))
+				}
+			}
+		})
+		t.Run("direct_parse", func(t *testing.T) {
+			tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(`{"a:y":{"b:u":[1,1]}}`))
+			if tr != nil {
+				tr.Close()
+			}
+			var detail *b.Error
+			if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeParse {
+				t.Fatalf("Parse duplicate b:u = %v, want CAMBIUM_E0002", err)
+			}
+		})
+	})
+
+	t.Run("anydata_duplicate_json_member_names", func(t *testing.T) {
+		ctx := constraintContext(t,
+			"b", `module b {
+ yang-version 1.1;
+ namespace "urn:b";
+ prefix b;
+ leaf n { type uint8; }
+ container box { presence yes; leaf req { type uint8; mandatory true; } }
+}`,
+			"a", `module a {
+ yang-version 1.1;
+ namespace "urn:a";
+ prefix a;
+ import b { prefix b; }
+ anydata y;
+ leaf n { type uint8; }
+}`)
+		for _, tc := range []struct{ name, doc string }{
+			{"dup_b_n", `{"a:y":{"b:n":1,"b:n":2}}`},
+			{"escaped_b_n", `{"a:y":{"b:n":1,"b:\u006e":2}}`},
+			{"same_mod_prefixed_first", `{"a:y":{"a:n":1,"n":2}}`},
+			{"same_mod_bare_first", `{"a:y":{"n":2,"a:n":1}}`},
+			{"nested_dup_req", `{"a:y":{"b:box":{"req":2,"req":3}}}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(tc.doc))
+				if tr != nil {
+					tr.Close()
+				}
+				var detail *b.Error
+				if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeParse {
+					t.Errorf("strict Parse(%s) = %v, want CAMBIUM_E0002", tc.doc, err)
+				}
+				po, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(tc.doc))
+				if err != nil {
+					return
+				}
+				defer po.Close()
+				err = po.Validate(b.ValidateMode{})
+				detail = nil
+				if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeValidate {
+					t.Errorf("standalone Validate(%s) = %v, want CAMBIUM_E0003; json=%s", tc.doc, err, shrinkJSON(t, po))
+				}
+			})
+		}
+	})
+
+	t.Run("anydata_empty_leaflist_nested_null_array", func(t *testing.T) {
+		ctx := constraintContext(t,
+			"b", `module b {
+ yang-version 1.1;
+ namespace "urn:b";
+ prefix b;
+ container c { presence yes; }
+}`,
+			"a", `module a {
+ yang-version 1.1;
+ namespace "urn:a";
+ prefix a;
+ import b { prefix b; }
+ anyxml x;
+ anydata y;
+}`)
+		for _, tc := range []struct{ name, frag string }{
+			{"only_empty", `"v":[[null]]`},
+			{"empty_then_str", `"v":[[null],"s"]`},
+			{"str_then_empty", `"v":["s",[null]]`},
+			{"nested_obj", `"v":[{"k":[[null]]}]`},
+			{"in_modeled_cont", `"b:c":{"z":[[null]]}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				want := `{"a:y":{` + tc.frag + `}}`
+				tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(want))
+				if err != nil {
+					t.Fatalf("Parse(%s) = %v", want, err)
+				}
+				if got := shrinkJSON(t, tr); got != want {
+					t.Errorf("Parse(%s) got %s", want, got)
+				}
+				tr.Close()
+
+				wrap, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(`{"a:x":`+want+`}`))
+				if err != nil {
+					t.Fatalf("Parse wrapped = %v", err)
+				}
+				defer wrap.Close()
+				z, err := wrap.UnlinkPath("/a:x/a:y")
+				if err != nil {
+					t.Fatalf("UnlinkPath(%s) = %v", tc.frag, err)
+				}
+				defer z.Close()
+				if err := z.Validate(b.ValidateMode{}); err != nil {
+					t.Fatalf("Validate detached = %v", err)
+				}
+				if got := shrinkJSON(t, z); got != want {
+					t.Errorf("detached got %s, want %s", got, want)
+				}
+			})
+		}
+		for _, tc := range []struct{ name, frag string }{
+			{"dup_empty", `"v":[[null],[null]]`},
+			{"nested_int", `"v":[[1]]`},
+		} {
+			t.Run("reject_"+tc.name, func(t *testing.T) {
+				doc := `{"a:y":{` + tc.frag + `}}`
+				tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
+				if tr != nil {
+					tr.Close()
+				}
+				var detail *b.Error
+				if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeParse {
+					t.Errorf("Parse(%s) = %v, want CAMBIUM_E0002", doc, err)
+				}
+			})
+		}
+	})
+
+	t.Run("anydata_modeled_container_mixed_array", func(t *testing.T) {
+		ctx := constraintContext(t,
+			"b", `module b {
+ yang-version 1.1;
+ namespace "urn:b";
+ prefix b;
+ container c { presence yes; }
+}`,
+			"a", `module a {
+ yang-version 1.1;
+ namespace "urn:a";
+ prefix a;
+ import b { prefix b; }
+ anydata y;
+}`)
+		for _, tc := range []struct{ name, doc string }{
+			{"scalar_then_obj", `{"a:y":{"b:c":{"z":[1,{}]}}}`},
+			{"obj_then_scalar", `{"a:y":{"b:c":{"z":[{},1]}}}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(tc.doc))
+				if tr != nil {
+					tr.Close()
+				}
+				var detail *b.Error
+				if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeParse {
+					t.Errorf("strict Parse(%s) = %v, want CAMBIUM_E0002", tc.doc, err)
+				}
+			})
+		}
+	})
+
+	t.Run("detached_anydata_invalid_annotations", func(t *testing.T) {
+		ctx := constraintContext(t, "a", `module a {
+ yang-version 1.1;
+ namespace "urn:a";
+ prefix a;
+ import ietf-yang-metadata { prefix md; }
+ md:annotation note { type string; }
+ anyxml x;
+ anydata y;
+}`)
+		for _, tc := range []struct {
+			name, frag string
+			valid      bool
+		}{
+			{"orphan", `"@v":{"a:note":"M"}`, false},
+			{"string_meta", `"v":1,"@v":"a"`, false},
+			{"null_meta", `"v":1,"@v":null`, false},
+			{"nested_null_self_meta", `"v":[{"@":null}]`, false},
+			{"self_null_meta", `"@":null`, false},
+			{"null_ann_value", `"v":1,"@v":{"a:note":null}`, false},
+			{"valid_meta", `"v":1,"@v":{"a:note":"M"}`, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(`{"a:x":{"a:y":{`+tc.frag+`}}}`))
+				if err != nil {
+					t.Fatalf("Parse = %v", err)
+				}
+				defer tr.Close()
+				z, err := tr.UnlinkPath("/a:x/a:y")
+				if err != nil {
+					if tc.valid {
+						t.Fatalf("valid UnlinkPath failed: %v", err)
+					}
+					return
+				}
+				defer z.Close()
+				err = z.Validate(b.ValidateMode{})
+				if tc.valid {
+					if err != nil {
+						t.Fatalf("valid Validate failed: %v", err)
+					}
+					return
+				}
+				var detail *b.Error
+				if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeValidate {
+					t.Errorf("Validate({%s}) = %v, want CAMBIUM_E0003; json=%s", tc.frag, err, shrinkJSON(t, z))
+				}
+			})
+		}
+	})
+
+	t.Run("merge_promotes_detached_opaque_annotations", func(t *testing.T) {
+		ctx := constraintContext(t, "a", `module a {
+ yang-version 1.1;
+ namespace "urn:a";
+ prefix a;
+ import ietf-yang-metadata { prefix md; }
+ md:annotation note { type string; }
+ anyxml x;
+ container c {
+  presence yes;
+  leaf n { type uint8; }
+  leaf-list u { type uint8; ordered-by user; }
+ }
+ leaf yes {
+  type string;
+  default Y;
+  when "not(../c/n) or ../c/n/@a:note='M'";
+ }
+}`)
+		first, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true},
+			[]byte(`{"a:x":{"a:c":{"@n":{"a:note":"M"},"@u":[{"a:note":"M"}]}}}`))
+		if err != nil {
+			t.Fatalf("Parse first = %v", err)
+		}
+		defer first.Close()
+		second, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true},
+			[]byte(`{"a:c":{"n":1,"u":[4]}}`))
+		if err != nil {
+			t.Fatalf("Parse second = %v", err)
+		}
+		defer second.Close()
+		z, err := first.UnlinkPath("/a:x/a:c")
+		if err != nil {
+			t.Fatalf("UnlinkPath = %v", err)
+		}
+		defer z.Close()
+		if err := z.Merge(second, b.MergeOpts{}); err != nil {
+			t.Fatalf("Merge = %v", err)
+		}
+		sn, err := z.Select("/a:c/n[@a:note='M']")
+		if err != nil || sn.Len() != 1 {
+			t.Fatalf("Select(n @a:note='M') = (%d, %v), want (1, nil); json=%s", sn.Len(), err, shrinkJSON(t, z))
+		}
+		su, err := z.Select("/a:c/u[@a:note='M']")
+		if err != nil || su.Len() != 1 {
+			t.Fatalf("Select(u @a:note='M') = (%d, %v), want (1, nil); json=%s", su.Len(), err, shrinkJSON(t, z))
+		}
+		if err := z.Validate(b.ValidateMode{}); err != nil {
+			t.Fatalf("Validate = %v", err)
+		}
+		if got := allJSON(t, z); !strings.Contains(got, `"a:yes":"Y"`) {
+			t.Errorf("lost when-dependent default yes: %s", got)
+		}
+	})
+}

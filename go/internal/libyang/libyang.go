@@ -73,6 +73,8 @@ const struct lysc_node *cam_opaque_schema(const struct lyd_node *parent_trg, con
 ly_bool cam_opaq_matches_schema(const struct lyd_node *opaq, const struct lysc_node *schema);
 LY_ERR cam_check_unlink_tree(const struct lyd_node *node);
 LY_ERR cam_check_insert_into_anyxml(const struct lyd_node *node);
+void cam_canonicalize_into_anyxml(struct lyd_node *node);
+LY_ERR cam_promote_tree_meta(struct lyd_node *first);
 
 static ly_bool cam_anyxml_has_dup_inst(const struct lyd_node *first_sib, const struct lyd_node *candidate) {
     if (!candidate || !candidate->schema || lysc_is_dup_inst_list(candidate->schema)) return 0;
@@ -1653,6 +1655,9 @@ func (t *RawDataTree) Merge(source *RawDataTree) error {
 		}
 	}
 	rc := C.lyd_merge_siblings(&t.tree, sourceFirst, 0) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+	if rc == C.LY_SUCCESS && t.tree != nil {
+		rc = C.cam_promote_tree_meta(C.lyd_first_sibling(t.tree))
+	}
 	if rc != C.LY_SUCCESS {
 		err := lyError(t.ctx, "merge", int(rc))
 		if t.tree != nil {
@@ -2004,9 +2009,12 @@ func (l *RawUserOrderedList) take(entry *RawDataTree) (*C.struct_lyd_node, error
 	if C.cam_tree_in_anyxml(C.cam_lyd_parent(l.entry)) != 0 && C.cam_anyxml_has_dup_inst(l.entry, node) != 0 {
 		return nil, errors.New("duplicate instance in anyxml list")
 	}
-	if C.cam_tree_in_anyxml(C.cam_lyd_parent(l.entry)) != 0 && C.cam_tree_in_anyxml(C.cam_lyd_parent(node)) == 0 &&
-		C.cam_check_insert_into_anyxml(node) != C.LY_SUCCESS {
+	reenteringAnyXML := C.cam_tree_in_anyxml(C.cam_lyd_parent(l.entry)) != 0 && C.cam_tree_in_anyxml(C.cam_lyd_parent(node)) == 0
+	if reenteringAnyXML && C.cam_check_insert_into_anyxml(node) != C.LY_SUCCESS {
 		return nil, errors.New("conflicting JSON member names in anyxml list entry")
+	}
+	if reenteringAnyXML {
+		C.cam_canonicalize_into_anyxml(node)
 	}
 	C.cam_mark_tree(node, 1)
 	entry.intoRaw()
