@@ -181,11 +181,17 @@ func (l *schemaLevel) find(name nodeKey) (int, bool) {
 	return at, ok
 }
 
+type parsedXPath struct {
+	expr xExpr
+	err  error
+}
+
 // dataView is the view of a tree that its constraints have. Its maps are lookup
 // caches: many evaluations need the same paths, and many values the same nodes.
 type dataView struct {
 	root   *xnode
 	schema *schemaSet
+	exprs  map[string]parsedXPath
 	paths  map[writtenPath]*operandText // paths that the constraints are written with
 	names  map[writtenIdentity]string   // texts of identities in the constraints
 	sets   map[setStart]*nodeSet
@@ -221,15 +227,33 @@ func (t *Tree) view(filling bool) (*dataView, error) {
 	return v, nil
 }
 
+func (v *dataView) parseExpr(expr string) (xExpr, error) {
+	if cached, ok := v.exprs[expr]; ok {
+		return cached.expr, cached.err
+	}
+	e, err := parseXPath(expr)
+	v.exprs[expr] = parsedXPath{expr: e, err: err}
+	return e, err
+}
+
 func newDataView(schema *schemaSet) *dataView {
-	return &dataView{root: &xnode{}, schema: schema, paths: make(map[writtenPath]*operandText), names: make(map[writtenIdentity]string), sets: make(map[setStart]*nodeSet)}
+	return &dataView{
+		root:   &xnode{},
+		schema: schema,
+		exprs:  make(map[string]parsedXPath),
+		paths:  make(map[writtenPath]*operandText),
+		names:  make(map[writtenIdentity]string),
+		sets:   make(map[setStart]*nodeSet),
+	}
 }
 
 // fill adds the nodes of a tree to an empty view, and settles everything.
 func (v *dataView) fill(roots []*node) error {
 	v.root.kids = v.build(v.schema.level(cambium.SchemaNodeRef{}), roots, v.root)
 	v.root.setOrder(orderGap)
-	return v.settle()
+	err := v.settle()
+	v.filling = false
+	return err
 }
 
 // build returns the children of parent for a level, parallel to the schema, so
@@ -540,17 +564,23 @@ type ectx struct {
 	size int // 0 if it is not known
 }
 
-func (ev *evaluator) resolveName(qname string) (ns, local string, err error) {
-	if i := strings.Index(qname, ":"); i >= 0 {
-		prefix := qname[:i]
-		local = qname[i+1:]
-		mod, ok := ev.prefixes.ResolvePrefix(prefix)
-		if !ok {
-			return "", "", fmt.Errorf("unknown prefix %q", prefix)
+func (ev *evaluator) resolveStepName(qname string) (cambium.Module, string, error) {
+	if prefix, local, ok := strings.Cut(qname, ":"); ok {
+		mod, found := ev.prefixes.ResolvePrefix(prefix)
+		if !found {
+			return cambium.Module{}, "", fmt.Errorf("unknown prefix %q", prefix)
 		}
-		return mod.Namespace(), local, nil
+		return mod, local, nil
 	}
-	return ev.unprefixed.Namespace(), qname, nil
+	return ev.unprefixed, qname, nil
+}
+
+func (ev *evaluator) resolveName(qname string) (ns, local string, err error) {
+	mod, local, err := ev.resolveStepName(qname)
+	if err != nil {
+		return "", "", err
+	}
+	return mod.Namespace(), local, nil
 }
 
 // kids yields the children of n that the expression sees, in document order. For
@@ -1370,6 +1400,17 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 		}
 		return add(n)
 	}
+	concreteChild := step.axis == "child" && isConcreteQNameTest(step.test)
+	var stepMod cambium.Module
+	var stepLocal string
+	var stepKey nodeKey
+	if concreteChild {
+		var err error
+		if stepMod, stepLocal, err = ev.resolveStepName(step.test); err != nil {
+			return xval{}, err
+		}
+		stepKey = nodeKey{module: stepMod.Name(), name: stepLocal}
+	}
 	for _, ctxn := range cur.ns {
 		cand, more, all = cand[:0], 0, 0
 		switch step.axis {
@@ -1396,6 +1437,35 @@ func (ev *evaluator) evalStep(step *xStep, cur xval, rest []*xStep) (xval, error
 		case "child":
 			if ev.mayHold(ctxn, step.test) {
 				more = ctxn.place() // or later
+			}
+			if concreteChild {
+				if ev.dummy != nil && ev.dummy.parent == ctxn && ev.dummy.ns == stepMod.Namespace() && ev.dummy.name == stepLocal {
+					if err := add(ev.dummy); err != nil {
+						return xval{}, err
+					}
+				} else if named := ctxn.childrenNamed(stepKey); len(named) > 0 {
+					sn := named[0].schema
+					hidden := ev.configOnly && sn.ReadOnly() || ev.dummy != nil && ev.dummy.schema == sn || len(ev.excluded) > 0 && ev.isExcluded(sn)
+					if !hidden {
+						pool := named
+						if len(named) > fewNodes && len(step.preds) > 0 && !named[0].added && (sn.IsList() || sn.IsLeafList()) {
+							if indexed, ok := ev.indexedChildCandidates(ctxn, sn, named, step.preds); ok {
+								pool = indexed
+							}
+						}
+						for _, k := range pool {
+							switch {
+							case k.absent:
+							case k.leaf && !leaves && len(step.preds) == 0:
+							case k.inUse != nil:
+								mayBe(k, &k.inUse.question)
+							default:
+								cand = append(cand, k)
+							}
+						}
+					}
+				}
+				break
 			}
 			for k := range ev.kids(ctxn) {
 				if err := add(k); err != nil {

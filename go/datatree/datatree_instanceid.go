@@ -87,18 +87,7 @@ func (v *dataView) candidates(parent *xnode, step iidNode) []*xnode {
 	if len(nodes) <= fewNodes {
 		return nodes
 	}
-	key := setStart{start: parent, node: step.node}
-	set := v.sets[key]
-	if set == nil {
-		set = &nodeSet{nodes: nodes, places: []leafPlace{{}}}
-		if step.node.IsList() {
-			set.places = nil
-			for _, k := range childRefs(step.node.ListKeys()) {
-				set.places = append(set.places, leafPlace{name: schemaNodeKey(k)})
-			}
-		}
-		v.sets[key] = set
-	}
+	set := v.childNodeSet(parent, step.node, nodes)
 	texts := make([]*textSet, len(set.places))
 	for i, place := range set.places {
 		for _, pred := range step.preds {

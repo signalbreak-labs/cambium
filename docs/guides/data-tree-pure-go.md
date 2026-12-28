@@ -169,16 +169,16 @@ printed as the string it was written as.
 
 ## Validation and defaults
 
-**A nil result covers only the checks that ran.** `Validate` silently skips
-unsupported expressions and paths. For example, a leaf of type leafref with a
-predicate such as `/m:user[m:name=current()/../m:sel]/m:name` can pass even when
-its target is missing. Callers cannot distinguish that skip from a successful
-lookup through the return value. In vendor-compatible mode, also check
-`cambium.ResolvedString.Unenforced` for patterns omitted at schema load time.
-For admission decisions that require full validation, load the schema in
-the [libyang backend](data-tree-libyang.md) and supply the surrounding data.
-A device-specific pattern may prevent schema loading or behave differently
-on the device. Verify those patterns separately.
+**A nil result covers only the checks that ran.** Under default options,
+`Validate` silently skips constructs outside its supported subset (such as
+XPath variables `$x`, expressions requiring opaque `anydata`/`anyxml` content,
+unresolved external-module `instance-identifier` targets, and unenforced
+vendor-compatible string patterns recorded in
+`cambium.ResolvedString.Unenforced`). Callers cannot distinguish a skip from a
+pass through the zero-value options; pass
+`ValidationOptions{StrictValidation: true}` to return an error wrapping
+`ErrUnsupportedValidation` instead. A device-specific pattern may prevent schema
+loading or behave differently on the device; verify those patterns separately.
 
 - `(*Tree).Validate() error` checks value types, mandatory leaves and choices,
   cardinality (`min`/`max-elements`), choice/case exclusivity, leaf-list value
@@ -200,8 +200,10 @@ on the device. Verify those patterns separately.
   `ErrUnsupportedValidation` instead of silently skipping an unsupported XPath
   expression, leafref path, unresolved external-module `instance-identifier`, or
   unenforced string pattern.
-  The rows of a list are looked up by their keys, so the time grows with the number of
-  references and rows, not with the product of both.
+  List entries and leaf-list elements are indexed by key and leaf value across
+  leafref, `instance-identifier`, `deref()`, and XPath equality predicates, so
+  lookup time grows with the number of references and rows rather than with the
+  product of both.
 - `(*Tree).ApplyDefaults() error` fills absent leaves and leaf-lists with their schema
   defaults inside the data that is present. On error, the original tree (including
   nested values and ordering) is unchanged. Values in the data stay, but a default can
@@ -391,16 +393,18 @@ several modules. It does **not** yet handle:
 - Cross-format conversion of an instance-identifier that names a module which is not
   known. It is written with the names that it had, which mean nothing in the other format.
 - RPC, action, and notification (operation) data.
-- The full XPath language — the engine implements a growing XPath 1.0 subset plus
-  the YANG functions `current`, `re-match`, `bit-is-set`, `derived-from`, and
-  `derived-from-or-self`, and **skips** an expression that needs anything else
-  rather than mis-evaluating it. For example, it does not support:
-  - the YANG functions `deref()` and `enum-value()`, and the XPath functions
-    `id()`, `lang()`, `name()`, `namespace-uri()`, `normalize-space()`,
-    `substring-after()`, `substring-before()`, and `translate()`;
-  - explicit axes such as `ancestor::` and `child::`, attributes (`@`), the
-    `text()` test, all names of one module (`m:*`), variables (`$x`), and a
-    predicate after a parenthesis or a function call, such as `(//m:x)[1]`;
+- The full XPath language — the engine implements XPath 1.0 (all 13 axes,
+  node-type tests, module wildcards `m:*`, filter predicates such as
+  `(//m:x)[1]`, and the core function library including `name`,
+  `namespace-uri`, `normalize-space`, `translate`, `substring-before`,
+  `substring-after`, `lang`, and `id`) plus the YANG 1.1 functions `current`,
+  `deref`, `enum-value`, `re-match`, `bit-is-set`, `derived-from`, and
+  `derived-from-or-self`. It skips an expression that needs anything outside
+  that subset (or wraps `ErrUnsupportedValidation` under `StrictValidation`)
+  rather than mis-evaluating it. Specifically, it does not yet support:
+  - XPath variables (`$x`), or populated `@` metadata attributes (pending
+    RFC 7952 metadata support in Phase 4); `id()` and `lang()` always return an
+    empty node-set and `false`, respectively;
   - the string-value and the children of an `anydata` or `anyxml` node that is not
     empty. A test for the node itself works, such as `../m:any`. A path such as
     `//m:x` needs the content only if that has a member `x` of that module, or of
@@ -421,10 +425,6 @@ several modules. It does **not** yet handle:
 - The string-value of an instance-identifier in XPath functions. `starts-with()`,
   `string-length()`, and the like read it in its JSON_IETF form, not with prefixes as in
   XML. Compare the node itself.
-- An index for the lists in XPath expressions. A `must` or `when` with a path such as
-  `/m:l[m:k=current()/../m:next]` looks at each entry of the list. If each entry has such
-  a condition, the time of `Validate` and `ApplyDefaults` grows with the square of the
-  number of entries. References by `leafref` and `instance-identifier` do have an index.
 
 Leaf values are now stored as format-neutral typed `Value` structs, with JSON_IETF
 and XML encoding/decoding isolated at the format codecs. Opaque

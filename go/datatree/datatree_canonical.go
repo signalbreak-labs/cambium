@@ -37,7 +37,8 @@ type leafType struct {
 	target       int
 	targetNeeded bool
 
-	loose bool // different texts can be the same value (see looseKey)
+	loose       bool // different texts can be the same value (see looseKey)
+	hasIdentity bool // type is identityref or union containing one
 
 	// For a member of a union.
 	place int          // among the members, from 1
@@ -77,6 +78,8 @@ func newLeafType(ti cambium.TypeInfo, m cambium.Module) leafType {
 		t.needsNode, t.loose = r.RequireInstance, true
 	}
 	t.loose = t.loose || slices.ContainsFunc(t.members, func(m leafType) bool { return m.loose || m.needsInstance() })
+	_, isID := ti.Resolved().(cambium.ResolvedIdentityRef)
+	t.hasIdentity = isID || slices.ContainsFunc(t.members, func(m leafType) bool { return m.hasIdentity })
 	return t
 }
 

@@ -168,7 +168,7 @@ func excludedMap(roots []cambium.SchemaNodeRef) map[cambium.SchemaNodeRef]bool {
 // evalConstraint parses and evaluates a constraint expression to a boolean. Any
 // parse or evaluation error is returned to the predicate-disposition boundary.
 func evalConstraint(ev *evaluator, expr string, c ectx) (bool, error) {
-	ast, err := parseXPath(expr)
+	ast, err := ev.parseExpr(expr)
 	if err != nil {
 		return false, err
 	}
