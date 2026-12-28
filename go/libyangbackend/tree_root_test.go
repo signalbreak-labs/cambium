@@ -5588,3 +5588,445 @@ func TestAnyxmlEmptyLeavesLeafListNotesLYBAndUnion(t *testing.T) {
 		}
 	})
 }
+
+func TestAnyxmlAnnotationsUnionDiffAndRecursiveLists(t *testing.T) {
+	const modB = `module b {
+ yang-version 1.1; namespace "urn:b"; prefix b;
+ leaf u { type union { type empty; type string; } }
+ leaf-list us { type union { type empty; type string; } }
+ leaf n { type uint8; }
+ leaf-list ns { type uint8; }
+ list item {
+  key k;
+  leaf k { type uint8; }
+  leaf-list ns { type uint8; }
+  container z { leaf s { type string; } }
+ }
+ list row { key k; leaf k { type empty; } }
+ container box {
+  presence yes;
+  leaf num { type int64; }
+  leaf dec { type decimal64 { fraction-digits 3; } }
+  leaf path { type instance-identifier { require-instance false; } }
+  leaf bits { type bits { bit x; bit y; } }
+ }
+}`
+	makeCtx := func(t *testing.T, body string) *b.Context {
+		t.Helper()
+		return constraintContext(t, "b", modB, "a", `module a {
+ yang-version 1.1; namespace "urn:a"; prefix a;
+ import b { prefix b; }
+ import ietf-yang-metadata { prefix md; }
+ md:annotation note { type string; }
+ `+body+`
+}`)
+	}
+	stripMount := func(s string) string {
+		s = strings.ReplaceAll(s, `,"ietf-yang-schema-mount:schema-mounts":{}`, "")
+		s = strings.ReplaceAll(s, `"ietf-yang-schema-mount:schema-mounts":{},`, "")
+		s = strings.ReplaceAll(s, `"ietf-yang-schema-mount:schema-mounts":{}`, "")
+		return s
+	}
+	shrinkJSON := func(t *testing.T, tr *b.DataTree) string {
+		t.Helper()
+		raw, err := tr.Serialize(b.FormatJSONIETF, b.SerializeFlags{Siblings: true, Shrink: true})
+		if err != nil {
+			t.Fatalf("Serialize JSON = %v", err)
+		}
+		return stripMount(string(raw))
+	}
+	allJSONNoMount := func(t *testing.T, tr *b.DataTree) string {
+		t.Helper()
+		raw, err := tr.Serialize(b.FormatJSONIETF, b.SerializeFlags{
+			Siblings:     true,
+			Shrink:       true,
+			WithDefaults: b.WithDefaultsAll,
+		})
+		if err != nil {
+			t.Fatalf("Serialize JSON all = %v", err)
+		}
+		return stripMount(string(raw))
+	}
+
+	t.Run("annotations_and_empty_values_in_anyxml", func(t *testing.T) {
+		for _, tc := range []struct{ name, step, xml, member, wantJSON string }{
+			{
+				"row_note", "b:item/b:k",
+				`<item xmlns="urn:b" xmlns:a="urn:a" a:note="row"><k>1</k></item>`,
+				`"b:item":[{"@":{"a:note":"row"},"k":1}]`,
+				`{"a:x":{"b:item":[{"@":{"a:note":"row"},"k":1}]}}`,
+			},
+			{
+				"key_note_after", "b:item/b:k",
+				`<item xmlns="urn:b" xmlns:a="urn:a"><k a:note="key">1</k></item>`,
+				`"b:item":[{"k":1,"@k":{"a:note":"key"}}]`,
+				`{"a:x":{"b:item":[{"k":1,"@k":{"a:note":"key"}}]}}`,
+			},
+			{
+				"key_note_before", "b:item/b:k",
+				`<item xmlns="urn:b" xmlns:a="urn:a"><k a:note="key">1</k></item>`,
+				`"b:item":[{"@k":{"a:note":"key"},"k":1}]`,
+				`{"a:x":{"b:item":[{"k":1,"@k":{"a:note":"key"}}]}}`,
+			},
+			{
+				"leaf_note_after", "b:n",
+				`<n xmlns="urn:b" xmlns:a="urn:a" a:note="num">1</n>`,
+				`"b:n":1,"@b:n":{"a:note":"num"}`,
+				`{"a:x":{"b:n":1,"@b:n":{"a:note":"num"}}}`,
+			},
+			{
+				"leaf_note_before", "b:n",
+				`<n xmlns="urn:b" xmlns:a="urn:a" a:note="num">1</n>`,
+				`"@b:n":{"a:note":"num"},"b:n":1`,
+				`{"a:x":{"b:n":1,"@b:n":{"a:note":"num"}}}`,
+			},
+			{
+				"leaflist_note_after", "b:ns",
+				`<ns xmlns="urn:b">1</ns><ns xmlns="urn:b" xmlns:a="urn:a" a:note="two">2</ns>`,
+				`"b:ns":[1,2],"@b:ns":[null,{"a:note":"two"}]`,
+				`{"a:x":{"b:ns":[1,2],"@b:ns":[null,{"a:note":"two"}]}}`,
+			},
+			{
+				"leaflist_note_before", "b:ns",
+				`<ns xmlns="urn:b">1</ns><ns xmlns="urn:b" xmlns:a="urn:a" a:note="two">2</ns>`,
+				`"@b:ns":[null,{"a:note":"two"}],"b:ns":[1,2]`,
+				`{"a:x":{"b:ns":[1,2],"@b:ns":[null,{"a:note":"two"}]}}`,
+			},
+			{
+				"container_note", "b:box/b:num",
+				`<box xmlns="urn:b" xmlns:a="urn:a" a:note="box"><num>1</num></box>`,
+				`"b:box":{"@":{"a:note":"box"},"num":"1"}`,
+				`{"a:x":{"b:box":{"@":{"a:note":"box"},"num":"1"}}}`,
+			},
+			{
+				"empty_union", "b:u",
+				`<u xmlns="urn:b"/>`,
+				`"b:u":[null]`,
+				`{"a:x":{"b:u":[null]}}`,
+			},
+			{
+				"empty_union_leaflist", "b:us",
+				`<us xmlns="urn:b"/>`,
+				`"b:us":[[null]]`,
+				`{"a:x":{"b:us":[[null]]}}`,
+			},
+			{
+				"empty_list_key", "b:row/b:k",
+				`<row xmlns="urn:b"><k/></row>`,
+				`"b:row":[{"k":[null]}]`,
+				`{"a:x":{"b:row":[{"k":[null]}]}}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := makeCtx(t, `
+ grouping g {
+  anyxml x;
+  leaf yes { type string; default Y; when "../x/`+tc.step+`"; }
+  leaf extra { type string; when "../x/`+tc.step+`"; }
+ }
+ uses g;
+ rpc r { input { uses g; } output { uses g; } }
+ notification n { uses g; }`)
+				xmlDoc := `<x xmlns="urn:a">` + tc.xml + `</x><extra xmlns="urn:a" xmlns:a="urn:a" a:note="M">V</extra>`
+				jsonDoc := `{"a:x":{` + tc.member + `}}`
+				dst, err := ctx.Parse(b.FormatXML, b.ParseMode{Strict: true}, []byte(xmlDoc))
+				if err != nil {
+					t.Fatalf("Parse XML = %v", err)
+				}
+				defer dst.Close()
+				before := allJSONNoMount(t, dst)
+				wire := shrinkJSON(t, dst)
+				reparsed, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(wire))
+				if err != nil {
+					t.Fatalf("reparse own output %s = %v", wire, err)
+				}
+				defer reparsed.Close()
+				if got := allJSONNoMount(t, reparsed); got != before {
+					t.Errorf("reparsed = %s, want %s", got, before)
+				}
+				src, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(jsonDoc))
+				if err != nil {
+					t.Fatalf("Parse JSON = %v", err)
+				}
+				defer src.Close()
+				if got := shrinkJSON(t, src); got != tc.wantJSON {
+					t.Errorf("src JSON = %s, want %s", got, tc.wantJSON)
+				}
+				path := "/a:x/" + strings.ReplaceAll(tc.step, "/b:", "/")
+				sel, err := src.Select(path)
+				if err != nil || sel.Len() != 1 && tc.step != "b:ns" {
+					t.Errorf("Select(%s) = %d, %v", path, sel.Len(), err)
+				}
+				if tc.step == "b:ns" && (err != nil || sel.Len() != 2) {
+					t.Errorf("Select(%s) = %d, %v; want 2", path, sel.Len(), err)
+				}
+				if _, err := src.Serialize(b.FormatXML, b.SerializeFlags{Shrink: true}); err != nil {
+					t.Errorf("Serialize XML = %v", err)
+				}
+				if err := dst.Merge(src, b.MergeOpts{}); err != nil {
+					t.Fatalf("Merge = %v", err)
+				}
+				if err := dst.AddDefaults(b.ImplicitOpts{}); err != nil {
+					t.Fatalf("AddDefaults = %v", err)
+				}
+				afterAdd := allJSONNoMount(t, dst)
+				if err := dst.Validate(b.ValidateMode{}); err != nil {
+					t.Fatalf("Validate = %v", err)
+				}
+				afterVal := allJSONNoMount(t, dst)
+				if !strings.Contains(before, `"a:note":"M"`) || !strings.Contains(before, `"a:yes":"Y"`) || afterAdd != before || afterVal != before {
+					t.Errorf("before=%s afterAdd=%s afterVal=%s", before, afterAdd, afterVal)
+				}
+				for _, op := range []struct {
+					name   string
+					opType b.OpType
+					root   string
+					output bool
+				}{
+					{"request", b.OpTypeRPC, "r", false},
+					{"reply", b.OpTypeReply, "r", true},
+					{"nt", b.OpTypeNotification, "n", false},
+				} {
+					opDoc := `{"a:` + op.root + `":{"x":{` + tc.member + `}}}`
+					ot, err := ctx.ParseOp(b.FormatJSONIETF, op.opType, []byte(opDoc))
+					if err != nil {
+						t.Fatalf("%s ParseOp = %v", op.name, err)
+					}
+					t.Cleanup(ot.Close)
+					opPath := "/a:" + op.root + "/x/" + strings.ReplaceAll(tc.step, "/b:", "/")
+					osel, err := ot.Select(opPath)
+					wantLen := 1
+					if tc.step == "b:ns" {
+						wantLen = 2
+					}
+					if err != nil || osel.Len() != wantLen {
+						t.Errorf("%s Select(%s) = %d, %v; want %d", op.name, opPath, osel.Len(), err, wantLen)
+					}
+					if err := ot.AddDefaults(b.ImplicitOpts{Output: op.output}); err != nil {
+						t.Fatalf("%s AddDefaults = %v", op.name, err)
+					}
+					if got := allJSONNoMount(t, ot); !strings.Contains(got, `"yes":"Y"`) {
+						t.Errorf("%s AddDefaults = %s; want default Y", op.name, got)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("diff_apply_settled_union_with_neighbors", func(t *testing.T) {
+		ctx := constraintContext(t, "a", `module a {
+ yang-version 1.1; namespace "urn:a"; prefix a;
+ grouping g {
+  leaf first { type uint8; }
+  leaf u { type union { type uint8; type boolean; type string; } }
+  leaf last { type uint8; }
+ }
+ uses g;
+ rpc r { input { uses g; } output { uses g; } }
+ notification n { uses g; }
+}`)
+		for _, mode := range []string{"valid", "request", "reply", "nt"} {
+			for _, pair := range [][2]string{
+				{"1", `"1"`}, {"true", `"true"`}, {`"two"`, `"1"`}, {`"1"`, `"2"`}, {`"1"`, "1"}, {"1", "2"},
+			} {
+				t.Run(mode+"/"+pair[0]+"_to_"+pair[1], func(t *testing.T) {
+					makeDoc := func(v string, n int) string {
+						if mode == "valid" {
+							return fmt.Sprintf(`{"a:first":%d,"a:u":%s,"a:last":%d}`, n, v, n)
+						}
+						root := "r"
+						if mode == "nt" {
+							root = "n"
+						}
+						return fmt.Sprintf(`{"a:%s":{"first":%d,"u":%s,"last":%d}}`, root, n, v, n)
+					}
+					parse := func(doc string) *b.DataTree {
+						switch mode {
+						case "valid":
+							tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
+							if err != nil {
+								t.Fatalf("Parse = %v", err)
+							}
+							return tr
+						case "request":
+							tr, err := ctx.ParseOp(b.FormatJSONIETF, b.OpTypeRPC, []byte(doc))
+							if err != nil {
+								t.Fatalf("ParseOp RPC = %v", err)
+							}
+							return tr
+						case "reply":
+							tr, err := ctx.ParseOp(b.FormatJSONIETF, b.OpTypeReply, []byte(doc))
+							if err != nil {
+								t.Fatalf("ParseOp Reply = %v", err)
+							}
+							return tr
+						default:
+							tr, err := ctx.ParseOp(b.FormatJSONIETF, b.OpTypeNotification, []byte(doc))
+							if err != nil {
+								t.Fatalf("ParseOp Notification = %v", err)
+							}
+							return tr
+						}
+					}
+					fromDoc, toDoc := makeDoc(pair[0], 2), makeDoc(pair[1], 3)
+					x, y := parse(fromDoc), parse(toDoc)
+					defer x.Close()
+					defer y.Close()
+					d, err := x.Diff(y, b.DiffOpts{})
+					if err != nil {
+						t.Fatalf("Diff = %v", err)
+					}
+					defer d.Close()
+					if err := x.DiffApply(d); err != nil {
+						t.Fatalf("DiffApply = %v (after=%s)", err, shrinkJSON(t, x))
+					}
+					if got := shrinkJSON(t, x); len(d.Edits()) != 3 || got != toDoc {
+						t.Errorf("edits=%d got=%s want=%s", len(d.Edits()), got, toDoc)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("recursive_list_in_anyxml_and_anydata", func(t *testing.T) {
+		ctx := constraintContext(t, "a", `module a {
+ yang-version 1.1; namespace "urn:a"; prefix a;
+ list row { key k; leaf k { type uint8; } anyxml x; anydata d; }
+ list other { key k; leaf k { type uint8; } }
+}`)
+		for _, tc := range []struct{ doc, want string }{
+			{`{"a:row":[{"k":1,"x":{"a:row":[{"k":2}]}}]}`, `{"a:row":[{"k":1,"x":{"a:row":[{"k":2}]}}]}`},
+			{`{"a:row":[{"k":1,"d":{"a:row":[{"k":2}]}}]}`, `{"a:row":[{"k":1,"d":{"row":[{"k":2}]}}]}`},
+			{`{"a:row":[{"k":1,"x":{"a:row":[{"k":2},{"k":3}]}},{"k":4}]}`, `{"a:row":[{"k":1,"x":{"a:row":[{"k":2},{"k":3}]}},{"k":4}]}`},
+			{`{"a:row":[{"k":1,"x":{"a:other":[{"k":2}]}}]}`, `{"a:row":[{"k":1,"x":{"a:other":[{"k":2}]}}]}`},
+		} {
+			tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(tc.doc))
+			if err != nil {
+				t.Fatalf("Parse(%s) = %v", tc.doc, err)
+			}
+			t.Cleanup(tr.Close)
+			got := shrinkJSON(t, tr)
+			if !json.Valid([]byte(got)) || got != tc.want {
+				t.Errorf("Serialize = %s (valid=%v), want %s", got, json.Valid([]byte(got)), tc.want)
+			}
+			sl, err := tr.Slice([]string{"/a:row[k='1']"})
+			if err != nil {
+				t.Fatalf("Slice = %v", err)
+			}
+			t.Cleanup(sl.Close)
+			slGot := shrinkJSON(t, sl)
+			if !json.Valid([]byte(slGot)) {
+				t.Errorf("Slice Serialize = %s, want valid JSON", slGot)
+			}
+		}
+	})
+
+	t.Run("settled_union_behind_leafref", func(t *testing.T) {
+		ctx := constraintContext(t, "a", `module a {
+ yang-version 1.1; namespace "urn:a"; prefix a;
+ anyxml x;
+ leaf u { type union { type uint8; type string; } }
+ leaf ref { type leafref { path "../u"; require-instance false; } }
+}`)
+		for _, tc := range []struct {
+			wrap     string
+			path     string
+			ordinary bool
+		}{
+			{`{"a:ref":%s}`, "/a:ref", true},
+			{`{"a:x":{"a:ref":%s}}`, "/a:x", false},
+			{`{"a:x":{"a:u":%s}}`, "/a:x", false},
+		} {
+			for _, pair := range [][2]string{{"1", `"1"`}, {`"1"`, "1"}} {
+				fromDoc := fmt.Sprintf(tc.wrap, pair[0])
+				toDoc := fmt.Sprintf(tc.wrap, pair[1])
+				x, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(fromDoc))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(x.Close)
+				y, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(toDoc))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(y.Close)
+				d, err := x.Diff(y, b.DiffOpts{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(d.Close)
+				if len(d.Edits()) != 1 || d.Edits()[0].Path() != tc.path || d.Edits()[0].Op() != b.DiffOpReplace {
+					t.Errorf("%s -> %s: edits=%d, want 1 replace at %s", fromDoc, toDoc, len(d.Edits()), tc.path)
+				}
+				cp, err := x.Duplicate()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(cp.Close)
+				if err := cp.DiffApply(d); err != nil {
+					t.Errorf("%s -> %s: DiffApply = %v", fromDoc, toDoc, err)
+				}
+				if got := shrinkJSON(t, cp); got != toDoc {
+					t.Errorf("%s -> %s: DiffApply got %s, want %s", fromDoc, toDoc, got, toDoc)
+				}
+				if tc.ordinary {
+					if err := x.Merge(y, b.MergeOpts{}); err == nil {
+						t.Errorf("%s -> %s: Merge = nil, want conflict", fromDoc, toDoc)
+					}
+					if got := shrinkJSON(t, x); got != fromDoc {
+						t.Errorf("%s -> %s: failed Merge mutated target to %s", fromDoc, toDoc, got)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("anyxml_empty_collision_key_order_and_nested_literals", func(t *testing.T) {
+		ctx := makeCtx(t, "anyxml x;")
+		for _, tc := range []struct {
+			name, member, want string
+			checkItem          bool
+		}{
+			{"empty_union_collision", `"b:u":[null],"u":"other"`, `{"a:x":{"b:u":[null],"u":"other"}}`, false},
+			{"empty_key", `"b:row":[{"k":[null]}]`, `{"a:x":{"b:row":[{"k":[null]}]}}`, false},
+			{"list_before_key", `"b:item":[{"ns":[1,2],"k":1}]`, `{"a:x":{"b:item":[{"k":1,"ns":[1,2]}]}}`, true},
+			{"container_before_key", `"b:item":[{"z":{"s":"v"},"k":1}]`, `{"a:x":{"b:item":[{"k":1,"z":{"s":"v"}}]}}`, true},
+			{"nested_num_literal", `"b:box":{"num":"00012"}`, `{"a:x":{"b:box":{"num":"00012"}}}`, false},
+			{"nested_dec_literal", `"b:box":{"dec":"3.000"}`, `{"a:x":{"b:box":{"dec":"3.000"}}}`, false},
+			{"nested_path_literal", `"b:box":{"path":"/b:item[k='01']"}`, `{"a:x":{"b:box":{"path":"/b:item[k='01']"}}}`, false},
+			{"nested_bits_literal", `"b:box":{"bits":"y x"}`, `{"a:x":{"b:box":{"bits":"y x"}}}`, false},
+			{"anyxml_self_at_literal", `"@":{"a:note":"x"}`, `{"a:x":{"@":{"a:note":"x"}}}`, false},
+			{"invalid_meta_val_literal", `"b:n":1,"@b:n":true`, `{"a:x":{"b:n":1,"@b:n":true}}`, false},
+			{"empty_meta_obj_literal", `"b:n":1,"@b:n":{}`, `{"a:x":{"b:n":1,"@b:n":{}}}`, false},
+			{"dup_meta_literal", `"b:n":1,"@b:n":{"a:note":"1"},"@b:n":{"a:note":"2"}`, `{"a:x":{"b:n":1,"@b:n":{"a:note":"1"},"@b:n":{"a:note":"2"}}}`, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				doc := `{"a:x":{` + tc.member + `}}`
+				tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true}, []byte(doc))
+				if err != nil {
+					t.Fatalf("Parse(%s) = %v", doc, err)
+				}
+				defer tr.Close()
+				sl, err := tr.Slice([]string{"/a:x"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer sl.Close()
+				for _, v := range []*b.DataTree{tr, sl} {
+					if got := shrinkJSON(t, v); got != tc.want {
+						t.Errorf("got %s, want %s", got, tc.want)
+					}
+				}
+				if tc.checkItem {
+					sel, err := tr.Select("/a:x/b:item/k")
+					if err != nil || sel.Len() != 1 {
+						t.Errorf("Select(/a:x/b:item/k) = %d, %v; want 1", sel.Len(), err)
+					}
+					if _, err := tr.Serialize(b.FormatXML, b.SerializeFlags{Shrink: true}); err != nil {
+						t.Errorf("Serialize XML = %v", err)
+					}
+				}
+			})
+		}
+	})
+}
