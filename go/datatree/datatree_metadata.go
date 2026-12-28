@@ -376,14 +376,15 @@ func writeXMLDeclsAndAttrs(b *bytes.Buffer, elemModule cambium.Module, valueDecl
 		text, valDecls := xmlAnnotationText(a.value, elemModule)
 		text, valDecls = resolveNonCollidingDecls(a.value, elemModule, text, valDecls, declared)
 		for _, vd := range valDecls {
-			if declared[vd.prefix] == "" {
-				declared[vd.prefix] = vd.uri
-				b.WriteString(" xmlns:")
-				b.WriteString(vd.prefix)
-				b.WriteString(`="`)
-				b.WriteString(escapeXMLAttr(vd.uri))
-				b.WriteByte('"')
+			if declared[vd.prefix] != "" {
+				continue
 			}
+			declared[vd.prefix] = vd.uri
+			b.WriteString(" xmlns:")
+			b.WriteString(vd.prefix)
+			b.WriteString(`="`)
+			b.WriteString(escapeXMLAttr(vd.uri))
+			b.WriteByte('"')
 		}
 		pfx := a.def.prefix
 		if bound, exists := declared[pfx]; exists && bound != a.def.namespace {
