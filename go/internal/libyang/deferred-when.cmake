@@ -1393,10 +1393,12 @@ replace_once([=[
 ly_bool
 cam_has_opaque(const struct lyd_node *siblings, const struct lysc_node *schema)
 {
-    const struct lyd_node *node, *first = lyd_first_sibling(siblings);
+    const struct lyd_node *node;
 
-    for (node = first ? first->prev : NULL; node && !node->schema; node = (node == first) ? NULL : node->prev) {
-        LY_CHECK_RET((lyd_node_module(node) == schema->module) && !strcmp(LYD_NAME(node), schema->name), 1);
+    LY_LIST_FOR(lyd_first_sibling(siblings), node) {
+        if (!node->schema && cam_opaq_matches_schema(node, schema)) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -1972,8 +1974,17 @@ uint16_t cam_node_side(const struct lyd_node *node);
 const struct lysc_node *cam_opaque_case(const struct lyd_node *siblings, const struct lysc_node *in,
         const struct lysc_node *except);
 
-/* Whether there is an opaque node for the schema node. They are behind all others. */
+/* Whether there is an opaque node for the schema node. */
 ly_bool cam_has_opaque(const struct lyd_node *siblings, const struct lysc_node *schema);
+
+/* Whether node or an ancestor is an anyxml node. */
+ly_bool cam_tree_in_anyxml(const struct lyd_node *node);
+
+/* Resolve an opaque node inside anyxml (or ordinary opaque node) to its schema node, or NULL. */
+const struct lysc_node *cam_anyxml_opaq_snode(const struct lyd_node *opaq);
+
+/* Whether an opaque sibling matches a schema node (including prefixed names inside anyxml). */
+ly_bool cam_opaq_matches_schema(const struct lyd_node *opaq, const struct lysc_node *schema);
 
 /* Whether a node is not removed together with the defaults around it: a given node, a default of
  * state data if they are kept, or a container with such a node or with metadata. The metadata of an
@@ -6307,7 +6318,7 @@ replace_once([=[
 ]=] [=[
                 goto next_iter;
             }
-            if (!(options & LYD_NEW_PATH_UPDATE) && cam_has_opaque(cur_parent ? lyd_child(cur_parent) : parent, schema)) {
+            if (!(options & LYD_NEW_PATH_UPDATE) && cam_has_opaque(cur_parent ? lyd_child_any(cur_parent) : parent, schema)) {
                 LOGVAL(ctx, NULL, LYVE_REFERENCE, "Path \"%s\" already exists.", path);
                 ret = LY_EEXIST;
                 goto cleanup;
@@ -6318,6 +6329,8 @@ replace_once([=[
 replace_once([=[
     /* create all the non-existing nodes in a loop */
     for ( ; path_idx < LY_ARRAY_COUNT(p); ++path_idx) {
+        cur_parent = node;
+        schema = p[path_idx].node;
 ]=] [=[
     /* a new parent has no instances */
     for (count = path_idx + 1; count < LY_ARRAY_COUNT(p); ++count) {
@@ -6333,6 +6346,15 @@ replace_once([=[
 create:
     /* create all the non-existing nodes in a loop */
     for ( ; path_idx < LY_ARRAY_COUNT(p); ++path_idx) {
+        cur_parent = node;
+        schema = p[path_idx].node;
+
+        if ((schema->nodetype != LYS_LEAF) && cam_tree_in_anyxml(cur_parent) &&
+                cam_has_opaque(cur_parent ? lyd_child_any(cur_parent) : parent, schema)) {
+            LOGVAL(ctx, NULL, LYVE_REFERENCE, "Path \"%s\" already exists.", path);
+            ret = LY_EEXIST;
+            goto cleanup;
+        }
 ]=])
 # The defaults of an operation are those of the side that its nodes have. The option only
 # decides if it has none. The child nodes of the side are the key in the hash table, because
@@ -6499,6 +6521,29 @@ replace_once([=[
         term->flags |= LYD_NEW;
 ]=])
 # So is a node with another value (and clear any stale yang:cam_json_raw spelling).
+# Inside anyxml, update leaf-list values and list keys in place so array order and untouched
+# descendant raw spellings/order are preserved.
+replace_once([=[
+    if (!LYD_NODE_IS_ALONE(target) && lyds_is_supported(target)) {
+]=] [=[
+    if (!cam_tree_in_anyxml(lyd_parent(target)) && !LYD_NODE_IS_ALONE(target) && lyds_is_supported(target)) {
+]=])
+replace_once([=[
+        /* update hash */
+        lyd_hash(target);
+
+        /* reinsert hash */
+        LY_CHECK_RET(lyd_insert_hash(target));
+]=] [=[
+        /* update hash */
+        if ((struct lyd_node *)term != target) {
+            lyd_hash((struct lyd_node *)term);
+        }
+        lyd_hash(target);
+
+        /* reinsert hash */
+        LY_CHECK_RET(lyd_insert_hash(target));
+]=])
 replace_once([=[
     if (val_change) {
         term->flags |= LYD_NEW;
@@ -7887,6 +7932,7 @@ cam_all_new(const struct lyd_node *node)
 }
 
 static const struct lyd_meta *cam_find_meta_raw_entry(const struct lyd_node *node, const struct lyd_meta *target);
+static const struct lyd_meta *cam_find_ll_meta_len_entry(const struct lyd_node *node);
 
 /* Reconcile descendant annotations when merging anyxml/anydata: keep target annotations, add missing source ones. */
 static LY_ERR
@@ -7895,7 +7941,27 @@ cam_reconcile_node_annotations(struct lyd_node *new_node, const struct lyd_node 
     if (new_node->schema && old_node->schema) {
         struct lyd_meta *src_metas = NULL, *src_tail = NULL, *m, *next_m, **prev_p;
         const struct lyd_meta *old_m, *raw_m;
+        ly_bool old_has_printable = 0;
         LY_ERR rc = LY_SUCCESS;
+
+        for (old_m = old_node->meta; old_m; old_m = old_m->next) {
+            if (!lyd_meta_is_internal(old_m)) {
+                old_has_printable = 1;
+                break;
+            }
+        }
+        if (old_has_printable &&
+                ((new_node->schema->nodetype & (LYS_CONTAINER | LYS_LIST)) ||
+                (new_node->schema->nodetype == LYS_ANYDATA))) {
+            const struct lyd_node *c;
+
+            LY_LIST_FOR(lyd_child_any(new_node), c) {
+                if (!c->schema && !strcmp(LYD_NAME(c), "@")) {
+                    LOGVAL(LYD_CTX(new_node), new_node, LYVE_DATA, "Duplicate JSON metadata member \"@\".");
+                    return LY_EEXIST;
+                }
+            }
+        }
 
         prev_p = &new_node->meta;
         while ((m = *prev_p)) {
@@ -7956,6 +8022,18 @@ cam_reconcile_node_annotations(struct lyd_node *new_node, const struct lyd_node 
             next_m = m->next;
             m->next = NULL;
             lyd_insert_meta(new_node, m, 0);
+        }
+
+        if ((new_node->schema->nodetype == LYS_LEAFLIST) &&
+                (!new_node->prev->next || (new_node->prev->schema != new_node->schema)) &&
+                !cam_find_ll_meta_len_entry(new_node)) {
+            const struct lyd_meta *old_ll_m = cam_find_ll_meta_len_entry(old_node);
+            if (old_ll_m) {
+                rc = lyd_dup_meta_single(old_ll_m, new_node, NULL);
+                if (rc) {
+                    return rc;
+                }
+            }
         }
     } else if (!new_node->schema && !old_node->schema) {
         const struct ly_ctx *ctx = LYD_CTX(new_node);
@@ -8159,8 +8237,9 @@ lyd_insert_node_last(struct lyd_node *parent, struct lyd_node **first_sibling, s
         if (node->flags & LYD_EXT) {
 ]=] [=[
 ly_bool cam_same_opaque(const struct lyd_node *node1, const struct lyd_node *node2, ly_bool is_entry);
+const struct lysc_node *cam_opaque_schema(const struct lyd_node *parent_trg, const struct lyd_node *src);
 
-static ly_bool
+ly_bool
 cam_tree_in_anyxml(const struct lyd_node *node)
 {
     for ( ; node; node = lyd_parent(node)) {
@@ -8169,6 +8248,62 @@ cam_tree_in_anyxml(const struct lyd_node *node)
         }
     }
     return 0;
+}
+
+const struct lysc_node *
+cam_anyxml_opaq_snode(const struct lyd_node *opaq)
+{
+    const struct lyd_node_opaq *o = (const struct lyd_node_opaq *)opaq;
+    const struct lyd_node *parent;
+    const struct lysc_node *sparent, *snode;
+    const struct lys_module *mod;
+    const char *raw, *colon;
+
+    if (!opaq || opaq->schema || !(parent = lyd_parent(opaq)) || !parent->schema) {
+        return NULL;
+    }
+    raw = o->name.name;
+    if (!raw || !raw[0] || (raw[0] == '@')) {
+        return NULL;
+    }
+    if (o->name.module_name) {
+        return cam_opaque_schema(parent, opaq);
+    }
+    colon = strchr(raw, ':');
+    if (parent->schema->nodetype & (LYS_ANYXML | LYS_ANYDATA)) {
+        if (!colon || (colon == raw) || !colon[1]) {
+            return NULL;
+        }
+        mod = ly_ctx_get_module_implemented2(LYD_CTX(parent), raw, colon - raw);
+        return mod ? cam_find_schema(NULL, mod, colon + 1, strlen(colon + 1), 0) : NULL;
+    }
+    sparent = parent->schema;
+    if (colon) {
+        if ((colon == raw) || !colon[1]) {
+            return NULL;
+        }
+        mod = ly_ctx_get_module_implemented2(LYD_CTX(parent), raw, colon - raw);
+        if (!mod || (mod == sparent->module)) {
+            return NULL;
+        }
+        snode = cam_find_schema(sparent, mod, colon + 1, strlen(colon + 1), 0);
+        return snode ? snode : cam_find_schema(sparent, mod, colon + 1, strlen(colon + 1), LYS_GETNEXT_OUTPUT);
+    }
+    mod = sparent->module;
+    snode = cam_find_schema(sparent, mod, raw, strlen(raw), 0);
+    return snode ? snode : cam_find_schema(sparent, mod, raw, strlen(raw), LYS_GETNEXT_OUTPUT);
+}
+
+ly_bool
+cam_opaq_matches_schema(const struct lyd_node *opaq, const struct lysc_node *schema)
+{
+    if (!opaq || opaq->schema || !schema) {
+        return 0;
+    }
+    if (((const struct lyd_node_opaq *)opaq)->name.module_name || !cam_tree_in_anyxml(lyd_parent(opaq))) {
+        return (lyd_node_module(opaq) == schema->module) && !strcmp(LYD_NAME(opaq), schema->name);
+    }
+    return cam_anyxml_opaq_snode(opaq) == schema;
 }
 
 static const char *
@@ -8221,6 +8356,60 @@ cam_find_meta_json_raw(const struct lyd_node *node, const struct lyd_meta *targe
         return NULL;
     }
     return lyd_get_meta_value(m) + strlen(target->annotation->module->name) + 1 + strlen(target->name) + 1;
+}
+
+static const struct lyd_meta *
+cam_find_ll_meta_len_entry(const struct lyd_node *node)
+{
+    const struct lyd_meta *m;
+
+    if (!node || !node->schema) {
+        return NULL;
+    }
+    for (m = node->meta; m; m = m->next) {
+        if (!strcmp(m->annotation->module->name, "yang") && !strcmp(m->name, "cam_ll_meta_len")) {
+            return m;
+        }
+    }
+    return NULL;
+}
+
+static const char *
+cam_find_ll_meta_len(const struct lyd_node *node)
+{
+    const struct lyd_meta *m = cam_find_ll_meta_len_entry(node);
+
+    return m ? lyd_get_meta_value(m) : NULL;
+}
+
+static uint32_t
+cam_effective_ll_meta_len(const struct lyd_node *first_ll)
+{
+    const struct lyd_node *iter;
+    const struct lyd_meta *m;
+    const char *len_str = cam_find_ll_meta_len(first_ll);
+    uint32_t total = 0, highest = 0, stored = 0;
+
+    for (iter = first_ll; iter && (iter->schema == first_ll->schema); iter = iter->next) {
+        total++;
+        for (m = iter->meta; m; m = m->next) {
+            if (!lyd_meta_is_internal(m)) {
+                highest = total;
+                break;
+            }
+        }
+    }
+    if (len_str) {
+        stored = (uint32_t)strtoul(len_str, NULL, 10);
+        if (stored < highest) {
+            stored = highest;
+        }
+        if (stored > total) {
+            stored = total;
+        }
+        return stored;
+    }
+    return highest ? total : UINT32_MAX;
 }
 
 static LY_ERR
@@ -8286,6 +8475,14 @@ cam_compare_any_meta(const struct lyd_node *node1, const struct lyd_node *node2)
             const char *raw1 = cam_find_json_raw(node1);
             const char *raw2 = cam_find_json_raw(node2);
             if ((!!raw1 != !!raw2) || (raw1 && strcmp(raw1, raw2))) {
+                return LY_ENOT;
+            }
+        }
+        if ((node1->schema->nodetype == LYS_LEAFLIST) &&
+                cam_tree_in_anyxml(lyd_parent(node1)) && cam_tree_in_anyxml(lyd_parent(node2)) &&
+                (!node1->prev->next || (node1->prev->schema != node1->schema)) &&
+                (!node2->prev->next || (node2->prev->schema != node2->schema))) {
+            if (cam_effective_ll_meta_len(node1) != cam_effective_ll_meta_len(node2)) {
                 return LY_ENOT;
             }
         }
@@ -8532,7 +8729,8 @@ cam_strip_anyxml_raw_meta(struct lyd_node *node)
     for (m = node->meta; m; m = next) {
         next = m->next;
         if (!strcmp(m->annotation->module->name, "yang") &&
-                (!strcmp(m->name, "cam_json_raw") || !strcmp(m->name, "cam_meta_raw"))) {
+                (!strcmp(m->name, "cam_json_raw") || !strcmp(m->name, "cam_meta_raw") ||
+                !strcmp(m->name, "cam_ll_meta_len"))) {
             lyd_free_meta_single(m);
         }
     }
@@ -8552,7 +8750,16 @@ cam_canonicalize_from_anyxml(struct lyd_node *node)
         return;
     }
 
-    LY_LIST_FOR(lyd_child_any(node), child) {
+    LY_LIST_FOR_SAFE(lyd_child_any(node), next, child) {
+        if (!child->schema && (((const struct lyd_node_opaq *)child)->hints & 0x00080000u) &&
+                ((const struct lyd_node_opaq *)child)->value &&
+                !strcmp(((const struct lyd_node_opaq *)child)->value, "[]")) {
+            const struct lysc_node *snode = cam_anyxml_opaq_snode(child);
+            if (snode && (snode->nodetype & (LYS_LEAFLIST | LYS_LIST))) {
+                lyd_free_tree(child);
+                continue;
+            }
+        }
         cam_canonicalize_from_anyxml(child);
     }
 
@@ -8626,7 +8833,11 @@ replace_once([=[
             if (cam_old_child && ((struct lyd_node_any *)match_trg)->child) {
                 cam_rc = cam_reconcile_any_annotations(((struct lyd_node_any *)match_trg)->child, cam_old_child);
                 if (cam_rc) {
-                    lyd_free_siblings(cam_old_child);
+                    lyd_free_siblings(((struct lyd_node_any *)match_trg)->child);
+                    ((struct lyd_node_any *)match_trg)->child = cam_old_child;
+                    LY_LIST_FOR(cam_old_child, cam_iter) {
+                        cam_iter->parent = match_trg;
+                    }
                     return cam_rc;
                 }
             }
@@ -8930,7 +9141,7 @@ replace_once([=[
     stmt->prefix_data = mod;
     stmt->kw = LY_STMT_TYPE;
 
-    /* add internal cam_json_raw and cam_meta_raw annotations on built-in yang module */
+    /* add internal cam_json_raw, cam_meta_raw, and cam_ll_meta_len annotations on built-in yang module */
     LY_ARRAY_NEW_RET(PARSER_CTX(pctx), mod->exts, extp, LY_EMEM);
     LY_CHECK_RET(lysdict_insert(mod->mod->ctx, "md:annotation", 0, &extp->name));
     LY_CHECK_RET(lysdict_insert(mod->mod->ctx, "cam_json_raw", 0, &extp->argument));
@@ -8951,6 +9162,23 @@ replace_once([=[
     LY_ARRAY_NEW_RET(PARSER_CTX(pctx), mod->exts, extp, LY_EMEM);
     LY_CHECK_RET(lysdict_insert(mod->mod->ctx, "md:annotation", 0, &extp->name));
     LY_CHECK_RET(lysdict_insert(mod->mod->ctx, "cam_meta_raw", 0, &extp->argument));
+    extp->format = LY_VALUE_SCHEMA;
+    extp->prefix_data = mod;
+    extp->parent = mod;
+    extp->parent_stmt = LY_STMT_MODULE;
+    extp->flags = LYS_INTERNAL;
+
+    extp->child = stmt = calloc(1, sizeof *extp->child);
+    LY_CHECK_ERR_RET(!stmt, LOGMEM(mod->mod->ctx), LY_EMEM);
+    LY_CHECK_RET(lysdict_insert(mod->mod->ctx, "type", 0, &stmt->stmt));
+    LY_CHECK_RET(lysdict_insert(mod->mod->ctx, "string", 0, &stmt->arg));
+    stmt->format = LY_VALUE_SCHEMA;
+    stmt->prefix_data = mod;
+    stmt->kw = LY_STMT_TYPE;
+
+    LY_ARRAY_NEW_RET(PARSER_CTX(pctx), mod->exts, extp, LY_EMEM);
+    LY_CHECK_RET(lysdict_insert(mod->mod->ctx, "md:annotation", 0, &extp->name));
+    LY_CHECK_RET(lysdict_insert(mod->mod->ctx, "cam_ll_meta_len", 0, &extp->argument));
     extp->format = LY_VALUE_SCHEMA;
     extp->prefix_data = mod;
     extp->parent = mod;
@@ -9094,7 +9322,7 @@ replace_range("    if (wd_mod) {
         /* write the \"default\" metadata */
 " "    /* write all the node metadata */
 " "")
-# Round-trip internal yang:cam_json_raw and yang:cam_meta_raw metadata across same-build LYB.
+# Round-trip internal yang:cam_json_raw, yang:cam_meta_raw, and yang:cam_ll_meta_len metadata across same-build LYB.
 replace_once([=[
     LY_LIST_FOR(node->meta, iter) {
         if (!lyd_metadata_should_print(iter)) {
@@ -9103,7 +9331,8 @@ replace_once([=[
         if (count == LYB_METADATA_END_COUNT - 1) {
 ]=] [=[
     LY_LIST_FOR(node->meta, iter) {
-        if (!lyd_metadata_should_print(iter) && strcmp(iter->name, "cam_json_raw") && strcmp(iter->name, "cam_meta_raw")) {
+        if (!lyd_metadata_should_print(iter) && strcmp(iter->name, "cam_json_raw") &&
+                strcmp(iter->name, "cam_meta_raw") && strcmp(iter->name, "cam_ll_meta_len")) {
             continue;
         }
         if (count == LYB_METADATA_END_COUNT - 1) {
@@ -9117,7 +9346,8 @@ replace_once([=[
 ]=] [=[
     /* write all the node metadata */
     LY_LIST_FOR(node->meta, iter) {
-        if (!lyd_metadata_should_print(iter) && strcmp(iter->name, "cam_json_raw") && strcmp(iter->name, "cam_meta_raw")) {
+        if (!lyd_metadata_should_print(iter) && strcmp(iter->name, "cam_json_raw") &&
+                strcmp(iter->name, "cam_meta_raw") && strcmp(iter->name, "cam_ll_meta_len")) {
             continue;
         }
 ]=])
@@ -9248,7 +9478,8 @@ replace_once([=[
     }
 ]=] [=[
     if (!strcmp(meta->annotation->module->name, "yang") &&
-            (!strcmp(arg, "lyds_tree") || !strcmp(arg, "cam_json_raw") || !strcmp(arg, "cam_meta_raw"))) {
+            (!strcmp(arg, "lyds_tree") || !strcmp(arg, "cam_json_raw") || !strcmp(arg, "cam_meta_raw") ||
+            !strcmp(arg, "cam_ll_meta_len"))) {
         return 1;
     }
 ]=])
@@ -9506,6 +9737,22 @@ cam_find_meta_json_raw(const struct lyd_node *node, const struct lyd_meta *targe
     return NULL;
 }
 
+static const char *
+cam_find_ll_meta_len(const struct lyd_node *node)
+{
+    const struct lyd_meta *m;
+
+    if (!node || !node->schema) {
+        return NULL;
+    }
+    for (m = node->meta; m; m = m->next) {
+        if (!strcmp(m->annotation->module->name, "yang") && !strcmp(m->name, "cam_ll_meta_len")) {
+            return lyd_get_meta_value(m);
+        }
+    }
+    return NULL;
+}
+
 static int
 json_nscmp(const struct lyd_node *node1, const struct lysc_node *snode1, const struct lyd_node *node2)
 {
@@ -9681,6 +9928,18 @@ replace_once([=[
         assert(node->schema->nodetype == LYS_LEAFLIST);
 
         LY_CHECK_RET(cam_json_print_term_value(pctx, node));
+]=])
+replace_once([=[
+            if (wd_mod || node_has_printable_meta(node)) {
+                /* we will be printing metadata for these siblings */
+                pctx->first_leaflist = node;
+            }
+]=] [=[
+            if (wd_mod || node_has_printable_meta(node) ||
+                    (cam_node_in_anyxml(lyd_parent(node)) && cam_find_ll_meta_len(node))) {
+                /* we will be printing metadata for these siblings */
+                pctx->first_leaflist = node;
+            }
 ]=])
 # RFC 7952 section 5.2.2 places anydata annotations inside the object's "@" member,
 # while section 5.2.3 keeps anyxml annotations as sibling "@name".
@@ -9967,15 +10226,81 @@ cam_only_root(const struct jsonpr_ctx *pctx, const struct lyd_node *node)
  * @brief Print leaf-list's metadata or opaque nodes attributes.
 ]=])
 replace_once([=[
+    const struct lyd_node *prev, *node, *iter;
+    const struct lys_module *wd_mod = NULL, *iter_wdmod;
+    const struct lyd_node_opaq *opaq = NULL;
+]=] [=[
+    const struct lyd_node *prev, *node, *iter;
+    const struct lys_module *wd_mod = NULL, *iter_wdmod;
+    const struct lyd_node_opaq *opaq = NULL;
+    uint32_t cam_limit = UINT32_MAX, cam_printed = 0;
+]=])
+replace_once([=[
+    if (node->schema) {
+        LY_CHECK_RET(json_print_member(pctx, node, NULL, 1));
+    } else {
+        opaq = (struct lyd_node_opaq *)node;
+        LY_CHECK_RET(json_print_member2(pctx, node->parent, opaq->format, &opaq->name, 1));
+    }
+
+    ly_print_(pctx->out, "[%s", (DO_FORMAT ? "\n" : ""));
+    LEVEL_INC;
     LY_LIST_FOR(node, iter) {
         PRINT_COMMA;
         if (iter->schema && ((iter->flags]=] [=[
+    if (node->schema) {
+        LY_CHECK_RET(json_print_member(pctx, node, NULL, 1));
+        if (cam_node_in_anyxml(lyd_parent(node))) {
+            const char *cam_len_str = cam_find_ll_meta_len(node);
+            if (cam_len_str) {
+                uint32_t cam_total = 0, cam_highest = 0;
+                uint32_t cam_stored = (uint32_t)strtoul(cam_len_str, NULL, 10);
+
+                LY_LIST_FOR(node, iter) {
+                    if (!matching_node(node, iter)) {
+                        break;
+                    } else if (cam_only_root(pctx, iter) ? (iter != pctx->root) : !lyd_node_should_print(iter, pctx->options)) {
+                        continue;
+                    }
+                    cam_total++;
+                    if ((iter->flags & LYD_DEFAULT) || ((pctx->options & LYD_PRINT_WD_ALL_TAG) && lyd_is_default(iter))) {
+                        iter_wdmod = wd_mod;
+                    } else {
+                        iter_wdmod = NULL;
+                    }
+                    if (node_has_printable_meta(iter) || iter_wdmod) {
+                        cam_highest = cam_total;
+                    }
+                }
+                cam_limit = (cam_stored > cam_highest) ? cam_stored : cam_highest;
+                if (cam_limit > cam_total) {
+                    cam_limit = cam_total;
+                }
+            }
+        }
+    } else {
+        opaq = (struct lyd_node_opaq *)node;
+        LY_CHECK_RET(json_print_member2(pctx, node->parent, opaq->format, &opaq->name, 1));
+    }
+
+    if (cam_limit == 0) {
+        ly_print_(pctx->out, "[]");
+        LEVEL_PRINTED;
+        return LY_SUCCESS;
+    }
+
+    ly_print_(pctx->out, "[%s", (DO_FORMAT ? "\n" : ""));
+    LEVEL_INC;
     LY_LIST_FOR(node, iter) {
         if (!matching_node(node, iter)) {
             break;
         } else if (cam_only_root(pctx, iter) ? (iter != pctx->root) : !lyd_node_should_print(iter, pctx->options)) {
             continue;
         }
+        if (cam_printed >= cam_limit) {
+            break;
+        }
+        cam_printed++;
         PRINT_COMMA;
         if (iter->schema && ((iter->flags]=])
 replace_once([=[
@@ -10212,6 +10537,12 @@ replace_once([=[
     nodetype = node->schema ? node->schema->nodetype : LYS_CONTAINER;
 ]=])
 replace_once([=[
+next_entry:
+        if (status == LYJSON_ARRAY_CLOSED) {
+            /* no more metadata */
+            goto cleanup;
+        }
+
         /* move into the array/next item */
         LY_CHECK_GOTO(rc = lyjson_ctx_next(lydctx->jsonctx, &status), cleanup);
         instance++;
@@ -10236,8 +10567,21 @@ replace_once([=[
         }
         break;
 ]=] [=[
+next_entry:
+        if (status == LYJSON_ARRAY_CLOSED) {
+            /* no more metadata */
+            if (cam_in_anyxml(lydctx, ll_parent)) {
+                rc = cam_record_ll_meta_len(ctx, cam_find_json_leaflist_inst(lydctx, ll_parent, ll_snode, 1), instance);
+            }
+            goto cleanup;
+        }
+
         /* move into the array/next item */
         LY_CHECK_GOTO(rc = lyjson_ctx_next(lydctx->jsonctx, &status), cleanup);
+        if (!instance && (status == LYJSON_ARRAY_CLOSED) && cam_in_anyxml(lydctx, ll_parent)) {
+            rc = cam_record_ll_meta_len(ctx, cam_find_json_leaflist_inst(lydctx, ll_parent, ll_snode, 1), 0);
+            goto cleanup;
+        }
         instance++;
         LY_CHECK_GOTO((status != LYJSON_OBJECT) && (status != LYJSON_NULL), representation_error);
 
@@ -10298,6 +10642,13 @@ replace_once([=[
                         break;
                     }
                     match = instance;
+                    if (cam_in_anyxml(lydctx, (*first_p)->parent)) {
+                        struct lyd_node *cam_first_ll = (instance == 1) ? node :
+                                cam_find_json_leaflist_inst(lydctx, (*first_p)->parent, snode, 1);
+                        ret = cam_record_ll_meta_len(lydctx->jsonctx->ctx, cam_first_ll,
+                                (meta_container->hints & 0x00200000u) ? 0 : (uint32_t)instance);
+                        LY_CHECK_GOTO(ret, cleanup);
+                    }
                 } else {
                     /* match */
                     match++;
@@ -10418,6 +10769,31 @@ cam_record_meta_json_raw(const struct ly_ctx *ctx, struct lyd_node *node, const 
             LY_VALUE_JSON, NULL, LYD_VALHINT_STRING, node->schema, NULL, 0, &incomplete);
     free(entry);
     return r;
+}
+
+static LY_ERR
+cam_record_ll_meta_len(const struct ly_ctx *ctx, struct lyd_node *first_ll, uint32_t meta_len)
+{
+    const struct lys_module *modyang;
+    struct lyd_meta *m, *next;
+    char buf[16];
+    int n;
+    ly_bool incomplete = 0;
+
+    if (!first_ll || !first_ll->schema) {
+        return LY_SUCCESS;
+    }
+    for (m = first_ll->meta; m; m = next) {
+        next = m->next;
+        if (!strcmp(m->annotation->module->name, "yang") && !strcmp(m->name, "cam_ll_meta_len")) {
+            lyd_free_meta_single(m);
+        }
+    }
+    n = snprintf(buf, sizeof buf, "%" PRIu32, meta_len);
+    LY_CHECK_ERR_RET((n < 0) || ((size_t)n >= sizeof buf), LOGINT(ctx), LY_EINT);
+    modyang = ly_ctx_get_module_implemented(ctx, "yang");
+    return lyd_create_meta(first_ll, NULL, modyang, "cam_ll_meta_len", 15, buf, (uint64_t)n * 8, 1, 1, NULL,
+            LY_VALUE_JSON, NULL, LYD_VALHINT_STRING, first_ll->schema, NULL, 0, &incomplete);
 }
 
 static LY_ERR
@@ -10672,6 +11048,12 @@ replace_once([=[
     if (*status_p == LYJSON_ARRAY) {
         /* move into the array */
         LY_CHECK_RET(lyjson_ctx_next(lydctx->jsonctx, &status_inner));
+        if ((status_inner == LYJSON_ARRAY_CLOSED) && ((const struct cam_json_ctx *)lydctx)->in_meta_attr &&
+                ((const struct cam_json_ctx *)lydctx)->anyxml_depth) {
+            LY_CHECK_RET(lyd_create_opaq(lydctx->jsonctx->ctx, name, name_len, prefix, prefix_len, NULL, 0, "", 0,
+                    NULL, LY_VALUE_JSON, NULL, 0x00100000u | 0x00200000u, node));
+            return lyd_parser_node_insert(parent, first_p, NULL, lydctx->parse_opts, *node);
+        }
     } else {
 ]=])
 replace_once([=[
@@ -10870,11 +11252,12 @@ cam_anyxml_meta_val_ok(struct lyd_json_ctx *lydctx, const struct lysc_node *targ
     }
     if (target_snode->nodetype == LYS_LEAFLIST) {
         uint32_t cnt = 0;
-        ly_bool has_obj = 0;
 
-        if ((*peek_p != LYJSON_ARRAY) || lyjson_ctx_next(lydctx->jsonctx, peek_p) ||
-                (*peek_p == LYJSON_ARRAY_CLOSED)) {
+        if ((*peek_p != LYJSON_ARRAY) || lyjson_ctx_next(lydctx->jsonctx, peek_p)) {
             return 0;
+        }
+        if (*peek_p == LYJSON_ARRAY_CLOSED) {
+            return 1;
         }
         while (1) {
             if (*peek_p == LYJSON_NULL) {
@@ -10883,7 +11266,6 @@ cam_anyxml_meta_val_ok(struct lyd_json_ctx *lydctx, const struct lysc_node *targ
                 if (!cam_anyxml_meta_obj_ok(lydctx, target_snode, peek_p)) {
                     return 0;
                 }
-                has_obj = 1;
             } else {
                 return 0;
             }
@@ -10892,9 +11274,6 @@ cam_anyxml_meta_val_ok(struct lyd_json_ctx *lydctx, const struct lysc_node *targ
                 return 0;
             }
             if (*peek_p == LYJSON_ARRAY_CLOSED) {
-                if (!has_obj) {
-                    return 0;
-                }
                 if (count_p) {
                     *count_p = cnt;
                 }
@@ -11162,9 +11541,11 @@ cam_anyxml_snode_ok(struct lyd_json_ctx *lydctx, const struct lysc_node *snode, 
         uint32_t cnt = 0, j;
         ly_bool ok = 0;
 
-        if ((*peek_p != LYJSON_ARRAY) || lyjson_ctx_next(lydctx->jsonctx, peek_p) ||
-                (*peek_p == LYJSON_ARRAY_CLOSED)) {
+        if ((*peek_p != LYJSON_ARRAY) || lyjson_ctx_next(lydctx->jsonctx, peek_p)) {
             return 0;
+        }
+        if (*peek_p == LYJSON_ARRAY_CLOSED) {
+            return strict;
         }
         while (1) {
             if (!cam_anyxml_leaf_ok(lydctx, snode, peek_p, (snode->flags & LYS_CONFIG_W) ? &cur_term : NULL)) {
@@ -11210,9 +11591,11 @@ ll_cleanup:
         uint32_t j;
         ly_bool ok = 0;
 
-        if ((*peek_p != LYJSON_ARRAY) || lyjson_ctx_next(lydctx->jsonctx, peek_p) ||
-                (*peek_p == LYJSON_ARRAY_CLOSED)) {
+        if ((*peek_p != LYJSON_ARRAY) || lyjson_ctx_next(lydctx->jsonctx, peek_p)) {
             return 0;
+        }
+        if (*peek_p == LYJSON_ARRAY_CLOSED) {
+            return strict;
         }
         while (1) {
             if ((*peek_p != LYJSON_OBJECT) || lyd_create_inner(snode, &cur_entry)) {
@@ -11790,6 +12173,8 @@ xml_print_opaq_open(struct xmlpr_ctx *pctx, const struct lyd_node_opaq *node)
     /* print node name */
     ly_print_(pctx->out, "%*s<%s", INDENT, node->name.name);
 ]=] [=[
+const struct lysc_node *cam_anyxml_opaq_snode(const struct lyd_node *opaq);
+
 static ly_bool
 cam_is_xml_ncname(const char *s)
 {
@@ -11820,6 +12205,30 @@ xml_print_opaq_open(struct xmlpr_ctx *pctx, const struct lyd_node_opaq *node)
 
     /* print node name */
     ly_print_(pctx->out, "%*s<%s", INDENT, node->name.name);
+]=])
+replace_once([=[
+static LY_ERR
+xml_print_opaq(struct xmlpr_ctx *pctx, const struct lyd_node_opaq *node)
+{
+    LY_ERR ret;
+    struct lyd_node *child;
+
+    LY_CHECK_RET(xml_print_opaq_open(pctx, node));
+]=] [=[
+static LY_ERR
+xml_print_opaq(struct xmlpr_ctx *pctx, const struct lyd_node_opaq *node)
+{
+    LY_ERR ret;
+    struct lyd_node *child;
+
+    if ((node->hints & 0x00080000u) && node->value && !strcmp(node->value, "[]")) {
+        const struct lysc_node *cam_snode = cam_anyxml_opaq_snode(&node->node);
+        if (cam_snode && (cam_snode->nodetype & (LYS_LEAFLIST | LYS_LIST))) {
+            return LY_SUCCESS;
+        }
+    }
+
+    LY_CHECK_RET(xml_print_opaq_open(pctx, node));
 ]=])
 replace_once([=[
 LY_ERR

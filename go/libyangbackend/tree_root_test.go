@@ -6782,3 +6782,386 @@ func TestAnyxmlMergeEditsTransferInt64LYBAndMetaRaw(t *testing.T) {
 		}
 	})
 }
+
+func TestAnyxmlSetValueInPlaceEmptyArraysLiteralMergeEditAndShortMeta(t *testing.T) {
+	makeCtx := func(t *testing.T, aBody string) *b.Context {
+		t.Helper()
+		return constraintContext(t,
+			"b", `module b {
+ yang-version 1.1;
+ namespace "urn:b";
+ prefix b;
+ import ietf-yang-metadata { prefix md; }
+ md:annotation money { type decimal64 { fraction-digits 2; } }
+ leaf n { type uint8; }
+ list item {
+  key k;
+  leaf k { type int64; }
+  leaf v { type decimal64 { fraction-digits 2; } }
+  leaf-list ns { type uint8; }
+ }
+ leaf-list ns { type uint8; }
+ container box {
+  presence yes;
+  leaf req { type uint8; mandatory true; }
+  leaf-list ns { type uint8; }
+ }
+ anydata data;
+}`,
+			"a", `module a {
+ yang-version 1.1;
+ namespace "urn:a";
+ prefix a;
+ import b { prefix b; }
+ import ietf-yang-metadata { prefix md; }
+ md:annotation note { type string; }
+`+aBody+`
+}`)
+	}
+
+	stripMount := func(s string) string {
+		s = strings.ReplaceAll(s, `,"ietf-yang-schema-mount:schema-mounts":{}`, "")
+		s = strings.ReplaceAll(s, `"ietf-yang-schema-mount:schema-mounts":{},`, "")
+		s = strings.ReplaceAll(s, `"ietf-yang-schema-mount:schema-mounts":{}`, "")
+		return s
+	}
+	shrinkJSON := func(t *testing.T, tr *b.DataTree) string {
+		t.Helper()
+		raw, err := tr.Serialize(b.FormatJSONIETF, b.SerializeFlags{Siblings: true, Shrink: true})
+		if err != nil {
+			t.Fatalf("Serialize JSON = %v", err)
+		}
+		return stripMount(string(raw))
+	}
+	allJSONNoMount := func(t *testing.T, tr *b.DataTree) string {
+		t.Helper()
+		raw, err := tr.Serialize(b.FormatJSONIETF, b.SerializeFlags{
+			Siblings:     true,
+			Shrink:       true,
+			WithDefaults: b.WithDefaultsAll,
+		})
+		if err != nil {
+			t.Fatalf("Serialize JSON all = %v", err)
+		}
+		return stripMount(string(raw))
+	}
+	roundTripLYB := func(t *testing.T, ctx *b.Context, tr *b.DataTree) string {
+		t.Helper()
+		lyb, err := tr.Serialize(b.FormatLYB, b.DefaultSerializeFlags())
+		if err != nil {
+			t.Fatalf("Serialize LYB = %v", err)
+		}
+		fromLYB, err := ctx.Parse(b.FormatLYB, b.ParseMode{Strict: true, ParseOnly: true}, lyb)
+		if err != nil {
+			t.Fatalf("Parse LYB = %v", err)
+		}
+		t.Cleanup(func() { fromLYB.Close() })
+		return shrinkJSON(t, fromLYB)
+	}
+
+	t.Run("setvalue_keeps_array_order_and_untouched_descendants", func(t *testing.T) {
+		ctx := makeCtx(t, `
+ anyxml x;
+ leaf yes { type string; default Y; when "../x/b:ns[2]=2"; }
+ leaf extra { type string; when "../x/b:ns[2]=2"; }`)
+		for _, tc := range []struct {
+			name string
+			doc  string
+			path string
+			val  string
+			want string
+		}{
+			{
+				name: "ll_first",
+				doc:  `{"a:x":{"b:ns":[1,2,3],"@b:ns":[{"a:note":"A"},{"a:note":"B"},{"a:note":"C"}]},"a:extra":"V"}`,
+				path: "/a:x/b:ns[.='1']",
+				val:  "0",
+				want: `{"a:x":{"b:ns":[0,2,3],"@b:ns":[{"a:note":"A"},{"a:note":"B"},{"a:note":"C"}]},"a:extra":"V"}`,
+			},
+			{
+				name: "ll_middle",
+				doc:  `{"a:x":{"b:ns":[3,2,1],"@b:ns":[{"a:note":"A"},{"a:note":"B"},{"a:note":"C"}]}}`,
+				path: "/a:x/b:ns[.='2']",
+				val:  "4",
+				want: `{"a:x":{"b:ns":[3,4,1],"@b:ns":[{"a:note":"A"},{"a:note":"B"},{"a:note":"C"}]}}`,
+			},
+			{
+				name: "ll_last",
+				doc:  `{"a:x":{"b:ns":[1,2,3],"@b:ns":[{"a:note":"A"},{"a:note":"B"},{"b:money":"3.00"}]}}`,
+				path: "/a:x/b:ns[.='3']",
+				val:  "4",
+				want: `{"a:x":{"b:ns":[1,2,4],"@b:ns":[{"a:note":"A"},{"a:note":"B"},{"b:money":"3.00"}]}}`,
+			},
+			{
+				name: "key_first_preserves_descendants",
+				doc:  `{"a:x":{"b:item":[{"k":"1","v":"1.00","@v":{"b:money":"3.00"},"ns":[2,1]},{"k":"2"}]}}`,
+				path: "/a:x/b:item[k='1']/k",
+				val:  "0",
+				want: `{"a:x":{"b:item":[{"k":"0","v":"1.00","@v":{"b:money":"3.00"},"ns":[2,1]},{"k":"2"}]}}`,
+			},
+			{
+				name: "key_last_preserves_descendants",
+				doc:  `{"a:x":{"b:item":[{"k":"1"},{"k":"2","v":"1.00","@v":{"b:money":"3.00"},"ns":[2,1]}]}}`,
+				path: "/a:x/b:item[k='2']/k",
+				val:  "3",
+				want: `{"a:x":{"b:item":[{"k":"1"},{"k":"3","v":"1.00","@v":{"b:money":"3.00"},"ns":[2,1]}]}}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(tc.doc))
+				if err != nil {
+					t.Fatalf("Parse = %v", err)
+				}
+				t.Cleanup(func() { tr.Close() })
+				ch, err := tr.SetValue(tc.path, tc.val)
+				if err != nil || !ch {
+					t.Fatalf("SetValue = %v, %v; want true, nil", ch, err)
+				}
+				if got := shrinkJSON(t, tr); got != tc.want {
+					t.Errorf("JSON = %s, want %s", got, tc.want)
+				}
+				if gotLYB := roundTripLYB(t, ctx, tr); gotLYB != tc.want {
+					t.Errorf("LYB = %s, want %s", gotLYB, tc.want)
+				}
+				if tc.name == "ll_first" {
+					if err := tr.AddDefaults(b.ImplicitOpts{}); err != nil {
+						t.Fatalf("AddDefaults = %v", err)
+					}
+					if err := tr.Validate(b.ValidateMode{}); err != nil {
+						t.Fatalf("Validate = %v", err)
+					}
+					all := allJSONNoMount(t, tr)
+					if !strings.Contains(all, `"a:yes":"Y"`) || !strings.Contains(all, `"a:extra":"V"`) {
+						t.Errorf("dependent nodes lost after SetValue: %s", all)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("empty_child_arrays_and_null_leaflist_notes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			step     string
+			path     string
+			frag     string
+			wantFrag string
+		}{
+			{"empty_ll_after_key", "b:item/b:k", "/a:x/b:item/k", `"b:item":[{"k":"1","ns":[]}]`, ""},
+			{"empty_ll_before_key", "b:item/b:k", "/a:x/b:item/k", `"b:item":[{"ns":[],"k":"1"}]`, `"b:item":[{"k":"1","ns":[]}]`},
+			{"all_null_ll_notes", "b:item/b:k", "/a:x/b:item/k", `"b:item":[{"k":"1","ns":[1,2],"@ns":[null,null]}]`, ""},
+			{"empty_ll_notes", "b:item/b:k", "/a:x/b:item/k", `"b:item":[{"k":"1","ns":[1,2],"@ns":[]}]`, ""},
+			{"top_all_null_ll_notes", "b:ns", "/a:x/b:ns", `"b:ns":[1,2],"@b:ns":[null,null]`, ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := makeCtx(t, `
+ anyxml x;
+ leaf yes { type string; default Y; when "../x/`+tc.step+`=1"; }`)
+				doc := `{"a:x":{` + tc.frag + `}}`
+				wantFrag := tc.wantFrag
+				if wantFrag == "" {
+					wantFrag = tc.frag
+				}
+				want := `{"a:x":{` + wantFrag + `}}`
+				tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(doc))
+				if err != nil {
+					t.Fatalf("Parse = %v", err)
+				}
+				t.Cleanup(func() { tr.Close() })
+				sel, err := tr.Select(tc.path)
+				if err != nil || sel.Len() == 0 {
+					t.Errorf("Select(%s) = %d, %v; want >0", tc.path, sel.Len(), err)
+				}
+				if got := shrinkJSON(t, tr); got != want {
+					t.Errorf("JSON = %s, want %s", got, want)
+				}
+				if gotLYB := roundTripLYB(t, ctx, tr); gotLYB != want {
+					t.Errorf("LYB = %s, want %s", gotLYB, want)
+				}
+				if _, err := tr.Serialize(b.FormatXML, b.SerializeFlags{Siblings: true, Shrink: true}); err != nil {
+					t.Errorf("Serialize XML = %v, want nil", err)
+				}
+				if err := tr.AddDefaults(b.ImplicitOpts{}); err != nil {
+					t.Fatalf("AddDefaults = %v", err)
+				}
+				if all := allJSONNoMount(t, tr); !strings.Contains(all, `"a:yes":"Y"`) {
+					t.Errorf("AddDefaults = %s, want a:yes=Y", all)
+				}
+			})
+		}
+	})
+
+	t.Run("merge_refuses_duplicate_at_member", func(t *testing.T) {
+		ctx := makeCtx(t, `anyxml x;`)
+		for _, tc := range []struct {
+			name string
+			dst  string
+			src  string
+		}{
+			{
+				name: "container_literal_at",
+				dst:  `{"a:x":{"b:box":{"@":{"a:note":"M"},"req":1}}}`,
+				src:  `{"a:x":{"b:box":{"@":12,"req":1}}}`,
+			},
+			{
+				name: "anydata_literal_at",
+				dst:  `{"a:x":{"b:data":{"@":{"a:note":"M"},"b:n":1}}}`,
+				src:  `{"a:x":{"b:data":{"@":{"other":"x"},"b:n":1}}}`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dst, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(tc.dst))
+				if err != nil {
+					t.Fatalf("Parse dst = %v", err)
+				}
+				t.Cleanup(func() { dst.Close() })
+				src, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(tc.src))
+				if err != nil {
+					t.Fatalf("Parse src = %v", err)
+				}
+				t.Cleanup(func() { src.Close() })
+				before := shrinkJSON(t, dst)
+				err = dst.Merge(src, b.MergeOpts{})
+				var detail *b.Error
+				if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeValidate {
+					t.Fatalf("Merge = %v, want CAMBIUM_E0003", err)
+				}
+				if after := shrinkJSON(t, dst); after != before || strings.Count(after, `"@":`) > 1 {
+					t.Errorf("dst mutated or has duplicate @: got %s, want %s", after, before)
+				}
+			})
+		}
+	})
+
+	t.Run("newpath_replaces_or_refuses_literal_members", func(t *testing.T) {
+		ctx := makeCtx(t, `anyxml x;`)
+		for _, tc := range []struct {
+			name      string
+			doc       string
+			path      string
+			val       string
+			key       string
+			updOK     bool
+			wantAfter string
+		}{
+			{
+				name:      "scalar_leaf",
+				doc:       `{"a:x":{"b:n":"hi"}}`,
+				path:      "/a:x/b:n",
+				val:       "2",
+				key:       "b:n",
+				updOK:     true,
+				wantAfter: `{"a:x":{"b:n":2}}`,
+			},
+			{
+				name:      "leaf_with_literal_meta",
+				doc:       `{"a:x":{"b:n":1,"@b:n":{"weird":"M"}}}`,
+				path:      "/a:x/b:n",
+				val:       "2",
+				key:       "b:n",
+				updOK:     true,
+				wantAfter: `{"a:x":{"b:n":2,"@b:n":{"weird":"M"}}}`,
+			},
+			{
+				name:  "literal_leaflist",
+				doc:   `{"a:x":{"b:ns":[1,"two"]}}`,
+				path:  "/a:x/b:ns",
+				val:   "3",
+				key:   "b:ns",
+				updOK: false,
+			},
+			{
+				name:  "literal_list",
+				doc:   `{"a:x":{"b:item":[{"k":"1","other":"x"}]}}`,
+				path:  "/a:x/b:item[k='2']/v",
+				val:   "3.0",
+				key:   "b:item",
+				updOK: false,
+			},
+		} {
+			for _, update := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/update_%t", tc.name, update), func(t *testing.T) {
+					tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(tc.doc))
+					if err != nil {
+						t.Fatalf("Parse = %v", err)
+					}
+					t.Cleanup(func() { tr.Close() })
+					before := shrinkJSON(t, tr)
+					v := tc.val
+					_, err = tr.NewPath(tc.path, &v, b.NewPathOpts{Update: update})
+					got := shrinkJSON(t, tr)
+					if update && tc.updOK {
+						if err != nil {
+							t.Fatalf("NewPath(Update: true) = %v, want nil", err)
+						}
+						if got != tc.wantAfter {
+							t.Errorf("JSON = %s, want %s", got, tc.wantAfter)
+						}
+					} else {
+						var detail *b.Error
+						if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeDataPath {
+							t.Fatalf("NewPath(Update: %t) = %v, want CAMBIUM_E0006", update, err)
+						}
+						if got != before {
+							t.Errorf("mutated on error: got %s, want %s", got, before)
+						}
+					}
+					if strings.Count(got, `"`+tc.key+`":`) > 1 {
+						t.Errorf("duplicate JSON member %q in %s", tc.key, got)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("short_leaflist_meta_array_length_and_diff", func(t *testing.T) {
+		ctx := makeCtx(t, `anyxml x;`)
+		const shortDoc = `{"a:x":{"b:ns":[1,2],"@b:ns":[{"a:note":"M"}]}}`
+		const beforeDoc = `{"a:x":{"@b:ns":[{"a:note":"M"}],"b:ns":[1,2]}}`
+		const paddedDoc = `{"a:x":{"b:ns":[1,2],"@b:ns":[{"a:note":"M"},null]}}`
+		for _, tc := range []struct{ name, doc string }{
+			{"meta_after", shortDoc},
+			{"meta_before", beforeDoc},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(tc.doc))
+				if err != nil {
+					t.Fatalf("Parse = %v", err)
+				}
+				t.Cleanup(func() { tr.Close() })
+				if got := shrinkJSON(t, tr); got != shortDoc {
+					t.Errorf("JSON = %s, want %s", got, shortDoc)
+				}
+				if gotLYB := roundTripLYB(t, ctx, tr); gotLYB != shortDoc {
+					t.Errorf("LYB = %s, want %s", gotLYB, shortDoc)
+				}
+			})
+		}
+
+		shortTree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(shortDoc))
+		if err != nil {
+			t.Fatalf("Parse short = %v", err)
+		}
+		defer shortTree.Close()
+		paddedTree, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(paddedDoc))
+		if err != nil {
+			t.Fatalf("Parse padded = %v", err)
+		}
+		defer paddedTree.Close()
+
+		d, err := paddedTree.Diff(shortTree, b.DiffOpts{})
+		if err != nil {
+			t.Fatalf("Diff = %v", err)
+		}
+		defer d.Close()
+		if len(d.Edits()) != 1 {
+			t.Fatalf("Diff edits = %d, want 1", len(d.Edits()))
+		}
+		if err := paddedTree.DiffApply(d); err != nil {
+			t.Fatalf("DiffApply = %v", err)
+		}
+		if got := shrinkJSON(t, paddedTree); got != shortDoc {
+			t.Errorf("after DiffApply = %s, want %s", got, shortDoc)
+		}
+	})
+}

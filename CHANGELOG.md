@@ -465,11 +465,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   UTF-16 surrogate pairs, literal `"@"` or prefixed keys, unrewritten nested or top-level
   identity/path/bits/numeric strings, literal arrays and nested `anydata`, and modeled
   subtrees including `empty` union members and list keys, arbitrary list member and array
-  order, non-canonical value and RFC 7952 annotation string spellings, and valid RFC 7952
+  order, non-canonical value and RFC 7952 annotation string spellings, short/empty/all-null
+  leaf-list `@name` metadata arrays, empty child list/leaf-list arrays, and valid RFC 7952
   annotations for XPath and XML round-trips) round-trip (including LYB), diff and merge
-  verbatim (reconciling descendant annotations on merge, clearing raw value spellings on
-  `SetValue`/`NewPath` updates, and restoring canonical child ordering when unlinking
-  subtrees out of `anyxml`), quoted JSON `int64`/`uint64` strings with leading zeros parse
+  verbatim (reconciling descendant annotations on merge and refusing duplicate literal `"@"`
+  conflicts without mutating the target, updating leaf-list/list-key values in place via
+  `SetValue`/`NewPath` without reordering arrays or disturbing untouched descendants,
+  replacing or refusing conflicting literal JSON members on `NewPath` without duplicate
+  member names, clearing raw value spellings on `SetValue`/`NewPath` updates, and restoring
+  canonical child ordering when unlinking subtrees out of `anyxml`), quoted JSON `int64`/`uint64` strings with leading zeros parse
   as decimal integers rather than octal (RFC 7951 section 6.1, RFC 7950 section 9.2.1),
   XML serialization rejects non-XML member names
   and raw JSON arrays cleanly, `anydata` annotations serialize inside `"@"` (RFC 7952
