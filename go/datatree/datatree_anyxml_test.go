@@ -97,30 +97,218 @@ func TestAnyDataNestedInContainer(t *testing.T) {
 	}
 }
 
-func TestAnyDataCrossFormatSerializeError(t *testing.T) {
+func TestAnyDataCrossFormatRoundTripAndErrors(t *testing.T) {
 	mod := loadDTAny(t)
-	tree, err := datatree.Parse(mod, datatree.FormatJSONIETF, []byte(`{"dta:payload":{"x":1}}`))
+	// JSON -> XML -> JSON round-trips representable opaque content cleanly.
+	in := `{"dta:payload":{"x":1,"y":[2,3]},"dta:raw":"hello"}`
+	tree, err := datatree.Parse(mod, datatree.FormatJSONIETF, []byte(in))
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	_, err = tree.Serialize(datatree.FormatXML)
-	if err == nil {
-		t.Fatal("expected cross-format error serializing JSON-parsed anydata to XML, got nil")
+	gotXML, err := tree.Serialize(datatree.FormatXML)
+	if err != nil {
+		t.Fatalf("Serialize(XML): %v", err)
 	}
-	if !strings.Contains(err.Error(), "cross-format") {
-		t.Fatalf("error = %v, want cross-format message", err)
+	const wantXML = `<payload xmlns="urn:dta"><x>1</x><y>2</y><y>3</y></payload><raw xmlns="urn:dta">hello</raw>`
+	if string(gotXML) != wantXML {
+		t.Fatalf("JSON->XML mismatch:\n got: %s\nwant: %s", gotXML, wantXML)
+	}
+	tree2, err := datatree.Parse(mod, datatree.FormatXML, gotXML)
+	if err != nil {
+		t.Fatalf("re-Parse XML: %v", err)
+	}
+	gotJSON, err := tree2.Serialize(datatree.FormatJSONIETF)
+	if err != nil {
+		t.Fatalf("re-Serialize JSON: %v", err)
+	}
+	if string(gotJSON) != in {
+		t.Fatalf("JSON->XML->JSON mismatch:\n got: %s\nwant: %s", gotJSON, in)
+	}
+
+	// Cross-module member inside opaque JSON resolves the module namespace in XML.
+	t.Run("cross-module json to xml to json", func(t *testing.T) {
+		const m1 = `module m1 { yang-version 1.1; namespace "urn:m1"; prefix m1; anydata payload; }`
+		const m2 = `module m2 { yang-version 1.1; namespace "urn:m2"; prefix m2; leaf ext { type string; } }`
+		b, err := cambium.NewContextBuilder(cambium.ContextFlags{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.LoadModuleStr(m1); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.LoadModuleStr(m2); err != nil {
+			t.Fatal(err)
+		}
+		ctx, err := b.Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ctx.Close)
+		const crossIn = `{"m1:payload":{"m2:ext":"v"}}`
+		tr, err := datatree.ParseModules(ctx.Modules(), datatree.FormatJSONIETF, []byte(crossIn))
+		if err != nil {
+			t.Fatalf("ParseModules: %v", err)
+		}
+		xmlOut, err := tr.Serialize(datatree.FormatXML)
+		if err != nil {
+			t.Fatalf("Serialize(XML): %v", err)
+		}
+		const wantCrossXML = `<payload xmlns="urn:m1"><ext xmlns="urn:m2">v</ext></payload>`
+		if string(xmlOut) != wantCrossXML {
+			t.Fatalf("cross-module XML mismatch:\n got: %s\nwant: %s", xmlOut, wantCrossXML)
+		}
+		tr2, err := datatree.ParseModules(ctx.Modules(), datatree.FormatXML, xmlOut)
+		if err != nil {
+			t.Fatalf("re-Parse XML: %v", err)
+		}
+		jsonOut, err := tr2.Serialize(datatree.FormatJSONIETF)
+		if err != nil {
+			t.Fatalf("re-Serialize JSON: %v", err)
+		}
+		if string(jsonOut) != crossIn {
+			t.Fatalf("cross-module JSON mismatch:\n got: %s\nwant: %s", jsonOut, crossIn)
+		}
+	})
+
+	// Unrepresentable cross-format conversions return explicit errors.
+	for name, tc := range map[string]struct {
+		inFmt, outFmt datatree.Format
+		input         string
+	}{
+		"bare json array to xml":     {datatree.FormatJSONIETF, datatree.FormatXML, `{"dta:raw":[1,2]}`},
+		"nested json array to xml":   {datatree.FormatJSONIETF, datatree.FormatXML, `{"dta:payload":{"y":[[1]]}}`},
+		"unknown json module to xml": {datatree.FormatJSONIETF, datatree.FormatXML, `{"dta:payload":{"far:x":1}}`},
+		"xml mixed anyxml to json":   {datatree.FormatXML, datatree.FormatJSONIETF, `<raw xmlns="urn:dta">a<b>c</b>d</raw>`},
+		"xml attr to json":           {datatree.FormatXML, datatree.FormatJSONIETF, `<raw xmlns="urn:dta"><foo attr="1"/></raw>`},
+		"xml unknown ns to json":     {datatree.FormatXML, datatree.FormatJSONIETF, `<raw xmlns="urn:dta"><ns:foo xmlns:ns="urn:unknown"/></raw>`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tr, err := datatree.Parse(mod, tc.inFmt, []byte(tc.input))
+			if err != nil {
+				t.Fatalf("Parse(%s): %v", tc.input, err)
+			}
+			if _, err := tr.Serialize(tc.outFmt); err == nil {
+				t.Fatalf("expected cross-format error for %s, got nil", name)
+			}
+		})
 	}
 }
 
-func TestAnyDataXMLParseUnsupported(t *testing.T) {
+func TestAnyDataAnyXMLXMLRoundTrip(t *testing.T) {
 	mod := loadDTAny(t)
-	_, err := datatree.Parse(mod, datatree.FormatXML, []byte(`<payload xmlns="urn:dta"><x>1</x></payload>`))
-	if err == nil {
-		t.Fatal("expected error parsing XML anydata (opaque XML unsupported), got nil")
-	}
-	if !strings.Contains(err.Error(), "anydata") && !strings.Contains(err.Error(), "anyxml") {
-		t.Fatalf("error = %v, want anydata/anyxml unsupported message", err)
-	}
+
+	t.Run("namespaced elements and attributes", func(t *testing.T) {
+		in := `<payload xmlns="urn:dta"><ns:foo xmlns:ns="urn:x" attr="1" xml:lang="en" p:k="v" xmlns:p="urn:p"><bar>v</bar></ns:foo></payload>`
+		tree, err := datatree.Parse(mod, datatree.FormatXML, []byte(in))
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		if err := tree.Validate(); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+		got, err := tree.Serialize(datatree.FormatXML)
+		if err != nil {
+			t.Fatalf("Serialize: %v", err)
+		}
+		want := `<payload xmlns="urn:dta"><foo xmlns="urn:x" attr="1" xml:lang="en" xmlns:p="urn:p" p:k="v"><bar xmlns="urn:dta">v</bar></foo></payload>`
+		if string(got) != want {
+			t.Fatalf("XML mismatch:\n got: %s\nwant: %s", got, want)
+		}
+		nd, ok := tree.Find("/payload")
+		if !ok {
+			t.Fatal("Find(/payload) = false")
+		}
+		inner, ok := nd.AnyValue()
+		if !ok || inner != `<foo xmlns="urn:x" attr="1" xml:lang="en" xmlns:p="urn:p" p:k="v"><bar xmlns="urn:dta">v</bar></foo>` {
+			t.Fatalf("AnyValue = (%q, %v)", inner, ok)
+		}
+	})
+
+	t.Run("empty and mixed anyxml", func(t *testing.T) {
+		in := `<payload xmlns="urn:dta"/><raw xmlns="urn:dta">pre <b>mid</b> post</raw>`
+		tree, err := datatree.Parse(mod, datatree.FormatXML, []byte(in))
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		got, err := tree.Serialize(datatree.FormatXML)
+		if err != nil {
+			t.Fatalf("Serialize: %v", err)
+		}
+		want := `<payload xmlns="urn:dta"/><raw xmlns="urn:dta">pre <b>mid</b> post</raw>`
+		if string(got) != want {
+			t.Fatalf("XML mismatch:\n got: %s\nwant: %s", got, want)
+		}
+		// Empty anyxml parses and serializes cleanly as XML.
+		emptyTree, err := datatree.Parse(mod, datatree.FormatXML, []byte(`<raw xmlns="urn:dta"/>`))
+		if err != nil {
+			t.Fatalf("Parse empty raw: %v", err)
+		}
+		emptyXML, err := emptyTree.Serialize(datatree.FormatXML)
+		if err != nil {
+			t.Fatalf("Serialize empty raw: %v", err)
+		}
+		if string(emptyXML) != `<raw xmlns="urn:dta"/>` {
+			t.Fatalf("empty raw XML = %s", emptyXML)
+		}
+	})
+
+	t.Run("rejects mixed and bare text in anydata", func(t *testing.T) {
+		for _, bad := range []string{
+			`<payload xmlns="urn:dta">bad<x/></payload>`,
+			`<payload xmlns="urn:dta">bare</payload>`,
+		} {
+			if _, err := datatree.Parse(mod, datatree.FormatXML, []byte(bad)); err == nil {
+				t.Errorf("Parse(%s) succeeded, want error", bad)
+			}
+		}
+	})
+
+	t.Run("rejects duplicate member names in opaque json", func(t *testing.T) {
+		if _, err := datatree.Parse(mod, datatree.FormatJSONIETF, []byte(`{"dta:payload":{"x":1,"x":2}}`)); err == nil {
+			t.Fatal("expected duplicate opaque JSON member error, got nil")
+		}
+	})
+
+	t.Run("xpath mayHold and hasContent on xml-parsed anydata", func(t *testing.T) {
+		const sch = `module axp {
+			yang-version 1.1;
+			namespace "urn:axp";
+			prefix axp;
+			anydata payload;
+			leaf has-payload { type string; must "../payload"; }
+			leaf sees-x { type string; must "//axp:x"; }
+			leaf no-other { type string; must "not(//axp:other)"; }
+		}`
+		b, err := cambium.NewContextBuilder(cambium.ContextFlags{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.LoadModuleStr(sch); err != nil {
+			t.Fatal(err)
+		}
+		ctx, err := b.Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ctx.Close)
+		m, err := ctx.Schema("axp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		xmlIn := `<payload xmlns="urn:axp"><x>1</x></payload><has-payload xmlns="urn:axp">1</has-payload><sees-x xmlns="urn:axp">1</sees-x><no-other xmlns="urn:axp">1</no-other>`
+		tree, err := datatree.Parse(m, datatree.FormatXML, []byte(xmlIn))
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		// //axp:x is skipped (payload contains <x>), so default Validate succeeds;
+		// StrictValidation must report ErrUnsupportedValidation for //axp:x only.
+		if err := tree.Validate(); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+		if err := tree.ValidateWithOptions(datatree.ValidationOptions{StrictValidation: true}); err == nil || !strings.Contains(err.Error(), "unsupported") {
+			t.Fatalf("StrictValidation = %v, want unsupported validation error", err)
+		}
+	})
 }
 
 func TestAnyDataMandatoryValidation(t *testing.T) {

@@ -24,8 +24,8 @@ construction. The API reference is the package godoc on
 Reach for `datatree` when you want generic data parse/serialize/validate without a
 C toolchain, you can tolerate an unstable API, and your models stay inside its
 supported scope (below). When you need production-grade, RFC-complete validation —
-opaque XML `anydata`/`anyxml`, cross-format opaque conversion, operation data, or
-the full XPath function set — use the [libyang backend](data-tree-libyang.md) instead. The
+operation data or the remaining edge cases below — use the
+[libyang backend](data-tree-libyang.md) instead. The
 [tiers & cgo boundary](../concepts/tiers-and-cgo.md) page lays out the trade-off.
 
 ## Parsing and serializing
@@ -383,13 +383,19 @@ accepts the text, whether or not the tree has the node, like libyang.
 ## Supported scope and limitations
 
 This is the experimental part. `datatree` currently handles containers, leaves,
-leaf-lists, lists, and opaque `anydata`/`anyxml` values in JSON_IETF, in
-documents of one module or several, with the validation above, and it preserves
-ordering invariants I1/I2/I3/I5 over what it supports, including the canonical
-order of `ordered-by system` data and libyang's order for top-level nodes of
-several modules. It does **not** yet handle:
+leaf-lists, lists, and opaque `anydata`/`anyxml` values across both JSON_IETF
+and XML (including XML namespaces, attributes, mixed `anyxml` content, and
+cross-format conversion where representable), in documents of one module or
+several, with the validation above, and it preserves ordering invariants
+I1/I2/I3/I5 over what it supports, including the canonical order of
+`ordered-by system` data and libyang's order for top-level nodes of several
+modules. It does **not** yet handle:
 
-- Opaque `anydata`/`anyxml` in XML, or cross-format conversion of opaque content.
+- Unrepresentable cross-format opaque `anydata`/`anyxml` conversions (bare or
+  nested JSON arrays to XML, unknown module qualifiers to XML, mixed `anyxml`
+  XML content to JSON_IETF, XML attributes to JSON_IETF, or unknown XML
+  namespaces to JSON_IETF). These return an explicit error rather than dropping
+  data.
 - Cross-format conversion of an instance-identifier that names a module which is not
   known. It is written with the names that it had, which mean nothing in the other format.
 - RPC, action, and notification (operation) data.
@@ -426,9 +432,9 @@ several modules. It does **not** yet handle:
   `string-length()`, and the like read it in its JSON_IETF form, not with prefixes as in
   XML. Compare the node itself.
 
-Leaf values are now stored as format-neutral typed `Value` structs, with JSON_IETF
-and XML encoding/decoding isolated at the format codecs. Opaque
-`anydata`/`anyxml` content still remains raw compact JSON pending Phase 3.
+Leaf values are now stored as format-neutral typed `Value` structs, and opaque
+`anydata`/`anyxml` payloads are stored as format-neutral structured opaque
+trees, with JSON_IETF and XML encoding/decoding isolated at the format codecs.
 
 ## See also
 

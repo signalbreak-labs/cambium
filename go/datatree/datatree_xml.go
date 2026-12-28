@@ -21,13 +21,27 @@ import (
 
 // --- parse -------------------------------------------------------------------
 
+type xmlAttr struct {
+	name   string
+	ns     string
+	prefix string
+	value  string
+}
+
+type xmlPart struct {
+	text string
+	elem *xmlElem
+}
+
 // xmlElem is a generic parsed XML element: its local name plus either leaf text
 // or ordered child elements.
 type xmlElem struct {
 	local string
 	ns    string
 	text  string
+	attrs []xmlAttr
 	kids  []*xmlElem
+	parts []xmlPart   // populated lazily only for mixed content
 	scope *xmlNSScope // namespace bindings in scope on the element
 }
 
@@ -50,6 +64,19 @@ func (s *xmlNSScope) namespace(prefix string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// prefixFor returns the nearest non-empty prefix bound to uri that is not
+// shadowed by a closer binding to another URI.
+func (s *xmlNSScope) prefixFor(uri string) string {
+	for cur := s; cur != nil; cur = cur.parent {
+		if cur.prefix != "" && cur.uri == uri {
+			if bound, ok := s.namespace(cur.prefix); ok && bound == uri {
+				return cur.prefix
+			}
+		}
+	}
+	return ""
 }
 
 func withNSDecls(parent *xmlNSScope, attrs []xml.Attr) *xmlNSScope {
@@ -185,8 +212,21 @@ func decodeXMLElem(dec *xml.Decoder, start xml.StartElement, parent *xmlNSScope,
 	if depth > maxXMLNestingDepth {
 		return nil, fmt.Errorf("datatree: xml: nesting exceeds %d", maxXMLNestingDepth)
 	}
-	el := &xmlElem{local: start.Name.Local, ns: start.Name.Space, scope: withNSDecls(parent, start.Attr)}
+	scope := withNSDecls(parent, start.Attr)
+	el := &xmlElem{local: start.Name.Local, ns: start.Name.Space, scope: scope}
+	for _, a := range start.Attr {
+		if a.Name.Space == "xmlns" || (a.Name.Space == "" && a.Name.Local == "xmlns") {
+			continue
+		}
+		pfx := ""
+		if a.Name.Space != "" && a.Name.Space != xmlReservedNS {
+			pfx = scope.prefixFor(a.Name.Space)
+		}
+		el.attrs = append(el.attrs, xmlAttr{name: a.Name.Local, ns: a.Name.Space, prefix: pfx, value: a.Value})
+	}
 	var text strings.Builder
+	var parts []xmlPart
+	hasNonWSText := false
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -198,11 +238,32 @@ func decodeXMLElem(dec *xml.Decoder, start xml.StartElement, parent *xmlNSScope,
 			if err != nil {
 				return nil, err
 			}
+			if parts == nil && hasNonWSText {
+				parts = []xmlPart{{text: text.String()}}
+			}
 			el.kids = append(el.kids, kid)
+			if parts != nil {
+				parts = append(parts, xmlPart{elem: kid})
+			}
 		case xml.CharData:
+			s := string(t)
 			text.Write(t)
+			nonWS := strings.TrimSpace(s) != ""
+			if nonWS {
+				hasNonWSText = true
+			}
+			if parts != nil {
+				parts = append(parts, xmlPart{text: s})
+			} else if nonWS && len(el.kids) > 0 {
+				parts = make([]xmlPart, 0, len(el.kids)+1)
+				for _, k := range el.kids {
+					parts = append(parts, xmlPart{elem: k})
+				}
+				parts = append(parts, xmlPart{text: s})
+			}
 		case xml.EndElement:
 			el.text = text.String()
+			el.parts = parts
 			return el, nil
 		case xml.Directive:
 			return nil, fmt.Errorf("datatree: xml element %q: directives are not supported", el.local)
@@ -302,9 +363,19 @@ func (s *schemaSet) bindXMLNode(sn cambium.SchemaNodeRef, group []*xmlElem) (*no
 		}
 		sortSystemOrdered(sn, n)
 	case sn.IsAnyData(), sn.IsAnyXML():
-		return nil, fmt.Errorf("datatree: anydata/anyxml %q in XML input is not supported "+
-			"(the pure-Go XML reader cannot losslessly capture opaque content; use JSON_IETF "+
-			"or the libyang backend)", sn.Name())
+		if err := requireSingleXML(sn, group); err != nil {
+			return nil, err
+		}
+		if sn.IsAnyData() {
+			n.kind = kindAnyData
+		} else {
+			n.kind = kindAnyXML
+		}
+		v, err := parseOpaqueXML(group[0], sn.IsAnyData())
+		if err != nil {
+			return nil, err
+		}
+		n.any = v
 	default:
 		return nil, fmt.Errorf("datatree: unsupported node kind for %q in this slice", sn.Name())
 	}
@@ -323,14 +394,14 @@ func requireSingleXML(sn cambium.SchemaNodeRef, group []*xmlElem) error {
 func (t *Tree) serializeXML() ([]byte, error) {
 	var b bytes.Buffer
 	for _, n := range t.roots {
-		if err := writeXMLNode(&b, n, ""); err != nil {
+		if err := writeXMLNode(&b, t.schema, n, ""); err != nil {
 			return nil, err
 		}
 	}
 	return b.Bytes(), nil
 }
 
-func writeXMLNode(b *bytes.Buffer, n *node, parentNS string) error {
+func writeXMLNode(b *bytes.Buffer, schema *schemaSet, n *node, parentNS string) error {
 	switch n.kind {
 	case kindLeaf:
 		text, decls := xmlLeafText(n.value, n.schema.Module())
@@ -343,7 +414,7 @@ func writeXMLNode(b *bytes.Buffer, n *node, parentNS string) error {
 	case kindContainer:
 		writeXMLOpen(b, n, parentNS)
 		for _, c := range n.children {
-			if err := writeXMLNode(b, c, n.namespace); err != nil {
+			if err := writeXMLNode(b, schema, c, n.namespace); err != nil {
 				return err
 			}
 		}
@@ -352,22 +423,14 @@ func writeXMLNode(b *bytes.Buffer, n *node, parentNS string) error {
 		for _, entry := range n.entries {
 			writeXMLOpen(b, n, parentNS)
 			for _, c := range entry {
-				if err := writeXMLNode(b, c, n.namespace); err != nil {
+				if err := writeXMLNode(b, schema, c, n.namespace); err != nil {
 					return err
 				}
 			}
 			writeXMLClose(b, n)
 		}
 	case kindAnyData, kindAnyXML:
-		// anydata/anyxml parsed from JSON_IETF cannot be re-serialized as XML
-		// (opaque content has no faithful cross-format conversion). The XML-format
-		// branch is future-proofing for when opaque XML capture is supported.
-		if n.anyFormat != FormatXML {
-			return fmt.Errorf("datatree: %q: cross-format anydata/anyxml serialization unsupported (opaque content re-serializes only in its source format)", n.name)
-		}
-		writeXMLOpen(b, n, parentNS)
-		b.Write(n.anyRaw)
-		writeXMLClose(b, n)
+		return writeOpaqueXML(b, schema, n, parentNS)
 	}
 	return nil
 }

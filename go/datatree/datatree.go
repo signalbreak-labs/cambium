@@ -28,9 +28,11 @@
 // and JSON_IETF module names at the format boundary. choice and case nodes
 // have no data node of their own, so a case's data sits flattened among its
 // parent's children (RFC 7950 section 7.9); Validate and ApplyDefaults derive
-// the selected case from that data. anydata/anyxml round-trip as opaque content in JSON_IETF:
-// the inner value is preserved as compact JSON and never schema-validated; opaque XML
-// content and operations are not yet handled.
+// the selected case from that data. anydata/anyxml are stored as a
+// format-neutral structured opaque tree across JSON_IETF and XML (including
+// namespaces, attributes, mixed anyxml in XML, and cross-format conversion
+// where representable) and are never schema-validated; operations are not yet
+// handled.
 package datatree
 
 import (
@@ -89,12 +91,8 @@ type node struct {
 	added    bool        // by ApplyDefaults (or validationView), which decides about it again in the next call
 	dropped  bool        // conditional absent non-presence container rejected by settle
 
-	// anydata/anyxml opaque payload: the inner content captured in the format it
-	// was parsed (compact JSON value bytes for FormatJSONIETF). The
-	// datatree round-trips opaque content only in its source format; serializing
-	// to a different format is unsupported and returns an error.
-	anyRaw    []byte
-	anyFormat Format
+	// anydata/anyxml format-neutral opaque content tree.
+	any *opaqueValue
 }
 
 // leafValue is a leaf or leaf-list value: its format-neutral typed Value, and
@@ -334,20 +332,18 @@ func (s *schemaSet) parseNode(sn cambium.SchemaNodeRef, raw json.RawMessage) (*n
 		sortSystemOrdered(sn, n)
 	case sn.IsAnyData():
 		n.kind = kindAnyData
-		v, err := compactJSON(raw)
+		v, err := parseOpaqueJSON(raw)
 		if err != nil {
 			return nil, fmt.Errorf("datatree: anydata %q: %w", sn.Name(), err)
 		}
-		n.anyRaw = []byte(v)
-		n.anyFormat = FormatJSONIETF
+		n.any = v
 	case sn.IsAnyXML():
 		n.kind = kindAnyXML
-		v, err := compactJSON(raw)
+		v, err := parseOpaqueJSON(raw)
 		if err != nil {
 			return nil, fmt.Errorf("datatree: anyxml %q: %w", sn.Name(), err)
 		}
-		n.anyRaw = []byte(v)
-		n.anyFormat = FormatJSONIETF
+		n.any = v
 	default:
 		return nil, fmt.Errorf("datatree: unsupported node kind for %q in this slice", sn.Name())
 	}
@@ -394,7 +390,7 @@ func (t *Tree) Serialize(f Format) ([]byte, error) {
 	switch f {
 	case FormatJSONIETF:
 		var b bytes.Buffer
-		if err := writeObject(&b, t.roots, ""); err != nil {
+		if err := writeObject(&b, t.schema, t.roots, ""); err != nil {
 			return nil, err
 		}
 		return b.Bytes(), nil
@@ -408,7 +404,7 @@ func (t *Tree) Serialize(f Format) ([]byte, error) {
 // writeObject emits an ordered JSON object. parentModule is the module of the
 // enclosing node ("" at the root, which forces every top-level member to be
 // module-qualified per RFC 7951 §4).
-func writeObject(b *bytes.Buffer, nodes []*node, parentModule string) error {
+func writeObject(b *bytes.Buffer, schema *schemaSet, nodes []*node, parentModule string) error {
 	b.WriteByte('{')
 	for i, n := range nodes {
 		if i > 0 {
@@ -416,7 +412,7 @@ func writeObject(b *bytes.Buffer, nodes []*node, parentModule string) error {
 		}
 		writeMemberName(b, n, parentModule)
 		b.WriteByte(':')
-		if err := writeValue(b, n); err != nil {
+		if err := writeValue(b, schema, n); err != nil {
 			return err
 		}
 	}
@@ -432,7 +428,7 @@ func writeMemberName(b *bytes.Buffer, n *node, parentModule string) {
 	b.WriteString(strconvQuote(name))
 }
 
-func writeValue(b *bytes.Buffer, n *node) error {
+func writeValue(b *bytes.Buffer, schema *schemaSet, n *node) error {
 	switch n.kind {
 	case kindLeaf:
 		b.Write(encodeLeafJSON(n.value, n.schema))
@@ -446,23 +442,20 @@ func writeValue(b *bytes.Buffer, n *node) error {
 		}
 		b.WriteByte(']')
 	case kindContainer:
-		return writeObject(b, n.children, n.module)
+		return writeObject(b, schema, n.children, n.module)
 	case kindList:
 		b.WriteByte('[')
 		for i, entry := range n.entries {
 			if i > 0 {
 				b.WriteByte(',')
 			}
-			if err := writeObject(b, entry, n.module); err != nil {
+			if err := writeObject(b, schema, entry, n.module); err != nil {
 				return err
 			}
 		}
 		b.WriteByte(']')
 	case kindAnyData, kindAnyXML:
-		if n.anyFormat != FormatJSONIETF {
-			return fmt.Errorf("datatree: %q: cross-format anydata/anyxml serialization unsupported (opaque content re-serializes only in its source format)", n.name)
-		}
-		b.Write(n.anyRaw)
+		return writeOpaqueJSON(b, schema, n)
 	}
 	return nil
 }

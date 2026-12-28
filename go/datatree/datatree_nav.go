@@ -3,7 +3,10 @@
 
 package datatree
 
-import "strings"
+import (
+	"bytes"
+	"strings"
+)
 
 // Node is a read-only view of one data node in a Tree. Accessors preserve the
 // tree's order (children and list entries are returned in serialization order:
@@ -50,14 +53,31 @@ func (nd Node) IsAnyData() bool { return nd.n.kind == kindAnyData }
 // IsAnyXML reports whether the node is anyxml.
 func (nd Node) IsAnyXML() bool { return nd.n.kind == kindAnyXML }
 
-// AnyValue returns an anydata/anyxml node's opaque content as its raw encoded
-// bytes in the format it was parsed (for JSON_IETF, the compact JSON value),
-// and false if the node is neither anydata nor anyxml.
+// AnyValue returns an anydata/anyxml node's opaque content in its source
+// representation (compact JSON for JSON_IETF-parsed nodes, inner XML or text
+// for XML-parsed nodes), and false if the node is neither anydata nor anyxml.
 func (nd Node) AnyValue() (string, bool) {
 	if nd.n.kind != kindAnyData && nd.n.kind != kindAnyXML {
 		return "", false
 	}
-	return string(nd.n.anyRaw), true
+	if nd.n.any == nil {
+		return "", true
+	}
+	if len(nd.n.any.rawJSON) > 0 {
+		return string(nd.n.any.rawJSON), true
+	}
+	switch nd.n.any.kind {
+	case opaqueString:
+		return nd.n.any.text, true
+	case opaqueObject, opaqueMixed:
+		var b bytes.Buffer
+		if err := writeOpaqueInnerXML(&b, nil, nd.n.name, nd.n.any, nd.n.namespace); err != nil {
+			return "", false
+		}
+		return b.String(), true
+	default:
+		return "", true
+	}
 }
 
 // Value returns a leaf's format-neutral typed value, and false if the node is
