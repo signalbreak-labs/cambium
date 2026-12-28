@@ -56,7 +56,7 @@ lands rather than adding another dated file.
   values. See the [pure-Go data tree guide](../guides/data-tree-pure-go.md).
 
   It is still **experimental** while moving through six phases to parity and
-  stability (today 191 of the 222 backend/data conformance cases are flagged
+  stability (today 194 of the 222 backend/data conformance cases are flagged
   `datatree = true`, including all 24 must-reject cases):
 
   1. **Neutral value model & codec boundary (done).** Replaced raw
@@ -64,12 +64,15 @@ lands rather than adding another dated file.
      (`Node.Value()` / `Node.Values()`, `ValueKind`, `Decimal64`), keeping
      JSON/XML encoding strictly at the codecs, and closed the JSON
      control-unicode escaping case (`190 → 191/222`).
-  2. **Validation & XPath completeness.** Make defaults and absent non-presence
-     containers visible to `must`/`when` inside `Validate`; eliminate silent
-     skips by implementing remaining XPath functions/axes/predicates
-     (`deref()`, `enum-value()`, `translate()`, explicit axes, etc.); add list
-     indexing for non-quadratic `must`/`when`; fix submodule prefix scoping in
-     identityref defaults; pass the 3 deviation/refine linkage conformance cases.
+  2. **Validation & XPath completeness (in progress).** Done in Phase 2a:
+     defaults and absent non-presence containers are now visible to `must`,
+     `when`, `leafref`, and `instance-identifier` checks inside `Validate`
+     without mutating the tree; submodule prefix scoping is fixed for default
+     values; and the 3 deviation/refine linkage conformance cases pass
+     (`191 → 194/222`). Remaining: eliminate silent skips by implementing
+     remaining XPath functions/axes/predicates (`deref()`, `enum-value()`,
+     `translate()`, explicit axes, etc.) and add list indexing for
+     non-quadratic `must`/`when`.
   3. **Operations & opaque `anydata`/`anyxml`.** Support RPC, action, and
      notification data preserving schema order I4 (18 conformance cases) and a
      structured opaque tree for `anydata`/`anyxml` across XML, XML attributes,

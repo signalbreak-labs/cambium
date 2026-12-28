@@ -80,8 +80,12 @@ type schemaScope struct {
 	}
 }
 
+func (s schemaScope) module(prefix string) (cambium.Module, bool) {
+	return s.prefixes.ResolvePrefix(prefix)
+}
+
 func (s schemaScope) namespace(prefix string) (string, bool) {
-	if m, ok := s.prefixes.ResolvePrefix(prefix); ok {
+	if m, ok := s.module(prefix); ok {
 		return m.Namespace(), true
 	}
 	return "", false
@@ -89,16 +93,37 @@ func (s schemaScope) namespace(prefix string) (string, bool) {
 
 // defaultScope does the same for a default, but also accepts the name of an imported
 // module.
-type defaultScope struct{ module cambium.Module }
+type defaultScope struct {
+	scope    cambium.PrefixScope
+	fallback cambium.Module
+}
+
+func (s defaultScope) module(prefix string) (cambium.Module, bool) {
+	if s.scope.Module().Name() != "" {
+		if m, ok := s.scope.ResolvePrefix(prefix); ok {
+			return m, true
+		}
+		for _, imp := range s.scope.Imports() {
+			if imp.Name == prefix {
+				return s.scope.ResolvePrefix(imp.Prefix)
+			}
+		}
+		return cambium.Module{}, false
+	}
+	if m, ok := s.fallback.ResolvePrefix(prefix); ok {
+		return m, true
+	}
+	for _, imp := range s.fallback.Imports() {
+		if imp.Name == prefix {
+			return s.fallback.ResolvePrefix(imp.Prefix)
+		}
+	}
+	return cambium.Module{}, false
+}
 
 func (s defaultScope) namespace(prefix string) (string, bool) {
-	if ns, ok := (schemaScope{s.module}).namespace(prefix); ok {
-		return ns, true
-	}
-	for _, imp := range s.module.Imports() {
-		if imp.Name == prefix {
-			return schemaScope{s.module}.namespace(imp.Prefix)
-		}
+	if m, ok := s.module(prefix); ok {
+		return m.Namespace(), true
 	}
 	return "", false
 }

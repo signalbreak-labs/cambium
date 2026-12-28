@@ -86,7 +86,8 @@ type node struct {
 	values   []leafValue // kindLeafList: ordered values
 	children []*node     // kindContainer: ordered children
 	entries  [][]*node   // kindList: each entry is its ordered child nodes
-	added    bool        // by ApplyDefaults, which decides about it again in the next call
+	added    bool        // by ApplyDefaults (or validationView), which decides about it again in the next call
+	dropped  bool        // conditional absent non-presence container rejected by settle
 
 	// anydata/anyxml opaque payload: the inner content captured in the format it
 	// was parsed (compact JSON value bytes for FormatJSONIETF). The

@@ -189,9 +189,9 @@ func TestApplyDefaultsWithoutLeavesOfNoUse(t *testing.T) {
 	}
 }
 
-// Validate only sees the data that there is. A default that is not in it yet can make a
-// condition false for data that has been given, and then the result is not valid. For
-// the same data, yanglint 5.4.9 gives the same verdicts, as it always adds the defaults.
+// Validate evaluates must, when, leafref, and instance-identifier constraints
+// against active defaults and absent non-presence containers without mutating
+// the tree. Applying those defaults yields the same verdicts.
 func TestApplyDefaultsAgainstGivenData(t *testing.T) {
 	for name, tc := range map[string]struct{ body, doc, out, want string }{
 		"when": {
@@ -205,7 +205,10 @@ func TestApplyDefaultsAgainstGivenData(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			tree := parseModules(t, unionModule(t, tc.body), datatree.FormatJSONIETF, tc.doc)
-			checkTree(t, tree, "")
+			checkTree(t, tree, tc.want)
+			if got, _ := serializeTree(t, tree); got != tc.doc {
+				t.Errorf("Validate mutated tree: got %s, want %s", got, tc.doc)
+			}
 			if err := tree.ApplyDefaults(); err != nil {
 				t.Fatal(err)
 			}

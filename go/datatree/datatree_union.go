@@ -112,15 +112,17 @@ func (v *dataView) hasInstance(n *xnode, value leafValue, t *leafType) (existenc
 	return exists, nil // the path is not supported
 }
 
-// presence reports whether the tree has the node n, which can be a default that is not in
-// use.
+// presence reports whether the tree has the node n, which can be a default (or
+// inside an absent non-presence container) that is not in use.
 func (v *dataView) presence(n *xnode) existence {
-	switch {
-	case n.absent:
-		return missing
-	case n.inUse != nil:
-		v.wait(&n.inUse.question)
-		return undecided
+	for p := n; p != nil; p = p.parent {
+		switch {
+		case p.absent:
+			return missing
+		case p.inUse != nil:
+			v.wait(&p.inUse.question)
+			return undecided
+		}
 	}
 	return exists
 }

@@ -148,7 +148,7 @@ func (m *moduleData) validateTypedefDefaultValues() error {
 			typeInfo:   &info,
 			typeModule: m,
 		}
-		def := DefaultValue{value: defaults[0].Argument, sourceModule: m}
+		def := DefaultValue{value: defaults[0].Argument, sourceModule: m, scope: m.prefixScope(defaults[0])}
 		if err := validateDefaultValueForType(node, def); err != nil {
 			return err
 		}
@@ -619,7 +619,7 @@ func (m *moduleData) typedefDefaultEntryFromSeen(qname string, from *yangparse.S
 	seen[td] = true
 	defer delete(seen, td)
 	if d := first(td, "default"); d != nil {
-		return DefaultValue{value: d.Argument, sourceModule: tdMod, origin: DefaultOriginTypedef}, true
+		return DefaultValue{value: d.Argument, sourceModule: tdMod, scope: tdMod.prefixScope(d), origin: DefaultOriginTypedef}, true
 	}
 	if typ := first(td, "type"); typ != nil {
 		return tdMod.typedefDefaultEntryFromSeen(typ.Argument, typ, seen)

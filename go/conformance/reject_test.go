@@ -14,9 +14,9 @@ import (
 	"github.com/signalbreak-labs/cambium/go/internal/confmanifest"
 )
 
-// verdictModule has a mandatory leaf and a must over a leaf whose default
-// value only libyang instantiates, so datatree and libyang can be made to
-// disagree on purpose.
+// verdictModule has a mandatory leaf, a default leaf, an opaque anydata node,
+// and must checks so datatree and libyang can be compared for agreement and
+// intentional disagreement.
 const verdictModule = `module verdict {
   yang-version 1.1;
   namespace "urn:verdict";
@@ -27,6 +27,9 @@ const verdictModule = `module verdict {
     leaf d { type string; default "x"; }
     leaf eq { type string; must "../d = 'x'"; }
     leaf ne { type string; must "not(../d = 'x')"; }
+    leaf bad { type string; must "../name = 'other'"; }
+    anydata opaque;
+    leaf opaque_check { type string; must "string(../opaque) = 'nope'"; }
   }
 }
 `
@@ -158,16 +161,22 @@ func TestRunDataTreeDifferentialCaseRejectCase(t *testing.T) {
 	dir, c = writeVerdictCase(t, confmanifest.ExpectReject, `{"verdict:c":{"name":"n"}}`)
 	wantErrContaining(t, RunDataTreeDifferentialCase(dir, c), "libyang: "+msgAcceptedReject)
 
-	// libyang sees the default d = "x", so the must on ne fails; datatree's
-	// must evaluation does not see defaults yet.
+	// Both libyang and datatree see the default d = "x", so both reject ne.
 	dir, c = writeVerdictCase(t, confmanifest.ExpectReject, `{"verdict:c":{"name":"n","ne":"a"}}`)
+	if err := RunDataTreeDifferentialCase(dir, c); err != nil {
+		t.Fatalf("both engines reject must against default: %v", err)
+	}
+
+	// libyang inspects opaque anydata content and rejects opaque_check;
+	// datatree skips expressions that depend on opaque content until Phase 3.
+	dir, c = writeVerdictCase(t, confmanifest.ExpectReject, `{"verdict:c":{"name":"n","opaque":{"verdict:k":"v"},"opaque_check":"a"}}`)
 	wantErrContaining(t, RunDataTreeDifferentialCase(dir, c), "datatree: "+msgAcceptedReject)
 }
 
 // An accept case in the differential lane must pass datatree validation, not
 // just parse and serialize.
 func TestRunDataTreeDifferentialCaseAcceptNeedsDataTreeValidation(t *testing.T) {
-	dir, c := writeVerdictCase(t, confmanifest.ExpectAccept, `{"verdict:c":{"name":"n","eq":"a"}}`)
+	dir, c := writeVerdictCase(t, confmanifest.ExpectAccept, `{"verdict:c":{"name":"n","bad":"a"}}`)
 	wantErrContaining(t, RunDataTreeDifferentialCase(dir, c), "datatree: "+msgRejectedAccept)
 
 	dir, c = writeVerdictCase(t, confmanifest.ExpectAccept, `{"verdict:c":{"name":"n"}}`)

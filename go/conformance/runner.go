@@ -310,8 +310,8 @@ func dataTreeCaseOutputs(conformanceDir string, c Case) ([]caseOutput, error) {
 	if c.OpType != "" {
 		return nil, fmt.Errorf("operation documents are not supported")
 	}
-	if c.SerializeDefaults != "" {
-		return nil, fmt.Errorf("with-defaults serialization is not supported")
+	if c.SerializeDefaults != "" && !strings.EqualFold(c.SerializeDefaults, "all") && !strings.EqualFold(c.SerializeDefaults, "report-all") {
+		return nil, fmt.Errorf("with-defaults serialization mode %q is not supported", c.SerializeDefaults)
 	}
 	if c.Input == "" {
 		return nil, fmt.Errorf("case %q has no input", c.Name)
@@ -350,6 +350,11 @@ func dataTreeCaseOutputs(conformanceDir string, c Case) ([]caseOutput, error) {
 	}
 	if err := tree.Validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", msgRejectedAccept, err)
+	}
+	if strings.EqualFold(c.SerializeDefaults, "all") || strings.EqualFold(c.SerializeDefaults, "report-all") {
+		if err := tree.ApplyDefaults(); err != nil {
+			return nil, err
+		}
 	}
 
 	formats := make([]string, 0, len(c.Expected))

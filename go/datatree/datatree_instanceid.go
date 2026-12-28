@@ -505,6 +505,13 @@ func (n valueNames) mean(m cambium.Module, qualifier string, parent cambium.Modu
 
 // moduleOf returns the known module that a qualifier stands for.
 func (n valueNames) moduleOf(qualifier string) (cambium.Module, bool) {
+	if resolver, ok := n.scope.(interface {
+		module(string) (cambium.Module, bool)
+	}); ok {
+		if m, ok := resolver.module(qualifier); ok {
+			return m, true
+		}
+	}
 	for _, m := range n.schema.knownTo(n.module) {
 		if n.mean(m, qualifier, n.module) {
 			return m, true

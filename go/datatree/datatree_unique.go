@@ -92,39 +92,31 @@ func (v *validator) entryLeafValue(list, leaf cambium.SchemaNodeRef, entry []*no
 				break
 			}
 		}
-		if n != nil {
+		if n != nil && !n.added {
 			if sn.IsLeaf() {
+				if xn := firstMatchingChildXNode(parent, sn); xn != nil {
+					return xn.leafValue.key(), true, nil
+				}
 				return n.value.key(), true, nil
 			}
 			data, parent = n.children, firstMatchingChildXNode(parent, sn)
 			continue
 		}
-		active, err := schemaNodeActiveForMissing(v.view, parent, sn)
-		if err != nil {
-			return "", false, err
-		}
-		if !active {
-			return "", false, nil
-		}
 		if sn.IsLeaf() {
-			def, ok := sn.DefaultEntry()
-			if !ok {
+			xn := firstMatchingChildXNode(parent, sn)
+			if xn == nil {
 				return "", false, nil
 			}
-			value, err := v.schema.defaultValue(sn, def)
-			if err != nil {
-				return "", false, err
-			}
-			readings, err := v.view.read(dummyMissingNode(parent, sn), value.allReadings())
-			if err != nil {
-				return "", false, err
-			}
-			return readings[0].key(), true, nil
+			return xn.leafValue.key(), true, nil
 		}
 		if !sn.IsContainer() || sn.IsPresenceContainer() {
 			return "", false, nil
 		}
-		data, parent = nil, dummyMissingNode(parent, sn)
+		xn := firstMatchingChildXNode(parent, sn)
+		if xn == nil {
+			return "", false, nil
+		}
+		data, parent = nil, xn
 	}
 	return "", false, nil
 }

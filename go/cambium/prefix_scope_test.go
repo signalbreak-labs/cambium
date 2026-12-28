@@ -123,3 +123,136 @@ func TestPrefixScope(t *testing.T) {
 		t.Error("the zero scope has a prefix for a module")
 	}
 }
+
+func TestDefaultValuePrefixScope(t *testing.T) {
+	root := t.TempDir()
+	for name, src := range map[string]string{
+		"a": `module a {
+ yang-version 1.1; namespace "urn:a"; prefix a;
+ identity base;
+ identity id-a { base base; }
+}`,
+		"b": `module b {
+ yang-version 1.1; namespace "urn:b"; prefix b;
+ import a { prefix a; }
+ identity id-b { base a:base; }
+}`,
+		"c": `module c {
+ yang-version 1.1; namespace "urn:c"; prefix c;
+ import a { prefix a; }
+ identity id-c { base a:base; }
+}`,
+		"main": `module main {
+ yang-version 1.1; namespace "urn:main"; prefix m;
+ import a { prefix x; }
+ include part;
+ leaf via-typedef { type part-id; }
+ leaf own { type identityref { base x:base; } default "x:id-a"; }
+ leaf-list ll { type identityref { base x:base; } }
+}`,
+		"part": `submodule part {
+ yang-version 1.1; belongs-to main { prefix m; }
+ import a { prefix ab; }
+ import b { prefix x; }
+ import c { prefix c; }
+ typedef part-id {
+  type identityref { base ab:base; }
+  default "x:id-b";
+ }
+ grouping g {
+  leaf refined { type identityref { base ab:base; } }
+ }
+ leaf sub-leaf-b { type identityref { base ab:base; } default "x:id-b"; }
+ leaf sub-leaf-c { type identityref { base ab:base; } default "c:id-c"; }
+ uses g {
+  refine refined { default "x:id-b"; }
+ }
+}`,
+		"dev-main": `module dev-main {
+ yang-version 1.1; namespace "urn:dev-main"; prefix dm;
+ import a { prefix x; }
+ import main { prefix m; }
+ include dev-part;
+}`,
+		"dev-part": `submodule dev-part {
+ yang-version 1.1; belongs-to dev-main { prefix dm; }
+ import main { prefix m; }
+ import b { prefix x; }
+ deviation /m:own {
+  deviate replace { default "x:id-b"; }
+ }
+ deviation /m:ll {
+  deviate add { default "x:id-b"; }
+ }
+}`,
+	} {
+		writeTestFile(t, filepath.Join(root, name+".yang"), src)
+	}
+	builder, err := cambium.NewContextBuilder(cambium.ContextFlags{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := builder.SearchPath(root); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b", "c", "main", "dev-main"} {
+		if err := builder.LoadModule(name, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, err := builder.Build()
+	if err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+	t.Cleanup(ctx.Close)
+
+	mainMod, err := ctx.Schema("main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path     string
+		wantVal  string
+		wantX    string
+		wantC    string
+		wantImps []string
+	}{
+		{"/m:sub-leaf-b", "x:id-b", "b", "c", []string{"a", "b", "c"}},
+		{"/m:sub-leaf-c", "c:id-c", "b", "c", []string{"a", "b", "c"}},
+		{"/m:via-typedef", "x:id-b", "b", "c", []string{"a", "b", "c"}},
+		{"/m:refined", "x:id-b", "b", "c", []string{"a", "b", "c"}},
+		{"/m:own", "x:id-b", "b", "", []string{"main", "b"}},
+		{"/m:ll", "x:id-b", "b", "", []string{"main", "b"}},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			def, ok := schemaNodeAt(t, mainMod, tc.path).DefaultEntry()
+			if !ok {
+				t.Fatalf("missing default on %s", tc.path)
+			}
+			if def.Value() != tc.wantVal {
+				t.Fatalf("default value = %q, want %q", def.Value(), tc.wantVal)
+			}
+			scope := def.PrefixScope()
+			if gotMod, ok := scope.ResolvePrefix("x"); !ok || gotMod.Name() != tc.wantX {
+				t.Fatalf("ResolvePrefix(x) = (%q, %v), want %q", gotMod.Name(), ok, tc.wantX)
+			}
+			gotC, okC := scope.ResolvePrefix("c")
+			if tc.wantC == "" {
+				if okC {
+					t.Fatalf("ResolvePrefix(c) = (%q, true), want false", gotC.Name())
+				}
+			} else if !okC || gotC.Name() != tc.wantC {
+				t.Fatalf("ResolvePrefix(c) = (%q, %v), want %q", gotC.Name(), okC, tc.wantC)
+			}
+			imps := scope.Imports()
+			if len(imps) != len(tc.wantImps) {
+				t.Fatalf("Imports() len = %d (%+v), want %v", len(imps), imps, tc.wantImps)
+			}
+			for i, want := range tc.wantImps {
+				if imps[i].Name != want {
+					t.Fatalf("Imports()[%d].Name = %q, want %q", i, imps[i].Name, want)
+				}
+			}
+		})
+	}
+}

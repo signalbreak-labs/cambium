@@ -19,27 +19,29 @@ import (
 func walkMustWhen(view *dataView, n *xnode, out *[]string) error {
 	if n.hasSchema {
 		before := len(*out)
-		for _, w := range conditions(n.schema) {
-			contextNode := constraintContextNode(n, w.depth)
-			if contextNode == nil {
-				continue
-			}
-			var dummy *xnode
-			if w.depth == 0 {
-				dummy = dummyConstraintNode(n)
-				contextNode = dummy
-			}
-			ev := constraintEvaluator(view, contextNode, w.holder, w.PrefixScope(), w.excluded)
-			ev.dummy = dummy
-			c := ectx{node: contextNode, pos: 1, size: 1}
-			disposition, err := constraintDisposition(ev, w.Expression(), c)
-			if err != nil {
-				return fmt.Errorf("%s: when %q: %w", xnodePath(n), w.Expression(), err)
-			}
-			if disposition == predicateFalse {
-				violation := fmt.Sprintf("%s: when condition %q is not satisfied", xnodePath(n), w.Expression())
-				if !slices.Contains((*out)[before:], violation) { // two conditions can have one text
-					*out = append(*out, violation)
+		if !n.added {
+			for _, w := range conditions(n.schema) {
+				contextNode := constraintContextNode(n, w.depth)
+				if contextNode == nil {
+					continue
+				}
+				var dummy *xnode
+				if w.depth == 0 {
+					dummy = dummyConstraintNode(n)
+					contextNode = dummy
+				}
+				ev := constraintEvaluator(view, contextNode, w.holder, w.PrefixScope(), w.excluded)
+				ev.dummy = dummy
+				c := ectx{node: contextNode, pos: 1, size: 1}
+				disposition, err := constraintDisposition(ev, w.Expression(), c)
+				if err != nil {
+					return fmt.Errorf("%s: when %q: %w", xnodePath(n), w.Expression(), err)
+				}
+				if disposition == predicateFalse {
+					violation := fmt.Sprintf("%s: when condition %q is not satisfied", xnodePath(n), w.Expression())
+					if !slices.Contains((*out)[before:], violation) { // two conditions can have one text
+						*out = append(*out, violation)
+					}
 				}
 			}
 		}
