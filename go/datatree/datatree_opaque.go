@@ -253,10 +253,10 @@ func writeOpaqueObjectJSON(b *bytes.Buffer, schema *schemaSet, owner string, obj
 			return fmt.Errorf("datatree: %q: cross-format opaque serialization unsupported: XML attributes on %q cannot be represented in JSON_IETF", owner, child.name)
 		}
 		var member string
-		switch {
-		case child.ns == parentNS:
+		switch child.ns {
+		case parentNS:
 			member = child.name
-		case child.ns == "":
+		case "":
 			return fmt.Errorf("datatree: %q: cross-format opaque serialization unsupported: unnamespaced XML element %q inside namespaced parent cannot be represented in JSON_IETF", owner, child.name)
 		default:
 			mod, ok := schema.moduleByNamespace(child.ns)
