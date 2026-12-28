@@ -74,6 +74,7 @@ ly_bool cam_opaq_matches_schema(const struct lyd_node *opaq, const struct lysc_n
 LY_ERR cam_check_unlink_tree(const struct lyd_node *node);
 LY_ERR cam_check_insert_into_anyxml(const struct lyd_node *node);
 void cam_canonicalize_into_anyxml(struct lyd_node *node);
+void cam_mark_target_meta_opaq(struct lyd_node *first);
 LY_ERR cam_promote_tree_meta(struct lyd_node *first);
 
 static ly_bool cam_anyxml_has_dup_inst(const struct lyd_node *first_sib, const struct lyd_node *candidate) {
@@ -1653,6 +1654,7 @@ func (t *RawDataTree) Merge(source *RawDataTree) error {
 		if rc := C.lyd_dup_siblings(C.lyd_first_sibling(t.tree), nil, C.uint32_t(C.LYD_DUP_RECURSIVE|C.LYD_DUP_WITH_FLAGS), &backup); rc != C.LY_SUCCESS { //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
 			return lyError(t.ctx, "merge", int(rc))
 		}
+		C.cam_mark_target_meta_opaq(C.lyd_first_sibling(t.tree))
 	}
 	rc := C.lyd_merge_siblings(&t.tree, sourceFirst, 0) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
 	if rc == C.LY_SUCCESS && t.tree != nil {
