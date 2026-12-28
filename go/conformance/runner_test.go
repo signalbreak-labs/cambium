@@ -105,6 +105,9 @@ func TestRunDataTreeDifferentialFlaggedCases(t *testing.T) {
 		"keys-first",
 		"ordered-user",
 		"constraints-when-xpath-functions",
+		"rpc-order",
+		"action-list-keys-context",
+		"notification-nested-list",
 	} {
 		if !slices.Contains(passed, name) {
 			t.Errorf("%s not in passed list: %v", name, passed)
@@ -121,15 +124,15 @@ func TestRunDataTreeDifferentialSkipsUnflaggedSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	passed, skipped, failed, err := RunDataTreeDifferential(dir, []string{"rpc-order"})
+	passed, skipped, failed, err := RunDataTreeDifferential(dir, []string{"metadata-annotation-rfc7952"})
 	if err != nil {
 		t.Fatalf("RunDataTreeDifferential: %v", err)
 	}
 	if len(passed) != 0 || len(failed) != 0 {
 		t.Fatalf("passed = %v, failed = %v, want none", passed, failed)
 	}
-	if !slices.Contains(skipped, "rpc-order") {
-		t.Errorf("rpc-order should be skipped as non-datatree case: %v", skipped)
+	if !slices.Contains(skipped, "metadata-annotation-rfc7952") {
+		t.Errorf("metadata-annotation-rfc7952 should be skipped as non-datatree case: %v", skipped)
 	}
 }
 

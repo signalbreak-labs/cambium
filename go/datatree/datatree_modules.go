@@ -63,24 +63,31 @@ func topLevelModules(mods []cambium.Module) ([]cambium.Module, error) {
 
 // schemaSet has what the values of a tree need from the schema: their types, and
 // the modules and nodes that names in them can mean. Its maps are lookup caches.
+type opLevelKey struct {
+	node cambium.SchemaNodeRef
+	op   OpType
+}
+
 type schemaSet struct {
-	bound   []cambium.Module // modules of the tree
-	allMods []cambium.Module
-	known   map[cambium.Module][]cambium.Module
-	top     map[cambium.Module][]cambium.SchemaNodeRef
-	types   map[cambium.SchemaNodeRef]*leafType
-	levels  map[cambium.SchemaNodeRef]*schemaLevel // the zero node has the top level
+	bound    []cambium.Module // modules of the tree
+	allMods  []cambium.Module
+	known    map[cambium.Module][]cambium.Module
+	top      map[cambium.Module][]cambium.SchemaNodeRef
+	types    map[cambium.SchemaNodeRef]*leafType
+	levels   map[cambium.SchemaNodeRef]*schemaLevel // the zero node has the top level
+	opLevels map[opLevelKey]*schemaLevel
 
 	unsettled bool // some value has readings, or a form to select (see valueDetails)
 }
 
 func newSchemaSet(mods []cambium.Module) *schemaSet {
 	return &schemaSet{
-		bound:  mods,
-		known:  make(map[cambium.Module][]cambium.Module),
-		top:    make(map[cambium.Module][]cambium.SchemaNodeRef),
-		types:  make(map[cambium.SchemaNodeRef]*leafType),
-		levels: make(map[cambium.SchemaNodeRef]*schemaLevel),
+		bound:    mods,
+		known:    make(map[cambium.Module][]cambium.Module),
+		top:      make(map[cambium.Module][]cambium.SchemaNodeRef),
+		types:    make(map[cambium.SchemaNodeRef]*leafType),
+		levels:   make(map[cambium.SchemaNodeRef]*schemaLevel),
+		opLevels: make(map[opLevelKey]*schemaLevel),
 	}
 }
 
@@ -96,6 +103,24 @@ func (s *schemaSet) level(sn cambium.SchemaNodeRef) *schemaLevel {
 			l.nodes = entrySchema(sn)
 		}
 		s.levels[sn] = l
+	}
+	return l
+}
+
+func (s *schemaSet) opLevel(sn cambium.SchemaNodeRef, op OpType) *schemaLevel {
+	key := opLevelKey{node: sn, op: op}
+	l := s.opLevels[key]
+	if l == nil {
+		l = &schemaLevel{}
+		switch {
+		case sn == (cambium.SchemaNodeRef{}):
+			l.nodes = opTopLevel(s.bound, op, true)
+		case sn.IsList():
+			l.nodes = opEntrySchema(sn, op)
+		default:
+			l.nodes = opChildren(sn, op)
+		}
+		s.opLevels[key] = l
 	}
 	return l
 }

@@ -31,8 +31,9 @@
 // the selected case from that data. anydata/anyxml are stored as a
 // format-neutral structured opaque tree across JSON_IETF and XML (including
 // namespaces, attributes, mixed anyxml in XML, and cross-format conversion
-// where representable) and are never schema-validated; operations are not yet
-// handled.
+// where representable) and are never schema-validated. ParseOp and
+// ParseOpModules decode RPC input, RPC/action replies, and top-level or nested
+// notifications preserving effective schema declaration order (invariant I4).
 package datatree
 
 import (
@@ -62,6 +63,7 @@ const (
 type Tree struct {
 	schema *schemaSet
 	roots  []*node
+	opType OpType
 }
 
 type nodeKind int
@@ -73,6 +75,9 @@ const (
 	kindList
 	kindAnyData
 	kindAnyXML
+	kindRPC
+	kindAction
+	kindNotification
 )
 
 // node is one data node. Children/entries are stored in the order they will be
@@ -83,6 +88,7 @@ type node struct {
 	namespace string // module namespace URI (for XML xmlns)
 	kind      nodeKind
 	schema    cambium.SchemaNodeRef // the schema node this data node instantiates
+	opPayload cambium.SchemaNodeRef // input/output/notification schema for op nodes
 
 	value    leafValue   // kindLeaf: the scalar
 	values   []leafValue // kindLeafList: ordered values
@@ -441,7 +447,7 @@ func writeValue(b *bytes.Buffer, schema *schemaSet, n *node) error {
 			b.Write(encodeLeafJSON(v, n.schema))
 		}
 		b.WriteByte(']')
-	case kindContainer:
+	case kindContainer, kindRPC, kindAction, kindNotification:
 		return writeObject(b, schema, n.children, n.module)
 	case kindList:
 		b.WriteByte('[')

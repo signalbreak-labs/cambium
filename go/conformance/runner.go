@@ -307,9 +307,6 @@ func RunDataTreeDifferentialCase(conformanceDir string, c Case) error {
 }
 
 func dataTreeCaseOutputs(conformanceDir string, c Case) ([]caseOutput, error) {
-	if c.OpType != "" {
-		return nil, fmt.Errorf("operation documents are not supported")
-	}
 	if c.SerializeDefaults != "" && !strings.EqualFold(c.SerializeDefaults, "all") && !strings.EqualFold(c.SerializeDefaults, "report-all") {
 		return nil, fmt.Errorf("with-defaults serialization mode %q is not supported", c.SerializeDefaults)
 	}
@@ -344,9 +341,21 @@ func dataTreeCaseOutputs(conformanceDir string, c Case) ([]caseOutput, error) {
 	}
 	// Bind every implemented module, as the backend parses against its whole
 	// context, so top-level nodes from several modules are accepted.
-	tree, err := datatree.ParseModules(ctx.Modules(), inFmt, input)
-	if err != nil {
-		return nil, err
+	var tree *datatree.Tree
+	if c.OpType != "" {
+		dtOp, err := parseDataTreeOpType(c.OpType)
+		if err != nil {
+			return nil, err
+		}
+		tree, err = datatree.ParseOpModules(ctx.Modules(), inFmt, dtOp, input)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		tree, err = datatree.ParseModules(ctx.Modules(), inFmt, input)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := tree.Validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", msgRejectedAccept, err)
@@ -413,6 +422,19 @@ func loadModulesInDirPure(ctx *core.Context, dir string) error {
 		}
 	}
 	return nil
+}
+
+func parseDataTreeOpType(s string) (datatree.OpType, error) {
+	switch strings.ToLower(s) {
+	case "rpc":
+		return datatree.OpTypeRPC, nil
+	case "reply":
+		return datatree.OpTypeReply, nil
+	case "notification":
+		return datatree.OpTypeNotification, nil
+	default:
+		return 0, fmt.Errorf("unsupported datatree op-type: %s", s)
+	}
 }
 
 func parseDataTreeFormat(s string) (datatree.Format, error) {

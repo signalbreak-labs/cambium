@@ -23,9 +23,8 @@ construction. The API reference is the package godoc on
 
 Reach for `datatree` when you want generic data parse/serialize/validate without a
 C toolchain, you can tolerate an unstable API, and your models stay inside its
-supported scope (below). When you need production-grade, RFC-complete validation —
-operation data or the remaining edge cases below — use the
-[libyang backend](data-tree-libyang.md) instead. The
+supported scope (below). When you need production-grade, RFC-complete validation — or the remaining edge
+cases below — use the [libyang backend](data-tree-libyang.md) instead. The
 [tiers & cgo boundary](../concepts/tiers-and-cgo.md) page lays out the trade-off.
 
 ## Parsing and serializing
@@ -84,6 +83,16 @@ sync with the API. To cross formats, parse one format and serialize another —
 `Parse(mod, FormatXML, ...)` then `Serialize(FormatJSONIETF)` round-trips XML to
 JSON_IETF.
 
+`datatree.ParseOp(module, format, opType, data)` and
+`datatree.ParseOpModules(modules, format, opType, data)` decode RPC inputs
+(`OpTypeRPC`), RPC/action replies (`OpTypeReply`), and top-level or nested
+notifications (`OpTypeNotification`), including YANG 1.1 `<action
+xmlns="urn:ietf:params:xml:ns:yang:1">` XML envelopes. Output preserves
+effective schema declaration order (invariant I4), enforces strict input/output
+separation, and scopes `Validate` and `ApplyDefaults` to the operation payload
+while still validating enclosing list keys and resolving XPath references into
+enclosing ancestors.
+
 ### Documents from several modules
 
 `Parse` binds one module: a top-level node of any other module is an error.
@@ -116,11 +125,13 @@ A parsed `*Tree` exposes its data as ordered `Node` values:
   module in name order when they come from several modules).
 - `Find(path) (Node, bool)` — a slash-path lookup.
 - On a `Node`: `Name()`, `Module()`, the kind predicates (`IsLeaf()`,
-  `IsLeafList()`, `IsContainer()`, `IsList()`), `Value()` / `Values()` for
+  `IsLeafList()`, `IsContainer()`, `IsList()`, `IsAnyData()`, `IsAnyXML()`,
+  `IsRPC()`, `IsAction()`, `IsNotification()`), `Value()` / `Values()` for
   format-neutral typed values (`ValueKind`, `Decimal64`, `Equal`,
   `CanonicalString`), `LeafValue()` / `LeafListValues()` for canonical JSON_IETF
-  token strings, `Children()` for a container's ordered children, and
-  `Entries()` for a list's entries (each with keys first).
+  token strings, `AnyValue()` for opaque content, `Children()` for a container
+  or operation node's ordered children, and `Entries()` for a list's entries
+  (each with keys first).
 
 ## Values and canonical order
 
@@ -383,13 +394,13 @@ accepts the text, whether or not the tree has the node, like libyang.
 ## Supported scope and limitations
 
 This is the experimental part. `datatree` currently handles containers, leaves,
-leaf-lists, lists, and opaque `anydata`/`anyxml` values across both JSON_IETF
-and XML (including XML namespaces, attributes, mixed `anyxml` content, and
-cross-format conversion where representable), in documents of one module or
-several, with the validation above, and it preserves ordering invariants
-I1/I2/I3/I5 over what it supports, including the canonical order of
-`ordered-by system` data and libyang's order for top-level nodes of several
-modules. It does **not** yet handle:
+leaf-lists, lists, opaque `anydata`/`anyxml` values across both JSON_IETF and
+XML (including XML namespaces, attributes, mixed `anyxml` content, and
+cross-format conversion where representable), and RPC, action, and notification
+operations, in documents of one module or several, with the validation above,
+and it preserves ordering invariants I1/I2/I3/I4/I5 over what it supports,
+including the canonical order of `ordered-by system` data and libyang's order
+for top-level nodes of several modules. It does **not** yet handle:
 
 - Unrepresentable cross-format opaque `anydata`/`anyxml` conversions (bare or
   nested JSON arrays to XML, unknown module qualifiers to XML, mixed `anyxml`
@@ -398,7 +409,6 @@ modules. It does **not** yet handle:
   data.
 - Cross-format conversion of an instance-identifier that names a module which is not
   known. It is written with the names that it had, which mean nothing in the other format.
-- RPC, action, and notification (operation) data.
 - The full XPath language — the engine implements XPath 1.0 (all 13 axes,
   node-type tests, module wildcards `m:*`, filter predicates such as
   `(//m:x)[1]`, and the core function library including `name`,

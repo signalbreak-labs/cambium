@@ -79,9 +79,18 @@ func (t *Tree) ValidateWithOptions(opts ValidationOptions) error {
 	}
 	var violations []string
 	v := validator{schema: t.schema, view: view, out: &violations, opts: opts}
-	err = v.level(view.root, topLevelSchema(t.schema.bound...), t.roots, "")
-	if err == nil {
-		err = walkMustWhen(view, view.root, &violations)
+	if t.opType != OpTypeData {
+		err = v.opNodes(view.root, t.roots, "")
+		if err == nil {
+			if opNode := findOpXNode(view.root); opNode != nil {
+				err = walkMustWhen(view, opNode, &violations)
+			}
+		}
+	} else {
+		err = v.level(view.root, topLevelSchema(t.schema.bound...), t.roots, "")
+		if err == nil {
+			err = walkMustWhen(view, view.root, &violations)
+		}
 	}
 	if len(violations) == 0 {
 		return err

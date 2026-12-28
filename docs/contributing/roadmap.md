@@ -52,13 +52,14 @@ lands rather than adding another dated file.
   canonical values; leafref instance existence; `must`/`when` over a growing
   XPath subset; opaque `anydata`/`anyxml` across JSON_IETF and XML (including
   namespaces, attributes, mixed `anyxml`, and representable cross-format
-  conversion); and apply-defaults. It
-  preserves ordering invariants I1/I2/I3/I5 over what it supports, including
+  conversion); RPC, action, and notification operations (`ParseOp` /
+  `ParseOpModules`, invariant I4); and apply-defaults. It
+  preserves ordering invariants I1/I2/I3/I4/I5 over what it supports, including
   libyang's canonical order for `ordered-by system` data and canonical leaf
   values. See the [pure-Go data tree guide](../guides/data-tree-pure-go.md).
 
   It is still **experimental** while moving through six phases to parity and
-  stability (today 197 of the 222 backend/data conformance cases are flagged
+  stability (today 215 of the 222 backend/data conformance cases are flagged
   `datatree = true`, including all 24 must-reject cases):
 
   1. **Neutral value model & codec boundary (done).** Replaced raw
@@ -79,17 +80,18 @@ lands rather than adding another dated file.
      `StrictValidation` (`ErrUnsupportedValidation`), per-view XPath AST
      caching, and indexed XPath list/leaf-list and `deref()` lookups (linear
      scaling in `Validate` and `ApplyDefaults`) are implemented.
-  3. **Operations & opaque `anydata`/`anyxml` (in progress).** Done in Phase 3a:
-     format-neutral structured opaque tree for `anydata`/`anyxml` across XML
-     (including namespaces, attributes, and mixed `anyxml`), JSON_IETF (strict
-     unique member names), XPath `mayHold`/`hasContent`, and representable
+  3. **Operations & opaque `anydata`/`anyxml` (done).** Format-neutral
+     structured opaque tree for `anydata`/`anyxml` across XML (including
+     namespaces, attributes, and mixed `anyxml`), JSON_IETF (strict unique
+     member names), XPath `mayHold`/`hasContent`, and representable
      cross-format conversion (`194 → 197/222` in `datatree-diff`; the 4th case,
      `json-ietf-anydata-anyxml-representation`, matches XML byte-for-byte and
      produces valid JSON_IETF in `go/conformance/datatree_opaque_test.go`,
      staying unflagged until Phase 6 because frozen libyang 5.4.9 emits
-     syntax-invalid `2, ,{` JSON in its golden). Remaining in Phase 3b: RPC,
-     action, and notification data preserving schema order I4 (18 conformance
-     cases).
+     syntax-invalid `2, ,{` JSON in its golden). RPC, action, and notification
+     data via `ParseOp`/`ParseOpModules` preserving schema order I4, strict
+     input/output separation, YANG 1.1 `<action>` envelope unwrapping, and
+     op-scoped defaults/validation (`197 → 215/222` in `datatree-diff`).
   4. **RFC 7952 metadata & with-defaults modes.** First-class annotation storage
      and codecs (1 conformance case) plus `explicit`, `trim`, `report-all`, and
      `report-all-tagged` serialization modes (4 conformance cases).
