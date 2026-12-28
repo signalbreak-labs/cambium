@@ -59,18 +59,35 @@ func jsonIETFValueAt(tree *backend.DataTree, path string, flags backend.Serializ
 	}
 
 	raw := json.RawMessage(doc)
-	module := "" // of the parent
+	module := "" // YANG module of the parent step
+	parentIsAnyXML := false
+	curPath := ""
 	for _, seg := range segments {
 		obj := map[string]json.RawMessage{}
 		if err := json.Unmarshal(raw, &obj); err != nil {
 			return nil, dataPathError(fmt.Sprintf("path %q descends through non-object segment %q", path, seg.name))
 		}
-		key, ok := findJSONIETFKey(obj, seg, module)
+		key, ok := findJSONIETFKey(obj, seg, module, parentIsAnyXML)
 		if !ok {
 			return nil, dataPathError(fmt.Sprintf("path not found: %s", path))
 		}
 		if keyModule, _, ok := strings.Cut(key, ":"); ok {
 			module = keyModule
+		} else if seg.module != "" {
+			module = seg.module
+		}
+		if seg.module != "" {
+			curPath += "/" + seg.module + ":" + seg.name
+		} else if module != "" {
+			curPath += "/" + module + ":" + seg.name
+		} else {
+			curPath += "/" + seg.name
+		}
+		parentIsAnyXML = false
+		if ref, found := tree.TryGet(curPath); found {
+			if sn, err := ref.Schema(); err == nil && sn.Kind() == backend.SchemaNodeKindAnyXML {
+				parentIsAnyXML = true
+			}
 		}
 		raw = obj[key]
 	}
@@ -159,22 +176,36 @@ func splitPath(path string) ([]string, error) {
 }
 
 // findJSONIETFKey returns the member name of the node of seg in obj. RFC 7951
-// section 4 puts the module into the name only at the top level (parent is
-// empty) and if it is not the module of the parent node. A node without a schema
-// can lack it at the top level too.
-func findJSONIETFKey(obj map[string]json.RawMessage, seg pathSegment, parent string) (string, bool) {
-	if seg.module == parent || seg.module == "" {
-		if _, ok := obj[seg.name]; ok {
-			return seg.name, true
-		}
-	}
+// section 4 puts the module into the name at the top level (parent is empty)
+// and when it differs from the parent module; direct children of anyxml also
+// carry their module qualifier so unqualified literal JSON members are distinct.
+func findJSONIETFKey(obj map[string]json.RawMessage, seg pathSegment, parent string, parentIsAnyXML bool) (string, bool) {
 	if seg.module != "" {
 		key := seg.module + ":" + seg.name
-		_, ok := obj[key]
-		return key, ok
+		if _, ok := obj[key]; ok {
+			return key, true
+		}
+		if !parentIsAnyXML && seg.module == parent {
+			if _, ok := obj[seg.name]; ok {
+				return seg.name, true
+			}
+		}
+		return "", false
 	}
 	if parent != "" {
+		key := parent + ":" + seg.name
+		if _, ok := obj[key]; ok {
+			return key, true
+		}
+		if !parentIsAnyXML {
+			if _, ok := obj[seg.name]; ok {
+				return seg.name, true
+			}
+		}
 		return "", false
+	}
+	if _, ok := obj[seg.name]; ok {
+		return seg.name, true
 	}
 	match := ""
 	for key := range obj {

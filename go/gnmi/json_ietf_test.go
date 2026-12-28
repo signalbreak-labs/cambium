@@ -186,6 +186,67 @@ func loadGNMIOrderedAtomic(t *testing.T) (*backend.Context, *backend.DataTree) {
 	return ctx, tree
 }
 
+func TestJSONIETFAtomicUpdateInAnyXMLPrefersQualifiedMember(t *testing.T) {
+	dir := t.TempDir()
+	for name, text := range map[string]string{
+		"b": `module b {
+ yang-version 1.1;
+ namespace "urn:b";
+ prefix b;
+ anyxml sub;
+ leaf n { type uint8; }
+}`,
+		"a": `module a {
+ yang-version 1.1;
+ namespace "urn:a";
+ prefix a;
+ import b { prefix b; }
+ anyxml x;
+ leaf n { type uint8; }
+ leaf-list u { type uint8; ordered-by user; }
+}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name+".yang"), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, err := backend.LoadModules([]string{dir}, []string{"b", "a"}, backend.LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.Close()
+
+	flags := backend.SerializeFlags{Shrink: true, Siblings: true}
+	for _, tc := range []struct {
+		name, doc, path, want string
+	}{
+		{"leaf", `{"a:x":{"n":"keep","a:n":2}}`, "/a:x/a:n", "2"},
+		{"leaflist", `{"a:x":{"u":["x"],"a:u":[2,1]}}`, "/a:x/a:u", "[2,1]"},
+		{"nested_anyxml", `{"a:x":{"b:sub":{"n":"keep","b:n":2}}}`, "/a:x/b:sub/b:n", "2"},
+		{"unqualified_only", `{"a:x":{"n":"keep"}}`, "/a:x/a:n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree, err := ctx.Parse(backend.FormatJSONIETF, backend.ParseMode{Strict: true, ParseOnly: true}, []byte(tc.doc))
+			if err != nil {
+				t.Fatalf("Parse = %v", err)
+			}
+			defer tree.Close()
+
+			update, err := gnmi.JSONIETFAtomicUpdate(tree, tc.path, flags)
+			if tc.want == "" {
+				var backendErr *backend.Error
+				if !errors.As(err, &backendErr) || backendErr.RuleCode() != backend.RuleCodeDataPath {
+					t.Fatalf("got %s, %v; want RuleCodeDataPath", update.Value, err)
+				}
+				return
+			}
+			if err != nil || string(update.Value) != tc.want {
+				t.Fatalf("got %s, %v; want %s", update.Value, err, tc.want)
+			}
+		})
+	}
+}
+
 func findConformance(t *testing.T) string {
 	t.Helper()
 	dir, err := os.Getwd()

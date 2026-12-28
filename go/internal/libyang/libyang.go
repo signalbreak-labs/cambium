@@ -64,6 +64,10 @@ static ly_bool cam_is_leaf(const struct lyd_node *node) {
 }
 
 ly_bool cam_tree_in_anyxml(const struct lyd_node *node);
+ly_bool cam_is_empty_json_array_opaq(const struct lyd_node *node);
+ly_bool cam_node_has_printable_meta(const struct lyd_node *node);
+const struct lyd_node *cam_find_opaq_meta_sibling(const struct lyd_node *first_sib, const struct lyd_node *node);
+LY_ERR cam_promote_anyxml_meta(struct lyd_node *target);
 const struct lysc_node *cam_anyxml_opaq_snode(const struct lyd_node *opaq);
 ly_bool cam_opaq_matches_schema(const struct lyd_node *opaq, const struct lysc_node *schema);
 
@@ -85,16 +89,27 @@ static ly_bool cam_same_name(const struct lyd_node *node, const struct lyd_node 
     return lyd_node_module(node) == lyd_node_module(other) && !strcmp(LYD_NAME(node), LYD_NAME(other));
 }
 
-// The next node that a node from NewPath replaces: a default, or the opaque node
-// of a leaf. A leaf-list can have entries of both kinds.
+// The next node that a node from NewPath replaces: a default, the opaque node
+// of a leaf, or an empty JSON array placeholder for a list/leaf-list inside anyxml.
 static struct lyd_node *cam_replaced(const struct lyd_node *added) {
     if (!added) return NULL;
     ly_bool leaf = cam_is_leaf(added);
     ly_bool anyxml_leaf = cam_anyxml_leaf_schema(added) != NULL;
-    if (!leaf && added->schema && (added->schema->nodetype != LYS_LEAFLIST ||
+    const struct lysc_node *any_arr_snode = NULL;
+    if (cam_tree_in_anyxml(lyd_parent(added))) {
+        const struct lysc_node *s = added->schema ? added->schema : cam_anyxml_opaq_snode(added);
+        if (s && (s->nodetype & (LYS_LIST | LYS_LEAFLIST))) {
+            any_arr_snode = s;
+        }
+    }
+    if (!leaf && !any_arr_snode && added->schema && (added->schema->nodetype != LYS_LEAFLIST ||
         !((const struct lysc_node_leaflist *)added->schema)->dflts)) return NULL;
     for (struct lyd_node *node = lyd_first_sibling(added); node; node = node->next) {
-        if (node != added && (node->schema ? node->flags & LYD_DEFAULT : (leaf && (anyxml_leaf || cam_is_leaf(node)))) && cam_same_name(node, added)) return node;
+        if (node == added) continue;
+        if (any_arr_snode && !node->schema && cam_is_empty_json_array_opaq(node) &&
+            cam_opaq_matches_schema(node, any_arr_snode)) return node;
+        if ((node->schema ? node->flags & LYD_DEFAULT : (leaf && (anyxml_leaf || cam_is_leaf(node)))) &&
+            cam_same_name(node, added)) return node;
     }
     return NULL;
 }
@@ -155,7 +170,11 @@ static void cam_check_entry(struct lyd_node *node) {
 static ly_bool cam_any_metadata(const struct lyd_node *tree) {
     const struct lyd_node *node;
     LYD_TREE_DFS_BEGIN(tree, node) {
-        if (node->schema && node->meta) return 1;
+        if (node->schema) {
+            for (const struct lyd_meta *m = node->meta; m; m = m->next) {
+                if (!lyd_meta_is_internal(m)) return 1;
+            }
+        }
         LYD_TREE_DFS_END(tree, node);
     }
     return 0;
@@ -719,12 +738,27 @@ func (t *RawDataTree) NewPath(path string, value *string, options uint32) error 
 	}
 	if rc := C.cam_keep_annotations(newNode); rc != C.LY_SUCCESS {
 		err := lyError(t.ctx, "new path", int(rc))
-		t.reanchorBeforeDetach(newNode)
-		C.lyd_free_tree(newNode)
+		delNode := newParent
+		if delNode == nil {
+			delNode = newNode
+		}
+		t.reanchorBeforeDetach(delNode)
+		C.lyd_free_tree(delNode)
 		t.incrementGen()
 		return err
 	}
-	t.removeReplaced(newNode)
+	for cur := newNode; cur != nil; {
+		next := C.cam_lyd_parent(cur)
+		if cur == newParent {
+			next = nil
+		}
+		t.removeReplaced(cur)
+		if rc := C.cam_promote_anyxml_meta(cur); rc != C.LY_SUCCESS {
+			t.changed()
+			return lyError(t.ctx, "new path", int(rc))
+		}
+		cur = next
+	}
 
 	t.incrementGen()
 	return nil
@@ -1572,11 +1606,29 @@ func (t *RawDataTree) Merge(source *RawDataTree) error {
 	if err := t.checkSides("merge", sourceFirst, false); err != nil {
 		return err
 	}
-	rc := C.lyd_merge_siblings(&t.tree, sourceFirst, 0) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
-	t.changed()
-	if rc != C.LY_SUCCESS {
-		return lyError(t.ctx, "merge", int(rc))
+	var backup *C.struct_lyd_node
+	if t.tree != nil {
+		if rc := C.lyd_dup_siblings(C.lyd_first_sibling(t.tree), nil, C.uint32_t(C.LYD_DUP_RECURSIVE|C.LYD_DUP_WITH_FLAGS), &backup); rc != C.LY_SUCCESS { //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+			return lyError(t.ctx, "merge", int(rc))
+		}
 	}
+	rc := C.lyd_merge_siblings(&t.tree, sourceFirst, 0) //nolint:gocritic // dupSubExpr false positive on cgo-rewritten call
+	if rc != C.LY_SUCCESS {
+		err := lyError(t.ctx, "merge", int(rc))
+		if t.tree != nil {
+			C.lyd_free_siblings(C.lyd_first_sibling(t.tree))
+		}
+		if backup != nil {
+			backup = C.lyd_first_sibling(backup)
+		}
+		t.tree = backup
+		t.changed()
+		return err
+	}
+	if backup != nil {
+		C.lyd_free_siblings(C.lyd_first_sibling(backup))
+	}
+	t.changed()
 	return nil
 }
 
@@ -1905,6 +1957,10 @@ func (l *RawUserOrderedList) take(entry *RawDataTree) (*C.struct_lyd_node, error
 		return nil, errors.New("entry is not one entry of this list")
 	}
 	node := entries[0]
+	if uint16(node.schema.nodetype) == C.LYS_LEAFLIST && C.cam_node_has_printable_meta(node) != 0 &&
+		C.cam_find_opaq_meta_sibling(C.lyd_first_sibling(l.entry), l.entry) != nil {
+		return nil, errors.New("conflicting JSON metadata member on target leaf-list")
+	}
 	C.cam_mark_tree(node, 1)
 	entry.intoRaw()
 	if rest := node.prev; rest != node {
@@ -1930,6 +1986,7 @@ func (l *RawUserOrderedList) added(node *C.struct_lyd_node) {
 	if node.flags&C.LYD_DEFAULT == 0 {
 		l.entry = node
 		l.owner.removeReplaced(node)
+		_ = C.cam_promote_anyxml_meta(node)
 	}
 	if l.owner.tree != nil {
 		l.owner.tree = C.lyd_first_sibling(l.owner.tree)

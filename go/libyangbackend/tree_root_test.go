@@ -7071,8 +7071,8 @@ func TestAnyxmlSetValueInPlaceEmptyArraysLiteralMergeEditAndShortMeta(t *testing
 				updOK: false,
 			},
 			{
-				name:  "literal_list",
-				doc:   `{"a:x":{"b:item":[{"k":"1","other":"x"}]}}`,
+				name:  "literal_list_bad_key",
+				doc:   `{"a:x":{"b:item":[{"k":"bad"}]}}`,
 				path:  "/a:x/b:item[k='2']/v",
 				val:   "3.0",
 				key:   "b:item",
@@ -7112,6 +7112,22 @@ func TestAnyxmlSetValueInPlaceEmptyArraysLiteralMergeEditAndShortMeta(t *testing
 				})
 			}
 		}
+		t.Run("modeled_list_with_opaque_child", func(t *testing.T) {
+			tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true},
+				[]byte(`{"a:x":{"b:item":[{"k":"1","other":"x"}]}}`))
+			if err != nil {
+				t.Fatalf("Parse = %v", err)
+			}
+			defer tr.Close()
+			v := "3.0"
+			if _, err := tr.NewPath("/a:x/b:item[k='2']/v", &v, b.NewPathOpts{}); err != nil {
+				t.Fatalf("NewPath = %v", err)
+			}
+			got := shrinkJSON(t, tr)
+			if strings.Count(got, `"b:item":`) != 1 || got != `{"a:x":{"b:item":[{"k":"1","other":"x"},{"k":"2","v":"3.0"}]}}` {
+				t.Errorf("JSON = %s", got)
+			}
+		})
 	})
 
 	t.Run("short_leaflist_meta_array_length_and_diff", func(t *testing.T) {
@@ -7469,6 +7485,421 @@ func TestAnyxmlEmptyChildXPathOpaqueNewPathLiteralMetaCollisionsAndLLMetaMove(t 
 					t.Errorf("after InsertFirst+RemovePath = %s, want %s", gotAfter, wantMoved)
 				}
 			})
+		}
+	})
+}
+
+func TestAnyxmlTransferredDefaultsEmptyArraysListOpaqueAndMetaPromotion(t *testing.T) {
+	makeCtx := func(t *testing.T, aBody string) *b.Context {
+		t.Helper()
+		return constraintContext(t,
+			"b", `module b {
+ yang-version 1.1;
+ namespace "urn:b";
+ prefix b;
+ import ietf-yang-metadata { prefix md; }
+ leaf n { type uint8; }
+ list item {
+  key k;
+  leaf k { type int64; }
+  leaf v { type decimal64 { fraction-digits 2; } }
+  leaf-list ns { type uint8; }
+ }
+ leaf-list ns { type uint8; }
+ container box {
+  presence yes;
+  leaf req { type uint8; mandatory true; }
+  leaf-list ns { type uint8; }
+ }
+}`,
+			"a", `module a {
+ yang-version 1.1;
+ namespace "urn:a";
+ prefix a;
+ import b { prefix b; }
+ import ietf-yang-metadata { prefix md; }
+ md:annotation note { type string; }
+`+aBody+`
+}`)
+	}
+
+	stripMount := func(s string) string {
+		s = strings.ReplaceAll(s, `,"ietf-yang-schema-mount:schema-mounts":{}`, "")
+		s = strings.ReplaceAll(s, `"ietf-yang-schema-mount:schema-mounts":{},`, "")
+		s = strings.ReplaceAll(s, `"ietf-yang-schema-mount:schema-mounts":{}`, "")
+		return s
+	}
+	shrinkJSON := func(t *testing.T, tr *b.DataTree) string {
+		t.Helper()
+		raw, err := tr.Serialize(b.FormatJSONIETF, b.SerializeFlags{Siblings: true, Shrink: true})
+		if err != nil {
+			t.Fatalf("Serialize JSON = %v", err)
+		}
+		return stripMount(string(raw))
+	}
+	allJSONNoMount := func(t *testing.T, tr *b.DataTree) string {
+		t.Helper()
+		raw, err := tr.Serialize(b.FormatJSONIETF, b.SerializeFlags{
+			Siblings:     true,
+			Shrink:       true,
+			WithDefaults: b.WithDefaultsAll,
+		})
+		if err != nil {
+			t.Fatalf("Serialize all JSON = %v", err)
+		}
+		return stripMount(string(raw))
+	}
+
+	t.Run("transferred_row_defaults_in_any", func(t *testing.T) {
+		ctx := makeCtx(t, `
+ anyxml x;
+ anydata y;
+ list row {
+  key k;
+  ordered-by user;
+  leaf k { type uint8; }
+  leaf d { type string; default D; }
+  leaf-list nums { type uint8; default 4; default 2; }
+  container held { leaf st { type string; config false; default S; } }
+ }
+ leaf extra { type string; when "not(../x/a:row[a:k=2]/a:d) and not(../y/a:row[a:k=2]/a:d)"; }
+ leaf yes { type string; default Y; when "not(../x/a:row[a:k=2]/a:d) and not(../y/a:row[a:k=2]/a:d)"; }
+`)
+		for _, root := range []string{"x", "y"} {
+			t.Run(root, func(t *testing.T) {
+				target, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true},
+					[]byte(`{"a:`+root+`":{"a:row":[{"k":1}]},"a:extra":"V","@a:extra":{"a:note":"X"}}`))
+				if err != nil {
+					t.Fatalf("Parse target = %v", err)
+				}
+				t.Cleanup(func() { target.Close() })
+				source, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true},
+					[]byte(`{"a:row":[{"k":2,"@":{"a:note":"M"}}]}`))
+				if err != nil {
+					t.Fatalf("Parse source = %v", err)
+				}
+				t.Cleanup(func() { source.Close() })
+				if err := source.AddDefaults(b.ImplicitOpts{}); err != nil {
+					t.Fatalf("source.AddDefaults = %v", err)
+				}
+				row, err := source.UnlinkPath("/a:row[k='2']")
+				if err != nil {
+					t.Fatalf("UnlinkPath = %v", err)
+				}
+				t.Cleanup(func() { row.Close() })
+				list, err := target.UserOrderedListAt("/a:" + root + "/a:row[k='1']")
+				if err != nil {
+					t.Fatalf("UserOrderedListAt = %v", err)
+				}
+				if err := list.InsertFirst(row); err != nil {
+					t.Fatalf("InsertFirst = %v", err)
+				}
+				if err := target.AddDefaults(b.ImplicitOpts{}); err != nil {
+					t.Fatalf("target.AddDefaults = %v", err)
+				}
+				if err := target.Validate(b.ValidateMode{}); err != nil {
+					t.Fatalf("target.Validate = %v", err)
+				}
+				end := allJSONNoMount(t, target)
+				if !strings.Contains(end, `"a:note":"X"`) || !strings.Contains(end, `"a:note":"M"`) || !strings.Contains(end, `"a:yes":"Y"`) {
+					t.Errorf("lost guarded data or default: %s", end)
+				}
+			})
+		}
+	})
+
+	t.Run("prepend_default_to_annotated_leaflist", func(t *testing.T) {
+		ctx := makeCtx(t, `
+ anyxml x;
+ leaf-list u { type uint8; ordered-by user; default 4; }
+ leaf extra { type string; when "not(../x/a:u=4)"; }
+ leaf yes { type string; default Y; when "not(../x/a:u=4)"; }
+`)
+		for _, meta := range []string{`,"@a:u":[{"a:note":"M"}]`, `,"@a:u":[]`} {
+			t.Run(meta, func(t *testing.T) {
+				target, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true},
+					[]byte(`{"a:x":{"a:u":[1]`+meta+`},"a:extra":"V","@a:extra":{"a:note":"X"}}`))
+				if err != nil {
+					t.Fatalf("Parse target = %v", err)
+				}
+				t.Cleanup(func() { target.Close() })
+				source, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(`{"a:x":{}}`))
+				if err != nil {
+					t.Fatalf("Parse source = %v", err)
+				}
+				t.Cleanup(func() { source.Close() })
+				if err := source.AddDefaults(b.ImplicitOpts{}); err != nil {
+					t.Fatalf("source.AddDefaults = %v", err)
+				}
+				entry, err := source.UnlinkPath("/a:u[.='4']")
+				if err != nil {
+					t.Fatalf("UnlinkPath = %v", err)
+				}
+				t.Cleanup(func() { entry.Close() })
+				before := allJSONNoMount(t, target)
+				list, err := target.UserOrderedListAt("/a:x/a:u[.='1']")
+				if err != nil {
+					t.Fatalf("UserOrderedListAt = %v", err)
+				}
+				if err := list.InsertFirst(entry); err != nil {
+					t.Fatalf("InsertFirst = %v", err)
+				}
+				if err := target.AddDefaults(b.ImplicitOpts{}); err != nil {
+					t.Fatalf("target.AddDefaults = %v", err)
+				}
+				if err := target.Validate(b.ValidateMode{}); err != nil {
+					t.Fatalf("target.Validate = %v", err)
+				}
+				if after := allJSONNoMount(t, target); after != before {
+					t.Errorf("default survived prepend: got %s, want %s", after, before)
+				}
+			})
+		}
+	})
+
+	t.Run("merge_empty_array_onto_annotated_container_and_rollback", func(t *testing.T) {
+		ctx := makeCtx(t, `
+ leaf pre { type string; }
+ anyxml x;
+ leaf extra { type string; when "../x/b:box/@a:note='M'"; }
+ leaf yes { type string; default Y; when "../x/b:box/@a:note='M'"; }
+`)
+		target, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true},
+			[]byte(`{"a:x":{"b:box":{"req":1,"@":{"a:note":"M"}}},"a:extra":"V","@a:extra":{"a:note":"X"}}`))
+		if err != nil {
+			t.Fatalf("Parse target = %v", err)
+		}
+		defer target.Close()
+		source, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true},
+			[]byte(`{"a:pre":"added","a:x":{"b:box":[]}}`))
+		if err != nil {
+			t.Fatalf("Parse source = %v", err)
+		}
+		defer source.Close()
+		before := allJSONNoMount(t, target)
+		err = target.Merge(source, b.MergeOpts{})
+		var detail *b.Error
+		if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeValidate {
+			t.Fatalf("Merge = %v, want CAMBIUM_E0003", err)
+		}
+		if after := allJSONNoMount(t, target); after != before {
+			t.Errorf("target mutated on failed merge: got %s, want %s", after, before)
+		}
+	})
+
+	t.Run("nested_opaque_in_list_row_reparse", func(t *testing.T) {
+		ctx := makeCtx(t, `
+ anyxml x;
+ leaf yes { type string; default Y; when "../x/b:item[b:k=1]"; }
+ leaf extra { type string; when "../x/b:item[b:k=1]"; }
+`)
+		tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true},
+			[]byte(`{"a:x":{"b:item":[{"k":"1","@":{"a:note":"M"}}]},"a:extra":"V","@a:extra":{"a:note":"X"}}`))
+		if err != nil {
+			t.Fatalf("Parse = %v", err)
+		}
+		defer tr.Close()
+		bad := "bad"
+		if _, err := tr.NewPath("/a:x/b:item[k='2']/v", &bad, b.NewPathOpts{Opaque: true}); err != nil {
+			t.Fatalf("NewPath opaque = %v", err)
+		}
+		out := shrinkJSON(t, tr)
+		reparsed, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(out))
+		if err != nil {
+			t.Fatalf("reparse = %v", err)
+		}
+		defer reparsed.Close()
+		sel, err := reparsed.Select("/a:x/b:item/b:k")
+		if err != nil || sel.Len() != 2 {
+			t.Errorf("reparsed Select(/a:x/b:item/b:k) = %d, %v; want 2", sel.Len(), err)
+		}
+		if err := reparsed.Validate(b.ValidateMode{}); err != nil {
+			t.Errorf("reparsed Validate = %v", err)
+		}
+	})
+
+	t.Run("promote_newly_applicable_meta_and_empty_array_newpath", func(t *testing.T) {
+		// Finding 5: leaf and leaf-list metadata promotion without reparse.
+		ctxLeaf := makeCtx(t, `
+ anyxml x;
+ leaf yes { type string; default Y; when "../x/b:n/@a:note='M'"; }
+ leaf extra { type string; when "not(../x/b:n/@a:note='M')"; }
+`)
+		trLeaf, err := ctxLeaf.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true},
+			[]byte(`{"a:x":{"b:n":"old","@b:n":{"a:note":"M"}}}`))
+		if err != nil {
+			t.Fatalf("Parse leaf = %v", err)
+		}
+		defer trLeaf.Close()
+		two := "2"
+		if _, err := trLeaf.NewPath("/a:x/b:n", &two, b.NewPathOpts{Update: true}); err != nil {
+			t.Fatalf("NewPath b:n = %v", err)
+		}
+		v := "V"
+		if _, err := trLeaf.NewPath("/a:extra", &v, b.NewPathOpts{}); err != nil {
+			t.Fatalf("NewPath extra = %v", err)
+		}
+		if err := trLeaf.AddDefaults(b.ImplicitOpts{}); err != nil {
+			t.Fatalf("AddDefaults = %v", err)
+		}
+		if got := allJSONNoMount(t, trLeaf); !strings.Contains(got, `"a:yes":"Y"`) {
+			t.Errorf("promoted leaf annotation missing a:yes: %s", got)
+		}
+		if _, err := trLeaf.Serialize(b.FormatXML, b.SerializeFlags{Siblings: true, Shrink: true}); err != nil {
+			t.Errorf("Serialize XML after promotion = %v", err)
+		}
+		if err := trLeaf.Validate(b.ValidateMode{}); err == nil {
+			t.Errorf("Validate unexpectedly succeeded; want error on extra")
+		}
+
+		ctxLL := makeCtx(t, `
+ anyxml x;
+ leaf-list u { type uint8; ordered-by user; }
+ leaf yes { type string; default Y; when "../x/b:ns/@a:note='M'"; }
+`)
+		trLL, err := ctxLL.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true},
+			[]byte(`{"a:x":{"b:ns":[1],"@b:ns":[null,{"a:note":"M"}]}}`))
+		if err != nil {
+			t.Fatalf("Parse ll = %v", err)
+		}
+		defer trLL.Close()
+		if _, err := trLL.NewPath("/a:x/b:ns", &two, b.NewPathOpts{}); err != nil {
+			t.Fatalf("NewPath b:ns = %v", err)
+		}
+		if err := trLL.AddDefaults(b.ImplicitOpts{}); err != nil {
+			t.Fatalf("ll AddDefaults = %v", err)
+		}
+		if got := allJSONNoMount(t, trLL); !strings.Contains(got, `"a:yes":"Y"`) {
+			t.Errorf("promoted leaflist annotation missing a:yes: %s", got)
+		}
+
+		// Finding 6: UserOrderedList insert refuses duplicate literal @a:u without mutation.
+		dstLit, err := ctxLL.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true},
+			[]byte(`{"a:x":{"a:u":[1],"@a:u":12}}`))
+		if err != nil {
+			t.Fatalf("Parse dstLit = %v", err)
+		}
+		defer dstLit.Close()
+		srcAnn, err := ctxLL.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true},
+			[]byte(`{"a:u":[2],"@a:u":[{"a:note":"M"}]}`))
+		if err != nil {
+			t.Fatalf("Parse srcAnn = %v", err)
+		}
+		defer srcAnn.Close()
+		oldDst, oldSrc := shrinkJSON(t, dstLit), shrinkJSON(t, srcAnn)
+		list, err := dstLit.UserOrderedListAt("/a:x/a:u[.='1']")
+		if err != nil {
+			t.Fatalf("UserOrderedListAt = %v", err)
+		}
+		err = list.InsertFirst(srcAnn)
+		var detail *b.Error
+		if !errors.As(err, &detail) || detail.RuleCode() != b.RuleCodeOrderedList {
+			t.Fatalf("InsertFirst = %v, want CAMBIUM_E0005", err)
+		}
+		if shrinkJSON(t, dstLit) != oldDst || shrinkJSON(t, srcAnn) != oldSrc {
+			t.Errorf("refused insert mutated trees: dst=%s src=%s", shrinkJSON(t, dstLit), shrinkJSON(t, srcAnn))
+		}
+
+		// Finding 8: NewPath creates first entry in empty arrays without duplicate JSON names.
+		four := "4"
+		for _, tc := range []struct{ doc, path, want string }{
+			{`{"a:x":{"b:item":[{"k":"1","ns":[]}]}}`, "/a:x/b:item[k='1']/ns", `{"a:x":{"b:item":[{"k":"1","ns":[4]}]}}`},
+			{`{"a:x":{"b:item":[]}}`, "/a:x/b:item[k='3']/v", `{"a:x":{"b:item":[{"k":"3","v":"4.0"}]}}`},
+			{`{"a:x":{"a:u":[],"@a:u":[]}}`, "/a:x/a:u", `{"a:x":{"a:u":[4],"@a:u":[]}}`},
+		} {
+			trEmpty, err := ctxLL.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true}, []byte(tc.doc))
+			if err != nil {
+				t.Fatalf("Parse %s = %v", tc.doc, err)
+			}
+			t.Cleanup(func() { trEmpty.Close() })
+			if _, err := trEmpty.NewPath(tc.path, &four, b.NewPathOpts{}); err != nil {
+				t.Fatalf("NewPath(%s) = %v", tc.path, err)
+			}
+			if got := shrinkJSON(t, trEmpty); got != tc.want {
+				t.Errorf("after NewPath(%s) = %s, want %s", tc.path, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("explicit_empty_np_container_preserved_while_implicit_stripped", func(t *testing.T) {
+		ctx := makeCtx(t, `
+ anyxml x;
+ anydata y;
+ container box {
+  leaf num { type int64; default 5; }
+  container sub { leaf v { type string; } }
+ }
+ list row {
+  key k;
+  ordered-by user;
+  leaf k { type uint8; }
+  leaf d { type string; default D; }
+  leaf-list nums { type uint8; default 4; }
+  container box { leaf v { type string; } }
+  container held { leaf st { type string; config false; default S; } }
+ }
+`)
+		// 1. Explicitly parsed empty NP containers inside anyxml and anydata survive Parse(Strict), AddDefaults, Validate.
+		tr, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true},
+			[]byte(`{"a:x":{"a:box":{"sub":{}}},"a:y":{"a:box":{}}}`))
+		if err != nil {
+			t.Fatalf("Parse = %v", err)
+		}
+		defer tr.Close()
+		if err := tr.AddDefaults(b.ImplicitOpts{}); err != nil {
+			t.Fatalf("AddDefaults = %v", err)
+		}
+		if err := tr.Validate(b.ValidateMode{}); err != nil {
+			t.Fatalf("Validate = %v", err)
+		}
+		for _, selPath := range []string{"/a:x/a:box", "/a:x/a:box/sub", "/a:y/a:box"} {
+			s, err := tr.Select(selPath)
+			if err != nil || s.Len() != 1 {
+				t.Errorf("Select(%s) = %d, %v; want 1", selPath, s.Len(), err)
+			}
+		}
+		got := shrinkJSON(t, tr)
+		if !strings.Contains(got, `"a:x":{"a:box":{"sub":{}}}`) || !strings.Contains(got, `"a:y":{"box":{}}`) {
+			t.Errorf("explicit empty NP container lost: %s", got)
+		}
+
+		// 2. Transferred row keeps explicit empty NP container box while stripping AddDefaults-created held/d/nums.
+		target, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true},
+			[]byte(`{"a:x":{"a:row":[{"k":1}]}}`))
+		if err != nil {
+			t.Fatalf("Parse target = %v", err)
+		}
+		defer target.Close()
+		source, err := ctx.Parse(b.FormatJSONIETF, b.ParseMode{Strict: true, ParseOnly: true},
+			[]byte(`{"a:row":[{"k":2,"box":{}}]}`))
+		if err != nil {
+			t.Fatalf("Parse source = %v", err)
+		}
+		defer source.Close()
+		if err := source.AddDefaults(b.ImplicitOpts{NoState: true}); err != nil {
+			t.Fatalf("source.AddDefaults = %v", err)
+		}
+		row, err := source.UnlinkPath("/a:row[k='2']")
+		if err != nil {
+			t.Fatalf("UnlinkPath = %v", err)
+		}
+		defer row.Close()
+		list, err := target.UserOrderedListAt("/a:x/a:row[k='1']")
+		if err != nil {
+			t.Fatalf("UserOrderedListAt = %v", err)
+		}
+		if err := list.InsertLast(row); err != nil {
+			t.Fatalf("InsertLast = %v", err)
+		}
+		if err := target.AddDefaults(b.ImplicitOpts{NoState: true}); err != nil {
+			t.Fatalf("target.AddDefaults = %v", err)
+		}
+		if err := target.Validate(b.ValidateMode{}); err != nil {
+			t.Fatalf("target.Validate = %v", err)
+		}
+		end := allJSONNoMount(t, target)
+		if !strings.Contains(end, `{"k":2,"box":{}}`) {
+			t.Errorf("transferred row did not preserve explicit box and strip implicit defaults: %s", end)
 		}
 	})
 }
