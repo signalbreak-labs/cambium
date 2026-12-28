@@ -128,9 +128,7 @@ func (v *validator) nodes(parent *xnode, schema []cambium.SchemaNodeRef, present
 			checkElements(sn, len(dn.entries), childPath, v.out)
 			listNodes := matchingChildXNodes(parent, sn)
 			checkListKeys(sn, dn, listNodes, childPath, v.out)
-			if err := v.checkUnique(sn, dn, listNodes, childPath); err != nil {
-				return err
-			}
+			v.checkUnique(sn, dn, listNodes, childPath)
 			for i, entry := range dn.entries {
 				var listParent *xnode
 				if i < len(listNodes) {
