@@ -155,6 +155,9 @@ func (n *xnode) valueType() cambium.ResolvedType {
 		return m.Resolved()
 	}
 	if n.isAttr {
+		if n.annotDef != nil && n.annotDef.isImplicitBool {
+			return cambium.ResolvedBoolean{}
+		}
 		if n.annotDef == nil || !n.annotDef.hasType || n.annotDef.isLeafRef || n.annotDef.typ == nil {
 			return nil
 		}

@@ -236,7 +236,16 @@ func (v *validator) validateAnnotations(xn *xnode, annots []annotation, path str
 		if xn != nil && i < len(xn.attrs) {
 			val = xn.attrs[i].leafValue
 		}
-		if a.def == nil || !a.def.hasType || a.def.isLeafRef || a.def.typ == nil {
+		if a.def == nil {
+			continue
+		}
+		if a.def.isImplicitBool {
+			if !val.val.IsValid() {
+				v.report("%s/@%s: expected true or false", path, a.def.name)
+			}
+			continue
+		}
+		if !a.def.hasType || a.def.isLeafRef || a.def.typ == nil {
 			continue
 		}
 		if err := validateValue(a.def.typ, val, path+"/@"+a.def.name, v.opts.StrictValidation, v.out); err != nil {

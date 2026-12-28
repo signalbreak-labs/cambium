@@ -83,6 +83,15 @@ sync with the API. To cross formats, parse one format and serialize another —
 `Parse(mod, FormatXML, ...)` then `Serialize(FormatJSONIETF)` round-trips XML to
 JSON_IETF.
 
+`(*Tree).SerializeWithOptions(format, opts)` supports non-mutating RFC 6243
+with-defaults output modes via `SerializeOptions{WithDefaults: mode}`:
+`WithDefaultsExplicit` (keeps explicit nodes and applied `config false` state
+defaults), `WithDefaultsTrim` (omits non-key leaves and leaf-list elements
+matching settled schema defaults and drops empty unannotated non-presence
+containers), `WithDefaultsReportAll` (includes active schema defaults), and
+`WithDefaultsReportAllTagged` (adds `ietf-netconf-with-defaults:default`
+tags when `ietf-netconf-with-defaults` is present).
+
 `datatree.ParseOp(module, format, opType, data)` and
 `datatree.ParseOpModules(modules, format, opType, data)` decode RPC inputs
 (`OpTypeRPC`), RPC/action replies (`OpTypeReply`), and top-level or nested
@@ -399,7 +408,8 @@ leaf-lists, lists, opaque `anydata`/`anyxml` values across both JSON_IETF and
 XML (including XML namespaces, attributes, mixed `anyxml` content, and
 cross-format conversion where representable), RFC 7952 metadata annotations (stored
 structurally on nodes, per leaf-list element, and per list entry, including
-typed values and the XPath `@`/`attribute::` axis), and RPC, action, and
+typed values and the XPath `@`/`attribute::` axis), RFC 6243 with-defaults
+serialization modes (`SerializeWithOptions`), and RPC, action, and
 notification operations, in documents of one module or several, with the
 validation above,
 and it preserves ordering invariants I1/I2/I3/I4/I5 over what it supports,

@@ -436,10 +436,10 @@ func requireSingleXML(sn cambium.SchemaNodeRef, group []*xmlElem) error {
 
 // --- serialize ---------------------------------------------------------------
 
-func (t *Tree) serializeXML() ([]byte, error) {
+func serializeXMLRoots(schema *schemaSet, roots []*node) ([]byte, error) {
 	var b bytes.Buffer
-	for _, n := range t.roots {
-		if err := writeXMLNode(&b, t.schema, n, ""); err != nil {
+	for _, n := range roots {
+		if err := writeXMLNode(&b, schema, n, ""); err != nil {
 			return nil, err
 		}
 	}

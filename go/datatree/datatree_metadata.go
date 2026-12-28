@@ -49,13 +49,14 @@ type annotationKey struct {
 }
 
 type annotationDef struct {
-	name      string
-	module    cambium.Module
-	namespace string
-	prefix    string
-	hasType   bool
-	isLeafRef bool
-	typ       *leafType
+	name           string
+	module         cambium.Module
+	namespace      string
+	prefix         string
+	hasType        bool
+	isLeafRef      bool
+	isImplicitBool bool
+	typ            *leafType
 }
 
 type annotation struct {
@@ -101,7 +102,28 @@ func (s *schemaSet) initAnnotations() {
 			s.annotationsByName[annotationKey{module: m.Name(), name: ad.name}] = ad
 			s.annotationsByNS[xmlQName{local: ad.name, ns: ad.namespace}] = ad
 		}
+		wdKey := annotationKey{module: "ietf-netconf-with-defaults", name: "default"}
+		if m.Name() == "ietf-netconf-with-defaults" && m.Namespace() == withDefaultsNS && s.annotationsByName[wdKey] == nil {
+			ad := &annotationDef{
+				name:           "default",
+				module:         m,
+				namespace:      m.Namespace(),
+				prefix:         m.Prefix(),
+				hasType:        true,
+				isImplicitBool: true,
+			}
+			s.annotationsByName[wdKey] = ad
+			s.annotationsByNS[xmlQName{local: ad.name, ns: ad.namespace}] = ad
+		}
 	}
+}
+
+func (s *schemaSet) withDefaultsAnnotation() *annotationDef {
+	def, ok := s.annotationByName("ietf-netconf-with-defaults", "default")
+	if !ok || def.namespace != withDefaultsNS {
+		return nil
+	}
+	return def
 }
 
 func (s *schemaSet) annotationByName(mod, name string) (*annotationDef, bool) {
@@ -133,6 +155,18 @@ func (s *schemaSet) readAnnotationText(def *annotationDef, text string, scope va
 }
 
 func (s *schemaSet) readAnnotationValue(def *annotationDef, r valueReader) (leafValue, error) {
+	if def.isImplicitBool {
+		if r.in.wire == rawJSONBool {
+			return leafValue{val: Value{kind: ValueBool, boolean: r.in.text == "true"}}, nil
+		}
+		if r.in.wire == rawText {
+			text := strings.TrimSpace(r.in.text)
+			if text == "true" || text == "false" {
+				return leafValue{val: Value{kind: ValueBool, boolean: text == "true"}}, nil
+			}
+		}
+		return leafValue{val: invalidFromInput(r.in)}, nil
+	}
 	if def.isLeafRef {
 		return leafValue{}, fmt.Errorf("datatree: annotation %q with a leafref type is not supported", def.module.Name()+":"+def.name)
 	}

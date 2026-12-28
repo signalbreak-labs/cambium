@@ -307,8 +307,13 @@ func RunDataTreeDifferentialCase(conformanceDir string, c Case) error {
 }
 
 func dataTreeCaseOutputs(conformanceDir string, c Case) ([]caseOutput, error) {
-	if c.SerializeDefaults != "" && !strings.EqualFold(c.SerializeDefaults, "all") && !strings.EqualFold(c.SerializeDefaults, "report-all") {
-		return nil, fmt.Errorf("with-defaults serialization mode %q is not supported", c.SerializeDefaults)
+	var dtWD datatree.WithDefaultsMode
+	if c.SerializeDefaults != "" {
+		var err error
+		dtWD, err = parseDataTreeWithDefaults(c.SerializeDefaults)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if c.Input == "" {
 		return nil, fmt.Errorf("case %q has no input", c.Name)
@@ -360,11 +365,6 @@ func dataTreeCaseOutputs(conformanceDir string, c Case) ([]caseOutput, error) {
 	if err := tree.Validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", msgRejectedAccept, err)
 	}
-	if strings.EqualFold(c.SerializeDefaults, "all") || strings.EqualFold(c.SerializeDefaults, "report-all") {
-		if err := tree.ApplyDefaults(); err != nil {
-			return nil, err
-		}
-	}
 
 	formats := make([]string, 0, len(c.Expected))
 	for f := range c.Expected {
@@ -378,7 +378,12 @@ func dataTreeCaseOutputs(conformanceDir string, c Case) ([]caseOutput, error) {
 		if err != nil {
 			return nil, err
 		}
-		data, err := tree.Serialize(dtFmt)
+		var data []byte
+		if c.SerializeDefaults != "" {
+			data, err = tree.SerializeWithOptions(dtFmt, datatree.SerializeOptions{WithDefaults: dtWD})
+		} else {
+			data, err = tree.Serialize(dtFmt)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -422,6 +427,21 @@ func loadModulesInDirPure(ctx *core.Context, dir string) error {
 		}
 	}
 	return nil
+}
+
+func parseDataTreeWithDefaults(s string) (datatree.WithDefaultsMode, error) {
+	switch strings.ToLower(s) {
+	case "", "explicit":
+		return datatree.WithDefaultsExplicit, nil
+	case "trim":
+		return datatree.WithDefaultsTrim, nil
+	case "all", "report-all":
+		return datatree.WithDefaultsReportAll, nil
+	case "all-tagged", "report-all-tagged":
+		return datatree.WithDefaultsReportAllTagged, nil
+	default:
+		return 0, fmt.Errorf("with-defaults serialization mode %q is not supported", s)
+	}
 }
 
 func parseDataTreeOpType(s string) (datatree.OpType, error) {

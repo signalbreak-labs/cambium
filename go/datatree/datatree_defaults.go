@@ -42,6 +42,15 @@ import (
 // Matcher operational errors are returned with their original typed cause. On
 // error the tree, including nested values and ordering, is unchanged.
 func (t *Tree) ApplyDefaults() error {
+	roots, err := t.filledRoots()
+	if err != nil {
+		return err
+	}
+	t.roots = roots
+	return nil
+}
+
+func (t *Tree) filledRoots() ([]*node, error) {
 	filled := *t
 	d := defaulter{schema: t.schema}
 	var err error
@@ -51,18 +60,17 @@ func (t *Tree) ApplyDefaults() error {
 		filled.roots, err = d.level(topLevelSchema(t.schema.bound...), cloneNodes(t.roots))
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if t.schema.unsettled || d.open {
 		if _, err := filled.view(true); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if d.open {
 		filled.roots = d.prune(filled.roots)
 	}
-	t.roots = filled.roots
-	return nil
+	return filled.roots, nil
 }
 
 // Clone all mutable structure, without the defaults that ApplyDefaults has added; token
